@@ -1,0 +1,26 @@
+[package]
+name = "genomics-anno"
+description = "Zero-copy companion annotation DB reader/builder (100% backwards-compatible with Loris .lann v1 and Spurfowl .sann v1) and zero-FASTA pipelined GENCODE GTF2.2 ORF, HGVS c./p., and 50-nt EJC NMD annotator."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "../../README.md"
+exclude = [".DS_Store"]
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+genomics-core.workspace = true
+memchr.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

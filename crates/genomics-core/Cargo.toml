@@ -1,0 +1,27 @@
+[package]
+name = "genomics-core"
+description = "Pure-Rust low-level genomics primitives: zero-copy mmap containers, 2-bit DNA & 8-wide SWAR minimizers, cache-line blocked Bloom filters, UMI/sharded dedup, Wave-0 adapter trimming, Kogge-Stone banded Gotoh DP, BGZF & parallel FASTQ I/O, and pure-Rust statistics."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "../../README.md"
+exclude = [".DS_Store"]
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+memchr.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

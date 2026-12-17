@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/genomics-core",
+    "crates/genomics-qc",
+    "crates/genomics-anno",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+repository = "https://github.com/koensci/genomics-rs"
+documentation = "https://github.com/koensci/genomics-rs#readme"
+keywords = ["bioinformatics", "genomics", "sequencing", "rust", "qc"]
+categories = ["science::bioinformatics"]
+
+[workspace.dependencies]
+bytemuck = { version = "1.21", features = ["derive"] }
+crc32fast = "1.4"
+flate2 = { version = "1.0", default-features = false, features = ["zlib-ng"] }
+memchr = "2.8"
+memmap2 = "0.9"
+rayon = "1.10"
+rustc-hash = "2.1"
+smallvec = "1.13"
+thiserror = "2.0"
+
+# Dev dependencies
+tempfile = "3.14"
+
+# Internal workspace crates
+genomics-core = { version = "0.1.0", path = "crates/genomics-core" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

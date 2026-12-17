@@ -1,0 +1,1174 @@
+//! Flat-buffer recycled streaming FASTQ reader supporting plain `.fastq`, `.fastq.gz` (`zlib-ng`),
+//! comma-separated multi-lane paths, `--interleaved` paired-end streams, `-` stdin, and FIFOs,
+//! with **2-thread parallel R1 + R2 gzip decompression** and two chunk modes:
+//! - [`QualFastqChunk`] / [`PairedQualChunk`]: sequences + base qualities + optional UMI hashes (Spurfowl, Loris, Drongo)
+//! - [`SeqChunk`] / [`PairedSeqChunk`]: zero-quality-allocation sequence-only chunks (Langur).
+
+use crate::error::{CoreError, Result};
+use crate::umi::{extract_umi_hash, UmiMode};
+use flate2::read::MultiGzDecoder;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread::{self, JoinHandle};
+
+/// Default records/pairs per parallel chunk.
+pub const DEFAULT_CHUNK_SIZE: usize = 4_096;
+
+/// Recommended bounded wave/pool capacity (`n_threads + 6`) capping in-flight FASTQ RAM.
+#[inline]
+pub fn recommended_pool_capacity(n_threads: usize) -> usize {
+    n_threads.max(1) + 6
+}
+
+/// Fast 64-bit FNV-1a hash of a stripped FASTQ read name (drops leading `@`, anything after
+/// ASCII whitespace, and trailing `/1` or `/2` mate suffix).
+#[inline]
+fn hash_read_name(header_line: &[u8]) -> u64 {
+    let mut s = header_line.strip_prefix(b"@").unwrap_or(header_line);
+    if let Some(ws) = memchr::memchr2(b' ', b'\t', s) {
+        s = &s[..ws];
+    }
+    if s.len() >= 2 && s[s.len() - 2] == b'/' && (s[s.len() - 1] == b'1' || s[s.len() - 1] == b'2')
+    {
+        s = &s[..s.len() - 2];
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Flat-buffer FASTQ chunk sharing a single `offsets` vector between `seqs` and `quals`
+/// (zero per-read `Vec<u8>` allocations; recyclable across waves via [`Self::clear_for_reuse`]).
+#[derive(Clone, Debug, Default)]
+pub struct QualFastqChunk {
+    pub seqs: Vec<u8>,
+    pub quals: Vec<u8>,
+    pub offsets: Vec<u32>,
+    /// 64-bit hash of each stripped read name for O(1) paired-end R1/R2 synchronization verification.
+    pub name_hashes: Vec<u64>,
+    /// Populated only when `umi_mode != UmiMode::None` (otherwise empty, 0 bytes).
+    pub umi_hashes: Vec<u64>,
+}
+
+impl QualFastqChunk {
+    pub fn with_capacity(max_records: usize, store_umis: bool) -> Self {
+        let mut offsets = Vec::with_capacity(max_records + 1);
+        offsets.push(0);
+        Self {
+            seqs: Vec::with_capacity(max_records * 152),
+            quals: Vec::with_capacity(max_records * 152),
+            offsets,
+            name_hashes: Vec::with_capacity(max_records),
+            umi_hashes: if store_umis {
+                Vec::with_capacity(max_records)
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    #[inline]
+    pub fn clear_for_reuse(&mut self) {
+        self.seqs.clear();
+        self.quals.clear();
+        self.offsets.clear();
+        self.offsets.push(0);
+        self.name_hashes.clear();
+        self.umi_hashes.clear();
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn seq(&self, idx: usize) -> &[u8] {
+        let s = self.offsets[idx] as usize;
+        let e = self.offsets[idx + 1] as usize;
+        &self.seqs[s..e]
+    }
+
+    #[inline]
+    pub fn qual(&self, idx: usize) -> &[u8] {
+        let s = self.offsets[idx] as usize;
+        let e = self.offsets[idx + 1] as usize;
+        &self.quals[s..e]
+    }
+
+    #[inline]
+    pub fn umi(&self, idx: usize) -> u64 {
+        self.umi_hashes.get(idx).copied().unwrap_or(0)
+    }
+}
+
+/// Flat-buffer paired-end chunk pair `(r1, r2)` with base qualities.
+#[derive(Clone, Debug, Default)]
+pub struct PairedQualChunk {
+    pub chunk_id: u64,
+    pub r1: QualFastqChunk,
+    pub r2: QualFastqChunk,
+}
+
+impl PairedQualChunk {
+    pub fn with_capacity(max_pairs: usize, store_umis: bool) -> Self {
+        Self {
+            chunk_id: 0,
+            r1: QualFastqChunk::with_capacity(max_pairs, store_umis),
+            r2: QualFastqChunk::with_capacity(max_pairs, false),
+        }
+    }
+
+    #[inline]
+    pub fn clear_for_reuse(&mut self) {
+        self.r1.clear_for_reuse();
+        self.r2.clear_for_reuse();
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.r1.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.r1.is_empty()
+    }
+}
+
+/// Lightweight sequence-only FASTQ chunk (allocates ZERO quality or UMI buffers; ideal for Langur).
+#[derive(Clone, Debug, Default)]
+pub struct SeqChunk {
+    pub seqs: Vec<u8>,
+    pub offsets: Vec<u32>,
+    pub name_hashes: Vec<u64>,
+}
+
+impl SeqChunk {
+    pub fn with_capacity(max_records: usize) -> Self {
+        let mut offsets = Vec::with_capacity(max_records + 1);
+        offsets.push(0);
+        Self {
+            seqs: Vec::with_capacity(max_records * 108),
+            offsets,
+            name_hashes: Vec::with_capacity(max_records),
+        }
+    }
+
+    #[inline]
+    pub fn clear_for_reuse(&mut self) {
+        self.seqs.clear();
+        self.offsets.clear();
+        self.offsets.push(0);
+        self.name_hashes.clear();
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn seq(&self, idx: usize) -> &[u8] {
+        let s = self.offsets[idx] as usize;
+        let e = self.offsets[idx + 1] as usize;
+        &self.seqs[s..e]
+    }
+}
+
+/// Lightweight paired-end sequence-only chunk pair `(r1, r2)` with zero quality allocations.
+#[derive(Clone, Debug, Default)]
+pub struct PairedSeqChunk {
+    pub chunk_id: u64,
+    pub r1: SeqChunk,
+    pub r2: SeqChunk,
+}
+
+impl PairedSeqChunk {
+    pub fn with_capacity(max_pairs: usize) -> Self {
+        Self {
+            chunk_id: 0,
+            r1: SeqChunk::with_capacity(max_pairs),
+            r2: SeqChunk::with_capacity(max_pairs),
+        }
+    }
+
+    #[inline]
+    pub fn clear_for_reuse(&mut self) {
+        self.r1.clear_for_reuse();
+        self.r2.clear_for_reuse();
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.r1.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.r1.is_empty()
+    }
+}
+
+/// Split a comma-separated FASTQ path specification (preserving `-` for stdin).
+pub fn split_lane_paths(path: &Path) -> Vec<PathBuf> {
+    let s = path.to_string_lossy();
+    if s == "-" {
+        return vec![PathBuf::from("-")];
+    }
+    if s.contains(',') {
+        s.split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    } else {
+        vec![path.to_path_buf()]
+    }
+}
+
+fn open_fastq_stream(path: &Path) -> Result<Box<dyn BufRead + Send>> {
+    if path == Path::new("-") {
+        let mut stdin = BufReader::with_capacity(512 * 1024, io::stdin());
+        let buf = stdin.fill_buf()?;
+        let is_gz = buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b;
+        if is_gz {
+            Ok(Box::new(BufReader::with_capacity(
+                512 * 1024,
+                MultiGzDecoder::new(stdin),
+            )))
+        } else {
+            Ok(Box::new(stdin))
+        }
+    } else {
+        // Single-open buffered peek so FIFOs / named pipes / `<(...)` work cleanly!
+        let f = File::open(path).map_err(|e| CoreError::io_path(path, e))?;
+        let mut reader = BufReader::with_capacity(512 * 1024, f);
+        let buf = reader
+            .fill_buf()
+            .map_err(|e| CoreError::io_path(path, e))?;
+        let is_gz = buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b;
+        if is_gz {
+            Ok(Box::new(BufReader::with_capacity(
+                512 * 1024,
+                MultiGzDecoder::new(reader),
+            )))
+        } else {
+            Ok(Box::new(reader))
+        }
+    }
+}
+
+/// Multi-lane sequential single-stream flat-buffer FASTQ reader.
+pub struct FastqReader {
+    pending: VecDeque<PathBuf>,
+    current: Option<Box<dyn BufRead + Send>>,
+    umi_mode: UmiMode,
+    line_buf: Vec<u8>,
+}
+
+impl FastqReader {
+    pub fn open(path: &Path, umi_mode: UmiMode) -> Result<Self> {
+        let lanes = split_lane_paths(path);
+        if lanes.is_empty() {
+            return Err(CoreError::InvalidParam("empty FASTQ path".into()));
+        }
+        let mut pending: VecDeque<PathBuf> = lanes.into();
+        let first = pending.pop_front().unwrap();
+        let current = Some(open_fastq_stream(&first)?);
+        Ok(Self {
+            pending,
+            current,
+            umi_mode,
+            line_buf: Vec::with_capacity(512),
+        })
+    }
+
+    fn read_line_into_scratch(&mut self, allow_next_lane: bool) -> Result<bool> {
+        loop {
+            let reader = match self.current.as_mut() {
+                Some(r) => r,
+                None => return Ok(false),
+            };
+            self.line_buf.clear();
+            let n = reader.read_until(b'\n', &mut self.line_buf)?;
+            if n == 0 {
+                if allow_next_lane {
+                    if let Some(next_path) = self.pending.pop_front() {
+                        self.current = Some(open_fastq_stream(&next_path)?);
+                        continue;
+                    }
+                }
+                self.current = None;
+                return Ok(false);
+            }
+            while self
+                .line_buf
+                .last()
+                .is_some_and(|&b| b == b'\n' || b == b'\r')
+            {
+                self.line_buf.pop();
+            }
+            return Ok(true);
+        }
+    }
+
+    #[inline]
+    fn read_header_fast(
+        &mut self,
+        name_hashes: &mut Vec<u64>,
+        mut umi_hashes: Option<&mut Vec<u64>>,
+        allow_next_lane: bool,
+    ) -> Result<bool> {
+        loop {
+            let reader = match self.current.as_mut() {
+                Some(r) => r,
+                None => return Ok(false),
+            };
+            let avail = reader.fill_buf()?;
+            if avail.is_empty() {
+                if allow_next_lane {
+                    if let Some(next_path) = self.pending.pop_front() {
+                        self.current = Some(open_fastq_stream(&next_path)?);
+                        continue;
+                    }
+                }
+                self.current = None;
+                return Ok(false);
+            }
+            if let Some(nl) = memchr::memchr(b'\n', avail) {
+                let mut end = nl;
+                if end > 0 && avail[end - 1] == b'\r' {
+                    end -= 1;
+                }
+                if end == 0 {
+                    reader.consume(nl + 1);
+                    continue;
+                }
+                let line = &avail[..end];
+                if line[0] != b'@' {
+                    let msg = String::from_utf8_lossy(line).into_owned();
+                    reader.consume(nl + 1);
+                    return Err(CoreError::Parse(format!(
+                        "expected FASTQ '@' header, got {msg:?}"
+                    )));
+                }
+                name_hashes.push(hash_read_name(line));
+                if let Some(uh) = umi_hashes.as_deref_mut() {
+                    if self.umi_mode != UmiMode::None {
+                        uh.push(extract_umi_hash(line, self.umi_mode));
+                    }
+                }
+                reader.consume(nl + 1);
+                return Ok(true);
+            }
+            if !self.read_line_into_scratch(allow_next_lane)? {
+                return Ok(false);
+            }
+            if self.line_buf.is_empty() {
+                continue;
+            }
+            if self.line_buf.first() != Some(&b'@') {
+                return Err(CoreError::Parse(format!(
+                    "expected FASTQ '@' header, got {:?}",
+                    String::from_utf8_lossy(&self.line_buf)
+                )));
+            }
+            name_hashes.push(hash_read_name(&self.line_buf));
+            if let Some(uh) = umi_hashes.as_deref_mut() {
+                if self.umi_mode != UmiMode::None {
+                    uh.push(extract_umi_hash(&self.line_buf, self.umi_mode));
+                }
+            }
+            return Ok(true);
+        }
+    }
+
+    #[inline]
+    fn read_line_append_to(&mut self, dst: &mut Vec<u8>) -> Result<Option<usize>> {
+        let reader = match self.current.as_mut() {
+            Some(r) => r,
+            None => return Ok(None),
+        };
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            self.current = None;
+            return Ok(None);
+        }
+        if let Some(nl) = memchr::memchr(b'\n', avail) {
+            let mut end = nl;
+            if end > 0 && avail[end - 1] == b'\r' {
+                end -= 1;
+            }
+            dst.extend_from_slice(&avail[..end]);
+            reader.consume(nl + 1);
+            return Ok(Some(end));
+        }
+        if !self.read_line_into_scratch(false)? {
+            return Ok(None);
+        }
+        let len = self.line_buf.len();
+        dst.extend_from_slice(&self.line_buf);
+        Ok(Some(len))
+    }
+
+    #[inline]
+    fn skip_line_checked_len(&mut self) -> Result<Option<usize>> {
+        let reader = match self.current.as_mut() {
+            Some(r) => r,
+            None => return Ok(None),
+        };
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            self.current = None;
+            return Ok(None);
+        }
+        if let Some(nl) = memchr::memchr(b'\n', avail) {
+            let mut end = nl;
+            if end > 0 && avail[end - 1] == b'\r' {
+                end -= 1;
+            }
+            reader.consume(nl + 1);
+            return Ok(Some(end));
+        }
+        if !self.read_line_into_scratch(false)? {
+            return Ok(None);
+        }
+        Ok(Some(self.line_buf.len()))
+    }
+
+    #[inline]
+    fn skip_plus_line(&mut self) -> Result<()> {
+        let reader = match self.current.as_mut() {
+            Some(r) => r,
+            None => return Err(CoreError::Parse("truncated FASTQ '+' separator line".into())),
+        };
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            self.current = None;
+            return Err(CoreError::Parse("truncated FASTQ '+' separator line".into()));
+        }
+        if let Some(nl) = memchr::memchr(b'\n', avail) {
+            let mut end = nl;
+            if end > 0 && avail[end - 1] == b'\r' {
+                end -= 1;
+            }
+            if end == 0 || avail[0] != b'+' {
+                let msg = String::from_utf8_lossy(&avail[..end]).into_owned();
+                reader.consume(nl + 1);
+                return Err(CoreError::Parse(format!(
+                    "expected FASTQ '+' separator, got {msg:?}"
+                )));
+            }
+            reader.consume(nl + 1);
+            return Ok(());
+        }
+        if !self.read_line_into_scratch(false)? {
+            return Err(CoreError::Parse("truncated FASTQ '+' separator line".into()));
+        }
+        if self.line_buf.first() != Some(&b'+') {
+            return Err(CoreError::Parse(format!(
+                "expected FASTQ '+' separator, got {:?}",
+                String::from_utf8_lossy(&self.line_buf)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Append one record into `chunk` (storing both sequence and quality).
+    pub fn read_into_chunk(&mut self, chunk: &mut QualFastqChunk, record_umi: bool) -> Result<bool> {
+        self.read_into_qual_opt(chunk, record_umi, true)
+    }
+
+    fn read_into_qual_opt(
+        &mut self,
+        chunk: &mut QualFastqChunk,
+        record_umi: bool,
+        allow_next_lane: bool,
+    ) -> Result<bool> {
+        let umi_opt = if record_umi {
+            Some(&mut chunk.umi_hashes)
+        } else {
+            None
+        };
+        if !self.read_header_fast(&mut chunk.name_hashes, umi_opt, allow_next_lane)? {
+            return Ok(false);
+        }
+        let seq_len = self
+            .read_line_append_to(&mut chunk.seqs)?
+            .ok_or_else(|| CoreError::Parse("truncated FASTQ sequence line".into()))?;
+        self.skip_plus_line()?;
+        let qual_len = self
+            .read_line_append_to(&mut chunk.quals)?
+            .ok_or_else(|| CoreError::Parse("truncated FASTQ quality line".into()))?;
+        if qual_len != seq_len {
+            return Err(CoreError::Parse(format!(
+                "FASTQ seq len ({seq_len}) != qual len ({qual_len})"
+            )));
+        }
+        let new_off = u32::try_from(chunk.seqs.len())
+            .map_err(|_| CoreError::Parse("FASTQ chunk exceeds 4 GiB offset limit".into()))?;
+        chunk.offsets.push(new_off);
+        Ok(true)
+    }
+
+    fn read_into_seq_opt(&mut self, chunk: &mut SeqChunk, allow_next_lane: bool) -> Result<bool> {
+        if !self.read_header_fast(&mut chunk.name_hashes, None, allow_next_lane)? {
+            return Ok(false);
+        }
+        let seq_len = self
+            .read_line_append_to(&mut chunk.seqs)?
+            .ok_or_else(|| CoreError::Parse("truncated FASTQ sequence line".into()))?;
+        self.skip_plus_line()?;
+        let qual_len = self
+            .skip_line_checked_len()?
+            .ok_or_else(|| CoreError::Parse("truncated FASTQ quality line".into()))?;
+        if qual_len != seq_len {
+            return Err(CoreError::Parse(format!(
+                "FASTQ seq len ({seq_len}) != qual len ({qual_len})"
+            )));
+        }
+        let new_off = u32::try_from(chunk.seqs.len())
+            .map_err(|_| CoreError::Parse("FASTQ chunk exceeds 4 GiB offset limit".into()))?;
+        chunk.offsets.push(new_off);
+        Ok(true)
+    }
+
+    /// Fill `chunk` with up to `max_records` (with qualities). Returns `Ok(false)` at EOF.
+    pub fn fill_chunk(&mut self, chunk: &mut QualFastqChunk, max_records: usize) -> Result<bool> {
+        chunk.clear_for_reuse();
+        let record_umi = self.umi_mode != UmiMode::None;
+        for _ in 0..max_records {
+            if !self.read_into_chunk(chunk, record_umi)? {
+                break;
+            }
+        }
+        Ok(!chunk.is_empty())
+    }
+
+    /// Fill `chunk` with up to `max_records` (sequence-only; skips quality allocation).
+    pub fn fill_seq_chunk(&mut self, chunk: &mut SeqChunk, max_records: usize) -> Result<bool> {
+        chunk.clear_for_reuse();
+        for _ in 0..max_records {
+            if !self.read_into_seq_opt(chunk, true)? {
+                break;
+            }
+        }
+        Ok(!chunk.is_empty())
+    }
+}
+
+enum R2Request {
+    FillQual {
+        chunk: QualFastqChunk,
+        max_pairs: usize,
+    },
+    FillQualWave {
+        chunks: Vec<QualFastqChunk>,
+        max_pairs: usize,
+    },
+    FillSeq {
+        chunk: SeqChunk,
+        max_pairs: usize,
+    },
+    Shutdown,
+}
+
+enum R2Response {
+    Qual {
+        chunk: QualFastqChunk,
+        res: Result<bool>,
+    },
+    QualWave {
+        chunks: Vec<QualFastqChunk>,
+        res: Result<usize>,
+    },
+    Seq {
+        chunk: SeqChunk,
+        res: Result<bool>,
+    },
+}
+
+/// Persistent dedicated OS thread owning the R2 [`FastqReader`] (never uses Rayon).
+///
+/// Spawned at most once per [`PairedFastqReader`] over bounded channels, preserving all
+/// caller-allocated chunk capacities across waves and joining cleanly on [`Drop`].
+struct R2Worker {
+    req_tx: Option<SyncSender<R2Request>>,
+    resp_rx: Receiver<R2Response>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl R2Worker {
+    fn spawn(mut r2: FastqReader) -> Result<Self> {
+        let (req_tx, req_rx) = mpsc::sync_channel::<R2Request>(1);
+        let (resp_tx, resp_rx) = mpsc::sync_channel::<R2Response>(1);
+        let handle = thread::Builder::new()
+            .name("genomics-r2-reader".to_owned())
+            .spawn(move || {
+                while let Ok(req) = req_rx.recv() {
+                    match req {
+                        R2Request::FillQual {
+                            mut chunk,
+                            max_pairs,
+                        } => {
+                            let res = r2.fill_chunk(&mut chunk, max_pairs);
+                            if resp_tx.send(R2Response::Qual { chunk, res }).is_err() {
+                                break;
+                            }
+                        }
+                        R2Request::FillQualWave {
+                            mut chunks,
+                            max_pairs,
+                        } => {
+                            let res = (|| -> Result<usize> {
+                                let mut n = 0usize;
+                                for slot in &mut chunks {
+                                    if !r2.fill_chunk(slot, max_pairs)? {
+                                        break;
+                                    }
+                                    n += 1;
+                                }
+                                Ok(n)
+                            })();
+                            if resp_tx.send(R2Response::QualWave { chunks, res }).is_err() {
+                                break;
+                            }
+                        }
+                        R2Request::FillSeq {
+                            mut chunk,
+                            max_pairs,
+                        } => {
+                            let res = r2.fill_seq_chunk(&mut chunk, max_pairs);
+                            if resp_tx.send(R2Response::Seq { chunk, res }).is_err() {
+                                break;
+                            }
+                        }
+                        R2Request::Shutdown => break,
+                    }
+                }
+            })
+            .map_err(CoreError::Io)?;
+        Ok(Self {
+            req_tx: Some(req_tx),
+            resp_rx,
+            handle: Some(handle),
+        })
+    }
+
+    fn send(&self, req: R2Request) -> Result<()> {
+        self.req_tx
+            .as_ref()
+            .ok_or_else(|| CoreError::Parse("R2 reader worker already shut down".into()))?
+            .send(req)
+            .map_err(|_| CoreError::Parse("R2 reader worker disconnected unexpectedly".into()))
+    }
+
+    fn recv(&self) -> Result<R2Response> {
+        self.resp_rx
+            .recv()
+            .map_err(|_| CoreError::Parse("R2 reader worker terminated unexpectedly".into()))
+    }
+}
+
+impl Drop for R2Worker {
+    fn drop(&mut self) {
+        if let Some(tx) = self.req_tx.take() {
+            let _ = tx.send(R2Request::Shutdown);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+enum R2ReaderState {
+    Inline(Box<FastqReader>),
+    Worker(R2Worker),
+    Closed,
+}
+
+impl R2ReaderState {
+    fn ensure_worker(&mut self) -> Result<&mut R2Worker> {
+        if matches!(self, Self::Inline(_)) {
+            let prev = std::mem::replace(self, Self::Closed);
+            if let Self::Inline(r2) = prev {
+                *self = Self::Worker(R2Worker::spawn(*r2)?);
+            }
+        }
+        match self {
+            Self::Worker(w) => Ok(w),
+            _ => Err(CoreError::Parse("R2 reader worker unavailable".into())),
+        }
+    }
+}
+
+enum PairedFastqInner {
+    Separate {
+        r1: FastqReader,
+        r2: R2ReaderState,
+        r2_wave_scratch: Vec<QualFastqChunk>,
+    },
+    Interleaved {
+        stream: FastqReader,
+    },
+}
+
+/// Paired-end flat-buffer FASTQ reader supporting separate R1/R2 files (with a single persistent
+/// background R2 decompression thread, zero per-chunk spawns) or `--interleaved` streams.
+pub struct PairedFastqReader {
+    inner: PairedFastqInner,
+}
+
+impl PairedFastqReader {
+    pub fn open_separate(r1_path: &Path, r2_path: &Path, umi_mode: UmiMode) -> Result<Self> {
+        Ok(Self {
+            inner: PairedFastqInner::Separate {
+                r1: FastqReader::open(r1_path, umi_mode)?,
+                r2: R2ReaderState::Inline(Box::new(FastqReader::open(r2_path, UmiMode::None)?)),
+                r2_wave_scratch: Vec::new(),
+            },
+        })
+    }
+
+    pub fn open_interleaved(path: &Path, umi_mode: UmiMode) -> Result<Self> {
+        Ok(Self {
+            inner: PairedFastqInner::Interleaved {
+                stream: FastqReader::open(path, umi_mode)?,
+            },
+        })
+    }
+
+    /// True if opened from a single interleaved paired-end stream.
+    #[inline]
+    pub fn is_interleaved(&self) -> bool {
+        matches!(self.inner, PairedFastqInner::Interleaved { .. })
+    }
+
+    /// Fill `pair_chunk` with up to `max_pairs` using 2-thread parallel R1+R2 decompression
+    /// via the persistent background R2 thread (zero per-chunk spawns). Returns `Ok(false)` at EOF.
+    pub fn fill_chunk(
+        &mut self,
+        pair_chunk: &mut PairedQualChunk,
+        chunk_id: u64,
+        max_pairs: usize,
+    ) -> Result<bool> {
+        self.fill_chunk_mode(pair_chunk, chunk_id, max_pairs, true)
+    }
+
+    /// Fill `pair_chunk` sequentially on 1 thread (useful for determinism verification tests).
+    pub fn fill_chunk_single_thread(
+        &mut self,
+        pair_chunk: &mut PairedQualChunk,
+        chunk_id: u64,
+        max_pairs: usize,
+    ) -> Result<bool> {
+        self.fill_chunk_mode(pair_chunk, chunk_id, max_pairs, false)
+    }
+
+    fn fill_chunk_mode(
+        &mut self,
+        pair_chunk: &mut PairedQualChunk,
+        chunk_id: u64,
+        max_pairs: usize,
+        parallel: bool,
+    ) -> Result<bool> {
+        pair_chunk.clear_for_reuse();
+        pair_chunk.chunk_id = chunk_id;
+        match &mut self.inner {
+            PairedFastqInner::Separate { r1, r2, .. } => {
+                if parallel {
+                    let worker = r2.ensure_worker()?;
+                    let r2_buf = std::mem::take(&mut pair_chunk.r2);
+                    worker.send(R2Request::FillQual {
+                        chunk: r2_buf,
+                        max_pairs,
+                    })?;
+                    let res1 = r1.fill_chunk(&mut pair_chunk.r1, max_pairs);
+                    let resp = worker.recv()?;
+                    let res2 = match resp {
+                        R2Response::Qual { chunk, res } => {
+                            pair_chunk.r2 = chunk;
+                            res
+                        }
+                        _ => {
+                            return Err(CoreError::Parse(
+                                "unexpected R2 worker response variant".into(),
+                            ))
+                        }
+                    };
+                    let _ = res1?;
+                    let _ = res2?;
+                } else {
+                    match r2 {
+                        R2ReaderState::Inline(r2_rdr) => {
+                            let _ = r1.fill_chunk(&mut pair_chunk.r1, max_pairs)?;
+                            let _ = r2_rdr.fill_chunk(&mut pair_chunk.r2, max_pairs)?;
+                        }
+                        R2ReaderState::Worker(worker) => {
+                            let _ = r1.fill_chunk(&mut pair_chunk.r1, max_pairs)?;
+                            let r2_buf = std::mem::take(&mut pair_chunk.r2);
+                            worker.send(R2Request::FillQual {
+                                chunk: r2_buf,
+                                max_pairs,
+                            })?;
+                            match worker.recv()? {
+                                R2Response::Qual { chunk, res } => {
+                                    pair_chunk.r2 = chunk;
+                                    let _ = res?;
+                                }
+                                _ => {
+                                    return Err(CoreError::Parse(
+                                        "unexpected R2 worker response variant".into(),
+                                    ))
+                                }
+                            }
+                        }
+                        R2ReaderState::Closed => {
+                            return Err(CoreError::Parse("R2 reader closed".into()));
+                        }
+                    }
+                }
+                verify_pair_sync(
+                    chunk_id,
+                    pair_chunk.r1.len(),
+                    pair_chunk.r2.len(),
+                    &pair_chunk.r1.name_hashes,
+                    &pair_chunk.r2.name_hashes,
+                )?;
+            }
+            PairedFastqInner::Interleaved { stream } => {
+                let rec_umi = stream.umi_mode != UmiMode::None;
+                for pi in 0..max_pairs {
+                    if !stream.read_into_qual_opt(&mut pair_chunk.r1, rec_umi, true)? {
+                        break;
+                    }
+                    if !stream.read_into_qual_opt(&mut pair_chunk.r2, false, false)? {
+                        return Err(CoreError::Parse(
+                            "interleaved FASTQ ended after R1 without matching R2".into(),
+                        ));
+                    }
+                    if pair_chunk.r1.name_hashes[pi] != pair_chunk.r2.name_hashes[pi] {
+                        return Err(CoreError::Parse(format!(
+                            "interleaved FASTQ R1 and R2 read names out of sync at chunk {chunk_id} pair {pi}"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(!pair_chunk.is_empty())
+    }
+
+    /// Fill an entire wave of paired quality chunks using the persistent background R2 thread
+    /// (zero thread spawns per wave; preserves all pre-allocated chunk capacities).
+    pub fn fill_wave(
+        &mut self,
+        buf: &mut [PairedQualChunk],
+        chunk_id: &mut u64,
+        max_pairs: usize,
+    ) -> Result<usize> {
+        match &mut self.inner {
+            PairedFastqInner::Separate {
+                r1,
+                r2,
+                r2_wave_scratch,
+            } => {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                let worker = r2.ensure_worker()?;
+                let mut r2_chunks = std::mem::take(r2_wave_scratch);
+                r2_chunks.clear();
+                r2_chunks.reserve(buf.len());
+                for slot in buf.iter_mut() {
+                    r2_chunks.push(std::mem::take(&mut slot.r2));
+                }
+                worker.send(R2Request::FillQualWave {
+                    chunks: r2_chunks,
+                    max_pairs,
+                })?;
+
+                let res1 = (|| -> Result<usize> {
+                    let mut n = 0usize;
+                    for slot in buf.iter_mut() {
+                        if !r1.fill_chunk(&mut slot.r1, max_pairs)? {
+                            break;
+                        }
+                        n += 1;
+                    }
+                    Ok(n)
+                })();
+
+                let resp = worker.recv()?;
+                let res2 = match resp {
+                    R2Response::QualWave { mut chunks, res } => {
+                        for (slot, c2) in buf.iter_mut().zip(chunks.drain(..)) {
+                            slot.r2 = c2;
+                        }
+                        *r2_wave_scratch = chunks;
+                        res
+                    }
+                    _ => {
+                        return Err(CoreError::Parse(
+                            "unexpected R2 worker response variant".into(),
+                        ))
+                    }
+                };
+
+                let n1 = res1?;
+                let n2 = res2?;
+                if n1 != n2 {
+                    return Err(CoreError::Parse(format!(
+                        "R1 ({n1} chunks) and R2 ({n2} chunks) FASTQ files have mismatched read counts"
+                    )));
+                }
+                for slot in &mut buf[..n1] {
+                    slot.chunk_id = *chunk_id;
+                    verify_pair_sync(
+                        *chunk_id,
+                        slot.r1.len(),
+                        slot.r2.len(),
+                        &slot.r1.name_hashes,
+                        &slot.r2.name_hashes,
+                    )?;
+                    *chunk_id += 1;
+                }
+                Ok(n1)
+            }
+            PairedFastqInner::Interleaved { .. } => {
+                let mut filled = 0usize;
+                for slot in buf.iter_mut() {
+                    if !self.fill_chunk(slot, *chunk_id, max_pairs)? {
+                        break;
+                    }
+                    *chunk_id += 1;
+                    filled += 1;
+                }
+                Ok(filled)
+            }
+        }
+    }
+
+    /// Fill a lightweight sequence-only `PairedSeqChunk` (zero quality buffer allocations;
+    /// reuses the persistent background R2 thread for parallel decompression).
+    pub fn fill_seq_chunk(
+        &mut self,
+        pair_chunk: &mut PairedSeqChunk,
+        chunk_id: u64,
+        max_pairs: usize,
+    ) -> Result<bool> {
+        pair_chunk.clear_for_reuse();
+        pair_chunk.chunk_id = chunk_id;
+        match &mut self.inner {
+            PairedFastqInner::Separate { r1, r2, .. } => {
+                let worker = r2.ensure_worker()?;
+                let r2_buf = std::mem::take(&mut pair_chunk.r2);
+                worker.send(R2Request::FillSeq {
+                    chunk: r2_buf,
+                    max_pairs,
+                })?;
+                let res1 = r1.fill_seq_chunk(&mut pair_chunk.r1, max_pairs);
+                let resp = worker.recv()?;
+                let res2 = match resp {
+                    R2Response::Seq { chunk, res } => {
+                        pair_chunk.r2 = chunk;
+                        res
+                    }
+                    _ => {
+                        return Err(CoreError::Parse(
+                            "unexpected R2 worker response variant".into(),
+                        ))
+                    }
+                };
+                let _ = res1?;
+                let _ = res2?;
+                verify_pair_sync(
+                    chunk_id,
+                    pair_chunk.r1.len(),
+                    pair_chunk.r2.len(),
+                    &pair_chunk.r1.name_hashes,
+                    &pair_chunk.r2.name_hashes,
+                )?;
+            }
+            PairedFastqInner::Interleaved { stream } => {
+                for pi in 0..max_pairs {
+                    if !stream.read_into_seq_opt(&mut pair_chunk.r1, true)? {
+                        break;
+                    }
+                    if !stream.read_into_seq_opt(&mut pair_chunk.r2, false)? {
+                        return Err(CoreError::Parse(
+                            "interleaved FASTQ ended after R1 without matching R2".into(),
+                        ));
+                    }
+                    if pair_chunk.r1.name_hashes[pi] != pair_chunk.r2.name_hashes[pi] {
+                        return Err(CoreError::Parse(format!(
+                            "interleaved FASTQ R1 and R2 read names out of sync at chunk {chunk_id} pair {pi}"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(!pair_chunk.is_empty())
+    }
+}
+
+fn verify_pair_sync(
+    chunk_id: u64,
+    len1: usize,
+    len2: usize,
+    names1: &[u64],
+    names2: &[u64],
+) -> Result<()> {
+    if len1 != len2 {
+        return Err(CoreError::Parse(format!(
+            "R1 ({len1}) and R2 ({len2}) FASTQ files have mismatched read counts"
+        )));
+    }
+    if names1 != names2 {
+        let bad_idx = names1
+            .iter()
+            .zip(names2)
+            .position(|(a, b)| a != b)
+            .unwrap_or(0);
+        return Err(CoreError::Parse(format!(
+            "R1 and R2 FASTQ read names are out of sync at chunk {chunk_id} pair {bad_idx}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    #[test]
+    fn test_fastq_2thread_vs_1thread_determinism_multilane_and_seq_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let r1_l1 = dir.path().join("r1_L1.fq.gz");
+        let r1_l2 = dir.path().join("r1_L2.fq.gz");
+        let r2_l1 = dir.path().join("r2_L1.fq.gz");
+        let r2_l2 = dir.path().join("r2_L2.fq.gz");
+
+        let write_fq_gz = |p: &Path, start: usize, end: usize, mate: usize| {
+            let f = File::create(p).unwrap();
+            let mut w = GzEncoder::new(f, Compression::fast());
+            for i in start..end {
+                let seq = if mate == 1 {
+                    "ACGTACGTACGTACGTACGTACGTACGT"
+                } else {
+                    "TGCATGCATGCATGCATGCATGCATGCA"
+                };
+                let qual = "IIIIIIIIIIIIIIIIIIIIIIIIIIII";
+                writeln!(w, "@READ_{i:05}_ACGTACGT/{mate}\n{seq}\n+\n{qual}").unwrap();
+            }
+            w.finish().unwrap();
+        };
+
+        write_fq_gz(&r1_l1, 0, 120, 1);
+        write_fq_gz(&r1_l2, 120, 250, 1);
+        write_fq_gz(&r2_l1, 0, 120, 2);
+        write_fq_gz(&r2_l2, 120, 250, 2);
+
+        let r1_spec = PathBuf::from(format!("{},{}", r1_l1.display(), r1_l2.display()));
+        let r2_spec = PathBuf::from(format!("{},{}", r2_l1.display(), r2_l2.display()));
+
+        // 2-thread parallel reader
+        let mut rdr_par =
+            PairedFastqReader::open_separate(&r1_spec, &r2_spec, UmiMode::UnderscoreSuffix)
+                .unwrap();
+        let mut par_seqs = Vec::new();
+        let mut par_quals = Vec::new();
+        let mut par_umis = Vec::new();
+        let mut ch = PairedQualChunk::with_capacity(64, true);
+        let mut cid = 0;
+        while rdr_par.fill_chunk(&mut ch, cid, 64).unwrap() {
+            for i in 0..ch.len() {
+                par_seqs.push((ch.r1.seq(i).to_vec(), ch.r2.seq(i).to_vec()));
+                par_quals.push((ch.r1.qual(i).to_vec(), ch.r2.qual(i).to_vec()));
+                par_umis.push(ch.r1.umi(i));
+            }
+            cid += 1;
+        }
+
+        // 1-thread sequential reader
+        let mut rdr_seq =
+            PairedFastqReader::open_separate(&r1_spec, &r2_spec, UmiMode::UnderscoreSuffix)
+                .unwrap();
+        let mut seq_seqs = Vec::new();
+        let mut seq_quals = Vec::new();
+        let mut seq_umis = Vec::new();
+        let mut cid2 = 0;
+        while rdr_seq.fill_chunk_single_thread(&mut ch, cid2, 64).unwrap() {
+            for i in 0..ch.len() {
+                seq_seqs.push((ch.r1.seq(i).to_vec(), ch.r2.seq(i).to_vec()));
+                seq_quals.push((ch.r1.qual(i).to_vec(), ch.r2.qual(i).to_vec()));
+                seq_umis.push(ch.r1.umi(i));
+            }
+            cid2 += 1;
+        }
+
+        assert_eq!(par_seqs.len(), 250);
+        assert_eq!(par_seqs, seq_seqs);
+        assert_eq!(par_quals, seq_quals);
+        assert_eq!(par_umis, seq_umis);
+        assert!(par_umis.iter().all(|&u| u != 0));
+
+        // Lightweight seq-only mode (Langur)
+        let mut rdr_so = PairedFastqReader::open_separate(&r1_spec, &r2_spec, UmiMode::None).unwrap();
+        let mut so_ch = PairedSeqChunk::with_capacity(64);
+        let mut so_seqs = Vec::new();
+        let mut cid3 = 0;
+        while rdr_so.fill_seq_chunk(&mut so_ch, cid3, 64).unwrap() {
+            for i in 0..so_ch.len() {
+                so_seqs.push((so_ch.r1.seq(i).to_vec(), so_ch.r2.seq(i).to_vec()));
+            }
+            cid3 += 1;
+        }
+        assert_eq!(so_seqs, par_seqs);
+
+        // Wave mode via persistent R2 worker thread (verifies exact parity + capacity preservation)
+        let mut rdr_wave =
+            PairedFastqReader::open_separate(&r1_spec, &r2_spec, UmiMode::UnderscoreSuffix)
+                .unwrap();
+        let mut wave_buf = vec![
+            PairedQualChunk::with_capacity(64, true),
+            PairedQualChunk::with_capacity(64, true),
+        ];
+        let mut wave_seqs = Vec::new();
+        let mut wave_umis = Vec::new();
+        let mut cid4 = 0u64;
+        loop {
+            let n = rdr_wave.fill_wave(&mut wave_buf, &mut cid4, 64).unwrap();
+            if n == 0 {
+                break;
+            }
+            for ch_w in &wave_buf[..n] {
+                for i in 0..ch_w.len() {
+                    wave_seqs.push((ch_w.r1.seq(i).to_vec(), ch_w.r2.seq(i).to_vec()));
+                    wave_umis.push(ch_w.r1.umi(i));
+                }
+            }
+        }
+        assert_eq!(wave_seqs, par_seqs);
+        assert_eq!(wave_umis, par_umis);
+    }
+}
