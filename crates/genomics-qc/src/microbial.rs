@@ -464,6 +464,53 @@ impl<'a> MicrobialScreenIndex<'a> {
         &self.vector_idx.indexed_kmers
     }
 
+    #[inline]
+    pub(crate) fn k(&self) -> usize {
+        self.k
+    }
+
+    #[inline]
+    pub(crate) fn stride_mask(&self) -> u64 {
+        self.stride_mask
+    }
+
+    #[inline]
+    pub(crate) fn has_microbial_kmers(&self) -> bool {
+        !self.kmers.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn lookup_vector_21mer(&self, canon21: u64) -> Option<u16> {
+        if self.vector_idx.bloom.contains_mixed(mix64(canon21)) {
+            self.vector_idx.k21.get(&canon21).copied()
+        } else {
+            None
+        }
+    }
+
+    /// Exact companion-DB k-mer lookup using a precomputed `mix64(canon)` hash.
+    #[inline]
+    pub(crate) fn lookup_kmer_premixed(&self, canon: u64, mixed_hash: u64) -> Option<(u32, u16)> {
+        if self.kmers.is_empty() {
+            return None;
+        }
+        let x = mixed_hash >> self.stride_shift;
+        if !self.bloom.contains_mixed(x) {
+            return None;
+        }
+        let b = ((canon >> self.kmer_shift_to_bucket) & 0xFFFF) as usize;
+        let s = self.bucket_offsets[b] as usize;
+        let e = self.bucket_offsets[b + 1] as usize;
+        let target = canon << MICROBIAL_TAXON_BITS;
+        let slice = &self.kmers[s..e];
+        let rel = slice.partition_point(|&v| v < target);
+        if rel < slice.len() && unpack_microbial_kmer(slice[rel]) == canon {
+            Some(((s + rel) as u32, unpack_microbial_taxon(slice[rel])))
+        } else {
+            None
+        }
+    }
+
     /// Fast 5-probe blocked Bloom pre-check for a canonical microbial k-mer (for mapped-read
     /// cross-species filtering without duplicating the Bloom filter).
     #[inline]
@@ -577,6 +624,40 @@ impl<'a> MicrobialScreenIndex<'a> {
     ///
     /// Automatically resizes `acc` vectors if `acc` was constructed via `MicrobialAccum::default()`.
     pub fn screen_unmapped_pair(&self, s1: &[u8], s2: &[u8], acc: &mut MicrobialAccum) {
+        let mut vec_hits: SmallVec<[(u16, u64); 16]> = SmallVec::new();
+        self.probe_vector_21mers(s1, &mut vec_hits);
+        if !s2.is_empty() {
+            self.probe_vector_21mers(s2, &mut vec_hits);
+        }
+
+        let mut hits: SmallVec<[(u32, u16); 16]> = SmallVec::new();
+        if !self.kmers.is_empty() {
+            for_each_sampled_canonical_kmer(s1, self.k, self.stride_mask, |canon| {
+                if let Some(hit) = self.lookup_kmer(canon) {
+                    hits.push(hit);
+                }
+            });
+            if !s2.is_empty() {
+                for_each_sampled_canonical_kmer(s2, self.k, self.stride_mask, |canon| {
+                    if let Some(hit) = self.lookup_kmer(canon) {
+                        hits.push(hit);
+                    }
+                });
+            }
+        }
+        self.record_fused_pair_hits(s1, s2, &mut vec_hits, &mut hits, acc);
+    }
+
+    /// Record pre-collected vector 21-mer and microbial k-mer hits for a single read pair
+    /// (used by the fused rolling k-mer scanner in [`crate::fastq_qc`]).
+    pub(crate) fn record_fused_pair_hits(
+        &self,
+        s1: &[u8],
+        s2: &[u8],
+        vec_hits: &mut SmallVec<[(u16, u64); 16]>,
+        hits: &mut SmallVec<[(u32, u16); 16]>,
+        acc: &mut MicrobialAccum,
+    ) {
         let n_vec = BUILTIN_VECTOR_CASSETTES.len();
         if acc.vector_reads.len() < n_vec {
             acc.vector_reads.resize(n_vec, 0);
@@ -594,13 +675,8 @@ impl<'a> MicrobialScreenIndex<'a> {
         acc.unmapped_screened += 1;
 
         // 1. Built-in 17-cassette 21-mer screen
-        let mut vec_best: Option<(u16, u32)> = None;
-        let mut vec_hits: SmallVec<[(u16, u64); 16]> = SmallVec::new();
-        self.probe_vector_21mers(s1, &mut vec_hits);
-        if !s2.is_empty() {
-            self.probe_vector_21mers(s2, &mut vec_hits);
-        }
         if vec_hits.len() >= 2 {
+            let mut vec_best: Option<(u16, u32)> = None;
             vec_hits.sort_unstable();
             vec_hits.dedup();
             let mut i = 0usize;
@@ -618,7 +694,7 @@ impl<'a> MicrobialScreenIndex<'a> {
             if let Some((vi, cnt)) = vec_best {
                 if cnt >= 2 {
                     acc.vector_reads[vi as usize] += 1;
-                    for &(v, km) in &vec_hits {
+                    for &(v, km) in vec_hits.iter() {
                         if v == vi {
                             acc.vector_unique_kmers[vi as usize]
                                 .insert((mix64(km) & 0xFFFF_FFFF) as u32);
@@ -629,21 +705,8 @@ impl<'a> MicrobialScreenIndex<'a> {
         }
 
         // 2. Companion DB microbial / viral / spike-in / cross-species k-mer screen
-        if self.kmers.is_empty() {
+        if self.kmers.is_empty() || hits.len() < 2 {
             return;
-        }
-        let mut hits: SmallVec<[(u32, u16); 16]> = SmallVec::new();
-        for_each_sampled_canonical_kmer(s1, self.k, self.stride_mask, |canon| {
-            if let Some(hit) = self.lookup_kmer(canon) {
-                hits.push(hit);
-            }
-        });
-        if !s2.is_empty() {
-            for_each_sampled_canonical_kmer(s2, self.k, self.stride_mask, |canon| {
-                if let Some(hit) = self.lookup_kmer(canon) {
-                    hits.push(hit);
-                }
-            });
         }
         hits.sort_unstable();
         hits.dedup();
@@ -653,7 +716,7 @@ impl<'a> MicrobialScreenIndex<'a> {
 
         // Category consensus (>= 75%)
         let mut cat_cnt = [0usize; 4];
-        for &(_, tc) in &hits {
+        for &(_, tc) in hits.iter() {
             if let Some(c) = taxon_code_category(tc, &self.taxa_categories) {
                 cat_cnt[c.lca_bucket()] += 1;
             }
@@ -672,7 +735,7 @@ impl<'a> MicrobialScreenIndex<'a> {
         // Dominant species within category (>= 2 specific k-mer hits & > 50% of species hits)
         let mut sp_best: Option<(u16, usize)> = None;
         let mut sp_total = 0usize;
-        for &(_, tc) in &hits {
+        for &(_, tc) in hits.iter() {
             if (tc as usize) < self.taxa_categories.len()
                 && self.taxa_categories[tc as usize].lca_bucket() == best_cat_i
             {
@@ -688,7 +751,7 @@ impl<'a> MicrobialScreenIndex<'a> {
             if cnt >= 2 && cnt * 2 > sp_total {
                 let ti = tid as usize;
                 acc.taxon_reads[ti] += 1;
-                for &(kidx, tc) in &hits {
+                for &(kidx, tc) in hits.iter() {
                     if tc == tid {
                         acc.taxon_unique_kmers[ti].insert(kidx);
                     }
@@ -701,7 +764,7 @@ impl<'a> MicrobialScreenIndex<'a> {
         }
 
         acc.shared_reads[best_cat_i] += 1;
-        for &(kidx, tc) in &hits {
+        for &(kidx, tc) in hits.iter() {
             if taxon_code_category(tc, &self.taxa_categories)
                 .is_some_and(|c| c.lca_bucket() == best_cat.lca_bucket())
             {

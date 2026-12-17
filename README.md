@@ -8,11 +8,12 @@ Shared Rust libraries powering [Spurfowl](https://github.com/koensci/spurfowl) (
 
 ## Crates
 
-The workspace has three crates. Both `genomics-qc` and `genomics-anno` depend only on `genomics-core` and never on each other.
+The workspace has three library crates and one standalone CLI crate. Both `genomics-qc` and `genomics-anno` depend only on `genomics-core` and never on each other.
 
 - **`genomics-core`** — sequence, alignment, I/O, binary container, and pure-Rust statistical primitives.
-- **`genomics-qc`** — cell-line authentication, cross-contamination, microbial/vector screening, sex QC, and cross-assay `cohort-qc`.
+- **`genomics-qc`** — cell-line authentication, cross-contamination, microbial/vector screening, sex QC, alignment-free `fastq_qc` scanning, and cross-assay `cohort-qc`.
 - **`genomics-anno`** — canonical `.gann` v1 annotation databases, shared DB compiler, and GTF2.2 ORF/HGVS/NMD annotation.
+- **`genomics-qc-cli`** — standalone zero-index forensic QC CLI (`genomics-qc`) for raw FASTQ/FASTA streams (`cargo install genomics-qc-cli`).
 
 ```toml
 [dependencies]
@@ -40,6 +41,7 @@ Requires Rust 1.87+ (`edition = "2021"`). Building from source requires `cmake` 
 
 ### `genomics-qc`
 
+- **`fastq_qc`** — alignment-free, zero-index single-pass FASTQ/FASTA forensic QC scanner using an embedded GRCh38 `k = 25` probe table (~23 KiB compressed: 178/180 DepMap SNPs + 26 spliced flanks + 3,600 assay-aware sex/normalization probes) fused with 17-cassette vector and microbial screening.
 - **`fingerprint`** — DepMap/CCLE cell-line authentication, 2-line BIC mixture deconvolution, VerifyBamID `Contam_Alpha` MLE, pairwise kinship, and `.fpdb` v1 I/O. Ships a lazy-loaded built-in GRCh38 DepMap panel (180 SNPs × 1,042 lines, 64 KiB compressed) for zero-setup QC.
 - **`microbial` & `vector_cassettes`** — 5-probe blocked Bloom screening for unmapped reads with a genome-breadth Mycoplasma guard and chromatin spike-in hooks. Ships a lazy-loaded built-in GRCh38 panel covering 8 lab *Mycoplasma* species, 6 viruses, and 17 PerturbAtlas vector cassettes (~896 KiB compressed).
 - **`cohort`** — unified cross-assay `cohort-qc` driver merging RNA-seq, WES, and chromatin/Hi-C `.qc.tsv` and `.fp_sites.tsv.gz` outputs into `.cohort_qc.tsv`, `.cohort_kinship.tsv`, and `.cohort_swaps.tsv`.
@@ -53,7 +55,7 @@ Requires Rust 1.87+ (`edition = "2021"`). Building from source requires `cmake` 
 
 ## Safety and testing
 
-The workspace contains a single `unsafe` block: read-only `memmap2::Mmap::map` inside `genomics_core::container::ReadOnlyMmap`. Everything else in `genomics-core` is `#![deny(unsafe_code)]`, and both `genomics-qc` and `genomics-anno` are `#![forbid(unsafe_code)]`.
+The workspace contains a single `unsafe` block: read-only `memmap2::Mmap::map` inside `genomics_core::container::ReadOnlyMmap`. Everything else in `genomics-core` is `#![deny(unsafe_code)]`, and `genomics-qc`, `genomics-anno`, and `genomics-qc-cli` are `#![forbid(unsafe_code)]`.
 
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings

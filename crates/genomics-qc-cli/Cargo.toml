@@ -1,0 +1,24 @@
+[package]
+name = "genomics-qc-cli"
+description = "Fast, alignment-free, zero-index forensic QC CLI (`genomics-qc`) for raw FASTQ/FASTA streams: DepMap/CCLE cell-line authentication, 2-line mixture deconvolution, VerifyBamID contamination, assay-aware genetic sex, Mycoplasma/viral/cross-species & 17-cassette vector screening."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "../../README.md"
+exclude = [".DS_Store"]
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "genomics-qc"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+clap.workspace = true
+genomics-anno.workspace = true
+genomics-core.workspace = true
+genomics-qc.workspace = true

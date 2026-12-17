@@ -4,10 +4,11 @@ members = [
     "crates/genomics-core",
     "crates/genomics-qc",
     "crates/genomics-anno",
+    "crates/genomics-qc-cli",
 ]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 rust-version = "1.87"
 license = "MIT"
@@ -18,6 +19,7 @@ categories = ["science::bioinformatics"]
 
 [workspace.dependencies]
 bytemuck = { version = "1.21", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
 crc32fast = "1.4"
 flate2 = { version = "1.0", default-features = false, features = ["zlib-ng"] }
 memchr = "2.8"
@@ -31,7 +33,9 @@ thiserror = "2.0"
 tempfile = "3.14"
 
 # Internal workspace crates
-genomics-core = { version = "0.1.2", path = "crates/genomics-core" }
+genomics-core = { version = "0.1.3", path = "crates/genomics-core" }
+genomics-qc = { version = "0.1.3", path = "crates/genomics-qc" }
+genomics-anno = { version = "0.1.3", path = "crates/genomics-anno" }
 
 [profile.release]
 lto = "thin"

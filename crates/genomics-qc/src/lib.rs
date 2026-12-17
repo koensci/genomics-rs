@@ -7,6 +7,7 @@
 
 pub mod cohort;
 pub mod error;
+pub mod fastq_qc;
 pub mod fingerprint;
 pub mod microbial;
 pub mod sex;

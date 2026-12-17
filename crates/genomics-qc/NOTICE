@@ -33,3 +33,18 @@ Mycoplasma/Acholeplasma species and 6 oncogenic/laboratory viruses (EBV,
 HPV16, HPV18, HBV, SV40, Sendai), derived from NCBI RefSeq reference genomes
 (U.S. Government works in the Public Domain):
 https://www.ncbi.nlm.nih.gov/refseq/
+
+4. Embedded Built-In GRCh38 K-mer QC Probe Table
+   (`data/builtin_kmer_qc_probes.bin.gz`) — Public Domain / CC BY 4.0
+---------------------------------------------------------------------
+`data/builtin_kmer_qc_probes.bin.gz` contains genome-wide uniqueness-verified
+canonical 25-mer probes (178/180 DepMap fingerprinting SNPs + 26 spliced
+exon-junction SNP flanks + 3,600 assay-aware sex and autosomal normalization
+probes) derived from:
+
+- Genome Reference Consortium Human Build 38 (GRCh38 / RefSeq, Public Domain):
+  https://www.ncbi.nlm.nih.gov/grc/human
+- GENCODE Release 50 human gene annotation (EMBL-EBI, open access):
+  https://www.gencodegenes.org/
+- Fingerprinting SNP loci from Broad Institute DepMap Public (CC BY 4.0):
+  https://depmap.org/portal/

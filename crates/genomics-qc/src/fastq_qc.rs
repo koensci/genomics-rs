@@ -1,0 +1,2262 @@
+//! Alignment-free, zero-index single-pass forensic QC scanner for raw FASTQ/FASTA streams.
+//!
+//! Combines three forensic QC assays in a single rolling 2-bit k-mer pass directly over
+//! single-end, paired-end, interleaved, gzipped, or stdin (`-`) FASTQ/FASTA reads:
+//!
+//! 1. **Cell-line authentication & VerifyBamID contamination (`k = 25`)**:
+//!    Genotypes 178 genome-wide uniqueness-verified GRCh38 DepMap fingerprinting SNPs
+//!    (plus 26 GENCODE v50 spliced exon-junction SNP flanks) with exact SNP-base Phred
+//!    quality filtering and R1/R2 overlap deduplication, feeding [`authenticate_sample`].
+//! 2. **Assay-aware genetic sex QC (`k = 25`)**:
+//!    Auto-detects RNA-seq vs DNA (WES vs WGS/ATAC/ChIP/Hi-C) via constitutive autosomal
+//!    splice-junction probes (`occ == 0` in genomic GRCh38) and classifies sex using
+//!    `XIST` / 7 male-specific `chrY` RNA markers (with 1-bp Hamming guard against non-`chrY`
+//!    GRCh38) for RNA-seq and [`classify_dna_sex`] for DNA libraries, with `chrX` het-SNP rescue.
+//! 3. **Microbial, viral, cross-species & 17-cassette vector screening (`k = 25` + `k = 21`)**:
+//!    Reuses the rolling `fwd25`/`rc25` state to extract `canon21 = (fwd25 & MASK_21).min(rc25 >> 8)`
+//!    for the 17 built-in PerturbAtlas vector cassettes alongside [`MicrobialScreenIndex`]
+//!    (built-in 8 *Mycoplasma* + 6 viruses by default, or full `.gann`/`.lann` override).
+//!
+//! Output is strictly bit-identical across thread counts (`-t 1 == -t 4 == -t 8`) and emits
+//! `<out>.qc.tsv`, `<out>.fp_sites.tsv.gz`, `<out>.fingerprint.tsv`, and `<out>.microbial.tsv`
+//! directly compatible with [`crate::cohort::run_cohort_qc`].
+
+use crate::cohort::CANONICAL_QC_COLUMNS;
+use crate::error::{QcError, Result};
+use crate::fingerprint::{
+    authenticate_sample, builtin_depmap_panel, write_fingerprint_tsv, write_fp_sites_tsv_gz,
+    AssayProfile, FingerprintConfig, FingerprintPanel, SampleFingerprintReport, SiteCounts,
+};
+use crate::microbial::{
+    builtin_microbial_screen, summarize_microbial, write_microbial_tsv, MicrobialAccum,
+    MicrobialQcReport, MicrobialScreenIndex, SpikeInSpecies,
+};
+use crate::sex::{classify_dna_sex, DnaSexInput};
+use flate2::read::MultiGzDecoder;
+use genomics_core::bloom::BlockedBloom5;
+use genomics_core::io::fastq::{
+    FastqReader, PairedFastqReader, PairedQualChunk, QualFastqChunk,
+};
+use genomics_core::umi::UmiMode;
+use genomics_core::seq::{
+    canonical_chrom_bare, for_each_sampled_canonical_kmer, mix64, ASCII_TO_2BIT,
+};
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+const GQPRB_MAGIC: [u8; 8] = *b"GQPRB001";
+const GQPRB_VERSION: u32 = 1;
+const PROBE_K: usize = 25;
+const K25_MASK: u64 = (1u64 << 50) - 1;
+const K21_MASK: u64 = (1u64 << 42) - 1;
+/// 8,192 u64 words = 64 KiB L1-resident Bloom filter (~131 bits/key for 4,008 probes, FPR < 1e-11).
+const PROBE_BLOOM_WORDS: usize = 8_192;
+
+/// Probe category for assay-aware sex & normalization k-mers embedded in `builtin_kmer_qc_probes.bin.gz`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+#[repr(u8)]
+pub enum ProbeClass {
+    /// Exonic `XIST` 25-mers (`chrX`, unique in GRCh38).
+    XistExon = 0,
+    /// Exonic male-specific `chrY` 25-mers (`RPS4Y1`, `DDX3Y`, `KDM5D`, `UTY`, `EIF1AY`, `ZFY`, `USP9Y`; unique + 1-bp Hamming-guarded against non-`chrY` GRCh38).
+    ChrYRnaExon = 1,
+    /// Exonic non-PAR `chrX` 25-mers across diverse `chrX` genes (excluding `XIST`).
+    ChrXNonParExon = 2,
+    /// Exonic autosomal housekeeping 25-mers across 25 ubiquitous `chr1`–`chr22` genes.
+    AutoHousekeepingExon = 3,
+    /// Constitutive autosomal exon–exon splice-junction 25-mers (`occ == 0` in genomic GRCh38).
+    AutoSpliceJunction = 4,
+    /// Genomic `chrY` MSY X-degenerate 25-mers (unique + 1-bp Hamming-guarded against non-`chrY` GRCh38).
+    ChrYMsyGenomic = 5,
+    /// Genomic non-PAR `chrX` 25-mers.
+    ChrXNonParGenomic = 6,
+    /// Genomic autosomal 25-mers evenly distributed across `chr1`–`chr22`.
+    AutoGenomic = 7,
+}
+
+impl ProbeClass {
+    /// Total number of probe classes.
+    pub const COUNT: usize = 8;
+
+    /// Decode a `u8` discriminant into a [`ProbeClass`].
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::XistExon),
+            1 => Some(Self::ChrYRnaExon),
+            2 => Some(Self::ChrXNonParExon),
+            3 => Some(Self::AutoHousekeepingExon),
+            4 => Some(Self::AutoSpliceJunction),
+            5 => Some(Self::ChrYMsyGenomic),
+            6 => Some(Self::ChrXNonParGenomic),
+            7 => Some(Self::AutoGenomic),
+            _ => None,
+        }
+    }
+}
+
+/// One uniqueness-verified canonical 25-mer flanking probe for a DepMap fingerprinting SNP.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SnpKmerProbe {
+    /// Canonical 2-bit encoded 25-mer (`fwd.min(rc)`).
+    pub canon_kmer: u64,
+    /// Index into `builtin_depmap_panel().fp_snps()` (`0..180`).
+    pub snp_idx: u16,
+    /// 0-based position of the SNP base within the genomic `+` orientation 25-mer (`0..25`).
+    pub snp_offset: u8,
+    /// `true` if this probe carries the ALT allele; `false` for REF.
+    pub is_alt: bool,
+    /// `true` if the genomic `+` orientation 25-mer is canonical (`fwd <= rc`).
+    pub fwd_is_canon: bool,
+    /// `true` if this probe spans an annotated GENCODE v50 splice junction (`occ == 0` in genomic GRCh38).
+    pub is_spliced: bool,
+}
+
+impl SnpKmerProbe {
+    /// 0-based position of the SNP base within the canonical orientation 25-mer (`0..25`).
+    #[inline]
+    pub const fn canon_snp_offset(self) -> u8 {
+        if self.fwd_is_canon {
+            self.snp_offset
+        } else {
+            (PROBE_K as u8 - 1) - self.snp_offset
+        }
+    }
+}
+
+/// One uniqueness-verified canonical 25-mer probe for sex or autosomal assay normalization.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SexKmerProbe {
+    /// Canonical 2-bit encoded 25-mer (`fwd.min(rc)`).
+    pub canon_kmer: u64,
+    /// Probe class.
+    pub class: ProbeClass,
+}
+
+/// Owned in-memory GRCh38 k-mer QC probe table decoded from `GQPRB001`.
+#[derive(Clone, Debug)]
+pub struct OwnedKmerQcProbes {
+    /// Probe k-mer length (`25`).
+    pub k: usize,
+    /// All SNP REF/ALT flanking probes sorted by `canon_kmer`.
+    pub snp_probes: Vec<SnpKmerProbe>,
+    /// All sex and autosomal normalization probes sorted by `canon_kmer`.
+    pub sex_probes: Vec<SexKmerProbe>,
+    /// Number of probes in each [`ProbeClass`].
+    pub class_probe_counts: [u32; ProbeClass::COUNT],
+}
+
+fn read_leb128_u64(raw: &[u8], pos: &mut usize) -> Result<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    loop {
+        if *pos >= raw.len() {
+            return Err(QcError::InvalidParam(
+                "truncated GQPRB LEB128 varint".into(),
+            ));
+        }
+        let b = raw[*pos];
+        *pos += 1;
+        if shift >= 64 {
+            return Err(QcError::InvalidParam(
+                "overflow in GQPRB LEB128 varint".into(),
+            ));
+        }
+        val |= ((b & 0x7F) as u64) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(val);
+        }
+        shift += 7;
+    }
+}
+
+impl OwnedKmerQcProbes {
+    /// Decompress and decode a gzipped `GQPRB001` probe table payload.
+    pub fn from_gz_bytes(gz_bytes: &[u8]) -> Result<Self> {
+        let mut dec = MultiGzDecoder::new(gz_bytes);
+        let mut raw = Vec::new();
+        dec.read_to_end(&mut raw)?;
+        Self::from_bytes(&raw)
+    }
+
+    /// Decode an uncompressed `GQPRB001` probe table payload.
+    pub fn from_bytes(raw: &[u8]) -> Result<Self> {
+        let mut pos = 0usize;
+        let read_exact = |p: &mut usize, n: usize| -> Result<&[u8]> {
+            let end = p
+                .checked_add(n)
+                .ok_or_else(|| QcError::InvalidParam("GQPRB offset overflow".into()))?;
+            if end > raw.len() {
+                return Err(QcError::InvalidParam("truncated GQPRB payload".into()));
+            }
+            let slice = &raw[*p..end];
+            *p = end;
+            Ok(slice)
+        };
+
+        let magic = read_exact(&mut pos, 8)?;
+        if magic != GQPRB_MAGIC {
+            return Err(QcError::InvalidParam(format!(
+                "invalid GQPRB magic {magic:?}"
+            )));
+        }
+        let version = u32::from_le_bytes(read_exact(&mut pos, 4)?.try_into().unwrap());
+        if version != GQPRB_VERSION {
+            return Err(QcError::InvalidParam(format!(
+                "unsupported GQPRB version {version}"
+            )));
+        }
+        let k = read_exact(&mut pos, 1)?[0] as usize;
+        if k != PROBE_K {
+            return Err(QcError::InvalidParam(format!(
+                "unsupported GQPRB k={k} (expected {PROBE_K})"
+            )));
+        }
+        let _reserved = read_exact(&mut pos, 3)?;
+        let num_snp = u32::from_le_bytes(read_exact(&mut pos, 4)?.try_into().unwrap()) as usize;
+        let num_sex = u32::from_le_bytes(read_exact(&mut pos, 4)?.try_into().unwrap()) as usize;
+
+        let mut snp_kmers = Vec::with_capacity(num_snp);
+        let mut prev = 0u64;
+        for _ in 0..num_snp {
+            let delta = read_leb128_u64(raw, &mut pos)?;
+            prev = prev
+                .checked_add(delta)
+                .ok_or_else(|| QcError::InvalidParam("GQPRB snp k-mer overflow".into()))?;
+            snp_kmers.push(prev);
+        }
+        let snp_idx_bytes = read_exact(&mut pos, num_snp * 2)?;
+        let snp_flags_bytes = read_exact(&mut pos, num_snp)?;
+        let mut snp_probes = Vec::with_capacity(num_snp);
+        for i in 0..num_snp {
+            let snp_idx = u16::from_le_bytes([snp_idx_bytes[i * 2], snp_idx_bytes[i * 2 + 1]]);
+            let packed = snp_flags_bytes[i];
+            let snp_offset = packed & 0x1F;
+            if (snp_offset as usize) >= k {
+                return Err(QcError::InvalidParam(format!(
+                    "GQPRB snp_offset {snp_offset} >= k={k}"
+                )));
+            }
+            snp_probes.push(SnpKmerProbe {
+                canon_kmer: snp_kmers[i],
+                snp_idx,
+                snp_offset,
+                is_alt: (packed & (1 << 5)) != 0,
+                fwd_is_canon: (packed & (1 << 6)) != 0,
+                is_spliced: (packed & (1 << 7)) != 0,
+            });
+        }
+
+        let mut sex_kmers = Vec::with_capacity(num_sex);
+        prev = 0;
+        for _ in 0..num_sex {
+            let delta = read_leb128_u64(raw, &mut pos)?;
+            prev = prev
+                .checked_add(delta)
+                .ok_or_else(|| QcError::InvalidParam("GQPRB sex k-mer overflow".into()))?;
+            sex_kmers.push(prev);
+        }
+        let sex_cls_bytes = read_exact(&mut pos, num_sex)?;
+        let mut sex_probes = Vec::with_capacity(num_sex);
+        let mut class_probe_counts = [0u32; ProbeClass::COUNT];
+        for i in 0..num_sex {
+            let class = ProbeClass::from_u8(sex_cls_bytes[i]).ok_or_else(|| {
+                QcError::InvalidParam(format!("invalid GQPRB ProbeClass {}", sex_cls_bytes[i]))
+            })?;
+            class_probe_counts[class as usize] += 1;
+            sex_probes.push(SexKmerProbe {
+                canon_kmer: sex_kmers[i],
+                class,
+            });
+        }
+
+        Ok(Self {
+            k,
+            snp_probes,
+            sex_probes,
+            class_probe_counts,
+        })
+    }
+}
+
+static BUILTIN_KMER_QC_PROBES_GZ: &[u8] = include_bytes!("../data/builtin_kmer_qc_probes.bin.gz");
+
+/// Lazy-loaded (`OnceLock`) embedded GRCh38 uniqueness-verified `k = 25` QC probe table
+/// (~23.3 KiB compressed: 408 SNP REF/ALT probes covering 178/180 DepMap SNPs + 26 spliced
+/// exon-junction flanks, and 3,600 assay-aware sex/autosomal normalization probes).
+pub fn builtin_kmer_qc_probes() -> &'static OwnedKmerQcProbes {
+    static CACHE: OnceLock<OwnedKmerQcProbes> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        OwnedKmerQcProbes::from_gz_bytes(BUILTIN_KMER_QC_PROBES_GZ)
+            .expect("embedded builtin_kmer_qc_probes.bin.gz must decode cleanly")
+    })
+}
+
+/// Input FASTQ/FASTA stream specification (supports plain, `.gz`/BGZF, FIFOs, and `-` stdin).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FastqQcInput {
+    /// Single-end FASTQ/FASTA path (or `"-"` for stdin).
+    SingleEnd(PathBuf),
+    /// Separate paired-end R1 and R2 FASTQ/FASTA paths.
+    PairedEnd { r1: PathBuf, r2: PathBuf },
+    /// Single interleaved paired-end FASTQ/FASTA stream (or `"-"` for stdin).
+    Interleaved(PathBuf),
+}
+
+/// User-selected assay mode for sex calling and fingerprint profile presets.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub enum QcAssayMode {
+    /// Automatically infer RNA vs DNA (WES vs WGS/ATAC/ChIP/Hi-C) from splice-junction and exonic probes.
+    #[default]
+    Auto,
+    /// Force RNA-seq mode (`XIST` / `chrY` RNA markers + `AssayProfile::RnaSeq`).
+    Rna,
+    /// Force DNA mode (`classify_dna_sex` + `AssayProfile::DnaWes` or `AssayProfile::Chromatin`).
+    Dna,
+}
+
+impl QcAssayMode {
+    /// Parse a CLI/config assay string (`"auto"`, `"rna"`, `"dna"`).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "rna" | "rna-seq" | "rnaseq" => Some(Self::Rna),
+            "dna" | "wes" | "wgs" | "atac" | "chip" | "hic" | "chromatin" => Some(Self::Dna),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase label for this assay mode.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Rna => "rna",
+            Self::Dna => "dna",
+        }
+    }
+}
+
+/// Inferred library assay class used to select sex and fingerprinting models.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum InferredAssay {
+    /// RNA-seq (polyA or total RNA; confirmed via constitutive autosomal splice-junction probes).
+    Rna,
+    /// DNA whole-exome or targeted exonic capture (strong exonic-over-genomic enrichment without splice junctions).
+    DnaWes,
+    /// Whole-genome, ATAC-seq, CUT&RUN, CUT&Tag, ChIP-seq, or Hi-C DNA library.
+    Dna,
+}
+
+impl InferredAssay {
+    /// Canonical `.qc.tsv` `Assay_Inferred` string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rna => "RNA",
+            Self::DnaWes => "DNA_WES",
+            Self::Dna => "DNA",
+        }
+    }
+
+    /// Matching [`AssayProfile`] preset for [`FingerprintConfig::for_profile`].
+    pub const fn fingerprint_profile(self) -> AssayProfile {
+        match self {
+            Self::Rna => AssayProfile::RnaSeq,
+            Self::DnaWes => AssayProfile::DnaWes,
+            Self::Dna => AssayProfile::Chromatin,
+        }
+    }
+}
+
+/// Configuration for [`scan_fastq_qc`].
+#[derive(Clone, Debug)]
+pub struct FastqQcConfig {
+    /// Sample identifier emitted into `.qc.tsv` and `.fingerprint.tsv`.
+    pub sample_name: String,
+    /// Maximum reads (SE) or read pairs (PE/interleaved) to scan (`0` = unlimited; default `5_000_000`).
+    pub max_reads: usize,
+    /// Number of worker threads (`1` = deterministic inline; `-t 1 == -t 4 == -t 8` bit-identical).
+    pub threads: usize,
+    /// Minimum Phred base quality at the exact SNP base position (default `20`; ignored for FASTA).
+    pub min_bq: u8,
+    /// Assay classification mode (`Auto`, `Rna`, or `Dna`).
+    pub assay: QcAssayMode,
+    /// Reads/pairs per wave (default `16_384`, keeping Max RSS well below 50 MB).
+    pub wave_size: usize,
+}
+
+impl Default for FastqQcConfig {
+    fn default() -> Self {
+        Self {
+            sample_name: "SAMPLE".to_owned(),
+            max_reads: 5_000_000,
+            threads: 1,
+            min_bq: 20,
+            assay: QcAssayMode::Auto,
+            wave_size: 16_384,
+        }
+    }
+}
+
+/// Optional external panel overrides (e.g. from a `.gann` / `.lann` companion database).
+///
+/// Any `None` field automatically falls back to the embedded built-in GRCh38 DepMap and
+/// *Mycoplasma*/viral/17-vector panels, preserving the acyclic crate DAG (`genomics-qc` never
+/// depends on `genomics-anno`).
+#[derive(Default)]
+pub struct FastqQcExternalPanels<'a> {
+    /// Optional external [`FingerprintPanel`] override (SNPs are mapped onto the built-in probe
+    /// table by `(canonical_chrom_bare, pos, ref_base, alt_base)`).
+    pub fp_panel: Option<&'a dyn FingerprintPanel>,
+    /// Optional external [`MicrobialScreenIndex`] override (defaults to [`builtin_microbial_screen`]).
+    pub microbial_index: Option<&'a MicrobialScreenIndex<'a>>,
+}
+
+/// Sex & assay-detection telemetry emitted by [`scan_fastq_qc`].
+#[derive(Clone, Debug)]
+pub struct FastqQcSexReport {
+    /// Final inferred sex label (`Female`, `Male`, `Ambiguous_XX_XY`, `XX`, `XY`, `XXY_or_Mixed_Sex`,
+    /// `Mixed_Sex_or_ChrY_Loss`, `XX_or_X0`, `X0_or_Uncertain`, or `Uncertain`).
+    pub inferred_sex: &'static str,
+    /// Inferred assay (`RNA`, `DNA_WES`, or `DNA`).
+    pub assay_inferred: InferredAssay,
+    /// Fragment hits per [`ProbeClass`] (deduplicated per read/pair).
+    pub class_frags: [u64; ProbeClass::COUNT],
+    /// Total probe hits per [`ProbeClass`] (including multiple probes per fragment).
+    pub class_probe_hits: [u64; ProbeClass::COUNT],
+    /// Distinct probes hit at least once per [`ProbeClass`].
+    pub class_distinct_probes: [u32; ProbeClass::COUNT],
+    /// `XIST` exonic fragments per million scanned fragments.
+    pub xist_rpm: f64,
+    /// Male-specific `chrY` RNA exonic fragments per million scanned fragments.
+    pub chry_rpm: f64,
+    /// Normalized non-PAR `chrX` / autosomal dosage ratio.
+    pub chrx_auto_ratio: f64,
+    /// Normalized MSY X-degenerate `chrY` / autosomal dosage ratio.
+    pub chry_auto_ratio: f64,
+    /// Covered non-PAR `chrX` fingerprint SNPs (`dp >= 5`).
+    pub chrx_covered_snps: usize,
+    /// Heterozygous non-PAR `chrX` fingerprint SNPs.
+    pub chrx_het_snps: usize,
+}
+
+/// Complete forensic QC report returned by [`scan_fastq_qc`].
+#[derive(Clone, Debug)]
+pub struct FastqQcReport {
+    pub sample_name: String,
+    pub reads_scanned: u64,
+    pub is_paired: bool,
+    pub assay_inferred: InferredAssay,
+    pub fp_covered_snps: usize,
+    pub fp_mean_dp: f64,
+    pub site_counts: Vec<SiteCounts>,
+    pub fingerprint: SampleFingerprintReport,
+    pub sex: FastqQcSexReport,
+    pub microbial: MicrobialQcReport,
+    pub contam_status: &'static str,
+    pub vector_status: &'static str,
+    pub vector_top_hit: String,
+    pub microbial_top_hit: String,
+    pub mouse_pct: f64,
+}
+
+#[derive(Copy, Clone, Debug)]
+enum PackedProbeHit {
+    Snp {
+        target_snp_idx: u16,
+        canon_snp_offset: u8,
+        is_alt: bool,
+        fwd_is_canon: bool,
+    },
+    Sex {
+        class: ProbeClass,
+        probe_id: u16,
+    },
+}
+
+/// Per-worker / per-chunk deterministic accumulator merged in chunk order.
+#[derive(Clone, Debug)]
+pub struct FastqQcAccum {
+    pub reads_scanned: u64,
+    pub site_counts: Vec<SiteCounts>,
+    pub sex_class_frags: [u64; ProbeClass::COUNT],
+    pub sex_probe_hits: [u64; ProbeClass::COUNT],
+    pub sex_distinct_bits: Vec<u64>,
+    pub microbial: MicrobialAccum,
+}
+
+impl FastqQcAccum {
+    fn new(num_snps: usize, num_sex_probes: usize, num_taxa: usize) -> Self {
+        Self {
+            reads_scanned: 0,
+            site_counts: vec![SiteCounts::default(); num_snps],
+            sex_class_frags: [0u64; ProbeClass::COUNT],
+            sex_probe_hits: [0u64; ProbeClass::COUNT],
+            sex_distinct_bits: vec![0u64; num_sex_probes.div_ceil(64)],
+            microbial: MicrobialAccum::new(num_taxa),
+        }
+    }
+
+    fn merge_from(&mut self, other: Self) {
+        self.reads_scanned = self.reads_scanned.saturating_add(other.reads_scanned);
+        for (dst, src) in self.site_counts.iter_mut().zip(other.site_counts) {
+            dst.merge_from(src);
+        }
+        for i in 0..ProbeClass::COUNT {
+            self.sex_class_frags[i] = self.sex_class_frags[i].saturating_add(other.sex_class_frags[i]);
+            self.sex_probe_hits[i] = self.sex_probe_hits[i].saturating_add(other.sex_probe_hits[i]);
+        }
+        for (dst, src) in self.sex_distinct_bits.iter_mut().zip(other.sex_distinct_bits) {
+            *dst |= src;
+        }
+        self.microbial.merge_from(other.microbial);
+    }
+}
+
+/// Reusable fused rolling 2-bit k-mer scanner backed by an L1-cache-resident 64 KiB Bloom filter.
+pub struct FastqQcScanner<'a> {
+    probes: &'static OwnedKmerQcProbes,
+    fp_panel: &'a dyn FingerprintPanel,
+    microbial: &'a MicrobialScreenIndex<'a>,
+    probe_bloom: BlockedBloom5,
+    probe_map: FxHashMap<u64, PackedProbeHit>,
+    sex_probe_classes: Vec<ProbeClass>,
+    min_bq: u8,
+    mapped_snp_probes: usize,
+}
+
+impl<'a> FastqQcScanner<'a> {
+    /// Construct a fused QC scanner using the embedded GRCh38 probe table and optional external panels.
+    pub fn new(panels: FastqQcExternalPanels<'a>, min_bq: u8) -> Self {
+        let probes = builtin_kmer_qc_probes();
+        let builtin_fp = builtin_depmap_panel();
+        let fp_panel: &'a dyn FingerprintPanel = panels.fp_panel.unwrap_or(builtin_fp);
+        let microbial: &'a MicrobialScreenIndex<'a> = match panels.microbial_index {
+            Some(m) => m,
+            None => builtin_microbial_screen(),
+        };
+
+        // Map built-in SNP indices (0..builtin_fp.num_snps()) onto active fp_panel indices.
+        let mut builtin_to_target: Vec<Option<u16>> = vec![None; builtin_fp.num_snps()];
+        if panels.fp_panel.is_none() {
+            for (i, slot) in builtin_to_target.iter_mut().enumerate() {
+                *slot = Some(i as u16);
+            }
+        } else {
+            type ExtSnpEntry = (u16, Option<(u8, u8)>);
+            let mut ext_by_pos: FxHashMap<(String, u32), Vec<ExtSnpEntry>> =
+                FxHashMap::default();
+            for ext_i in 0..fp_panel.num_snps() {
+                let (c, p) = fp_panel.snp_chrom_pos(ext_i);
+                let bare = canonical_chrom_bare(c);
+                let alleles = fp_panel.snp_ref_alt_bases(ext_i);
+                if let Ok(ext_u16) = u16::try_from(ext_i) {
+                    ext_by_pos.entry((bare, p)).or_default().push((ext_u16, alleles));
+                }
+            }
+            for (bi, snp) in builtin_fp.fp_snps().iter().enumerate() {
+                let bare = builtin_fp.chrom_canonical_name(snp.chrom_id).to_owned();
+                let (bref, balt) = (snp.ref_base(), snp.alt_base());
+                if let Some(cands) = ext_by_pos.get(&(bare, snp.pos)) {
+                    for &(ext_i, alleles) in cands {
+                        if alleles.is_none_or(|(er, ea)| {
+                            er.eq_ignore_ascii_case(&bref) && ea.eq_ignore_ascii_case(&balt)
+                        }) {
+                            builtin_to_target[bi] = Some(ext_i);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut probe_bloom = BlockedBloom5::with_words(PROBE_BLOOM_WORDS);
+        let total_entries = probes.snp_probes.len() + probes.sex_probes.len();
+        let mut probe_map = FxHashMap::with_capacity_and_hasher(total_entries, Default::default());
+        let mut mapped_snp_probes = 0usize;
+
+        for p in &probes.snp_probes {
+            let Some(Some(target_snp_idx)) = builtin_to_target.get(p.snp_idx as usize).copied()
+            else {
+                continue;
+            };
+            probe_bloom.insert_mixed(mix64(p.canon_kmer));
+            probe_map.insert(
+                p.canon_kmer,
+                PackedProbeHit::Snp {
+                    target_snp_idx,
+                    canon_snp_offset: p.canon_snp_offset(),
+                    is_alt: p.is_alt,
+                    fwd_is_canon: p.fwd_is_canon,
+                },
+            );
+            mapped_snp_probes += 1;
+        }
+
+        let mut sex_probe_classes = Vec::with_capacity(probes.sex_probes.len());
+        for (pid, sp) in probes.sex_probes.iter().enumerate() {
+            probe_bloom.insert_mixed(mix64(sp.canon_kmer));
+            probe_map.insert(
+                sp.canon_kmer,
+                PackedProbeHit::Sex {
+                    class: sp.class,
+                    probe_id: pid as u16,
+                },
+            );
+            sex_probe_classes.push(sp.class);
+        }
+
+        Self {
+            probes,
+            fp_panel,
+            microbial,
+            probe_bloom,
+            probe_map,
+            sex_probe_classes,
+            min_bq,
+            mapped_snp_probes,
+        }
+    }
+
+    /// Number of active SNP k-mer probes mapped onto the configured [`FingerprintPanel`].
+    #[inline]
+    pub fn mapped_snp_probes(&self) -> usize {
+        self.mapped_snp_probes
+    }
+
+    /// Allocate a fresh [`FastqQcAccum`] sized for this scanner's active panels.
+    pub fn new_accum(&self) -> FastqQcAccum {
+        FastqQcAccum::new(
+            self.fp_panel.num_snps(),
+            self.sex_probe_classes.len(),
+            self.microbial.num_taxa(),
+        )
+    }
+
+    /// Scan one read pair (or single-end read when `s2` is empty) in a single fused rolling 2-bit pass.
+    pub fn scan_pair_into(
+        &self,
+        s1: &[u8],
+        q1: &[u8],
+        s2: &[u8],
+        q2: &[u8],
+        acc: &mut FastqQcAccum,
+    ) {
+        acc.reads_scanned += 1;
+
+        let mut pair_snps: SmallVec<[(u16, bool, bool, u8); 4]> = SmallVec::new();
+        let mut pair_sex_mask = 0u8;
+        let mut vec_hits: SmallVec<[(u16, u64); 16]> = SmallVec::new();
+        let mut micro_hits: SmallVec<[(u32, u16); 16]> = SmallVec::new();
+
+        let use_fused_micro =
+            self.microbial.has_microbial_kmers() && self.microbial.k() == PROBE_K;
+        let micro_stride_mask = self.microbial.stride_mask();
+        let min_q_ascii = 33u8.saturating_add(self.min_bq);
+
+        self.scan_one_read(
+            s1,
+            q1,
+            min_q_ascii,
+            use_fused_micro,
+            micro_stride_mask,
+            &mut pair_snps,
+            &mut pair_sex_mask,
+            &mut vec_hits,
+            &mut micro_hits,
+            acc,
+        );
+        if !s2.is_empty() {
+            self.scan_one_read(
+                s2,
+                q2,
+                min_q_ascii,
+                use_fused_micro,
+                micro_stride_mask,
+                &mut pair_snps,
+                &mut pair_sex_mask,
+                &mut vec_hits,
+                &mut micro_hits,
+                acc,
+            );
+        }
+
+        // Fallback microbial scan if an external DB uses k != 25
+        if self.microbial.has_microbial_kmers() && !use_fused_micro {
+            let mk = self.microbial.k();
+            for_each_sampled_canonical_kmer(s1, mk, micro_stride_mask, |canon| {
+                if let Some(h) = self.microbial.lookup_kmer(canon) {
+                    micro_hits.push(h);
+                }
+            });
+            if !s2.is_empty() {
+                for_each_sampled_canonical_kmer(s2, mk, micro_stride_mask, |canon| {
+                    if let Some(h) = self.microbial.lookup_kmer(canon) {
+                        micro_hits.push(h);
+                    }
+                });
+            }
+        }
+
+        // Deduplicate overlapping R1/R2 SNP observations within the same fragment
+        if pair_snps.len() == 1 {
+            let (si, is_alt, is_fwd, _) = pair_snps[0];
+            record_site_obs(&mut acc.site_counts[si as usize], is_alt, is_fwd);
+        } else if pair_snps.len() > 1 {
+            pair_snps.sort_unstable_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| b.3.cmp(&a.3))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            let mut idx = 0usize;
+            while idx < pair_snps.len() {
+                let si = pair_snps[idx].0;
+                let start = idx;
+                while idx < pair_snps.len() && pair_snps[idx].0 == si {
+                    idx += 1;
+                }
+                let grp = &pair_snps[start..idx];
+                let first_alt = grp[0].1;
+                let all_agree = grp.iter().all(|g| g.1 == first_alt);
+                if all_agree {
+                    record_site_obs(&mut acc.site_counts[si as usize], first_alt, grp[0].2);
+                } else {
+                    // Discordant R1/R2 overlap: resolve only if top BQ beats opposing allele by >= 5
+                    let best_ref = grp
+                        .iter()
+                        .filter(|g| !g.1)
+                        .map(|g| (g.3, g.2))
+                        .max_by_key(|x| x.0);
+                    let best_alt = grp
+                        .iter()
+                        .filter(|g| g.1)
+                        .map(|g| (g.3, g.2))
+                        .max_by_key(|x| x.0);
+                    if let (Some((rq, rf)), Some((aq, af))) = (best_ref, best_alt) {
+                        if rq >= aq.saturating_add(5) {
+                            record_site_obs(&mut acc.site_counts[si as usize], false, rf);
+                        } else if aq >= rq.saturating_add(5) {
+                            record_site_obs(&mut acc.site_counts[si as usize], true, af);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Record fragment-deduplicated sex/normalization class counts
+        if pair_sex_mask != 0 {
+            let mut m = pair_sex_mask;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                acc.sex_class_frags[bit] += 1;
+                m &= m - 1;
+            }
+        }
+
+        // Record microbial + vector hits (fast path skips consensus work on 99.9%+ clean human reads)
+        if vec_hits.is_empty() && micro_hits.is_empty() {
+            acc.microbial.unmapped_screened += 1;
+        } else {
+            self.microbial.record_fused_pair_hits(
+                s1,
+                s2,
+                &mut vec_hits,
+                &mut micro_hits,
+                &mut acc.microbial,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn scan_one_read(
+        &self,
+        seq: &[u8],
+        qual: &[u8],
+        min_q_ascii: u8,
+        use_fused_micro: bool,
+        micro_stride_mask: u64,
+        pair_snps: &mut SmallVec<[(u16, bool, bool, u8); 4]>,
+        pair_sex_mask: &mut u8,
+        vec_hits: &mut SmallVec<[(u16, u64); 16]>,
+        micro_hits: &mut SmallVec<[(u32, u16); 16]>,
+        acc: &mut FastqQcAccum,
+    ) {
+        if seq.len() < 21 {
+            return;
+        }
+        let has_qual = !qual.is_empty() && qual.len() == seq.len();
+        let mut fwd = 0u64;
+        let mut rc = 0u64;
+        let mut valid = 0usize;
+
+        for (i, &b) in seq.iter().enumerate() {
+            let c = ASCII_TO_2BIT[b as usize];
+            if c >= 4 {
+                fwd = 0;
+                rc = 0;
+                valid = 0;
+                continue;
+            }
+            let c64 = c as u64;
+            fwd = ((fwd << 2) | c64) & K25_MASK;
+            rc = (rc >> 2) | ((c64 ^ 3) << 48);
+            valid += 1;
+
+            // Built-in 17-cassette 21-mer vector screen (stride 4 until first hit, then stride 1)
+            if valid >= 21 && ((valid & 3) == 1 || !vec_hits.is_empty()) {
+                let fwd21 = fwd & K21_MASK;
+                let rc21 = rc >> 8;
+                let canon21 = fwd21.min(rc21);
+                if let Some(vi) = self.microbial.lookup_vector_21mer(canon21) {
+                    vec_hits.push((vi, canon21));
+                }
+            }
+
+            if valid >= PROBE_K {
+                let canon25 = fwd.min(rc);
+                let h = mix64(canon25);
+
+                // 1. L1-resident Bloom check for SNP + Sex/Auto probes
+                if self.probe_bloom.contains_mixed(h) {
+                    if let Some(&hit) = self.probe_map.get(&canon25) {
+                        match hit {
+                            PackedProbeHit::Snp {
+                                target_snp_idx,
+                                canon_snp_offset,
+                                is_alt,
+                                fwd_is_canon,
+                            } => {
+                                let read_is_canon_fwd = fwd <= rc;
+                                let start = i + 1 - PROBE_K;
+                                let snp_read_pos = if read_is_canon_fwd {
+                                    start + (canon_snp_offset as usize)
+                                } else {
+                                    start + ((PROBE_K - 1) - (canon_snp_offset as usize))
+                                };
+                                let bq_ascii = if has_qual { qual[snp_read_pos] } else { 255 };
+                                if bq_ascii >= min_q_ascii {
+                                    let is_fwd_strand = read_is_canon_fwd == fwd_is_canon;
+                                    pair_snps.push((
+                                        target_snp_idx,
+                                        is_alt,
+                                        is_fwd_strand,
+                                        bq_ascii,
+                                    ));
+                                }
+                            }
+                            PackedProbeHit::Sex { class, probe_id } => {
+                                *pair_sex_mask |= 1u8 << (class as u8);
+                                acc.sex_probe_hits[class as usize] += 1;
+                                let pid = probe_id as usize;
+                                acc.sex_distinct_bits[pid >> 6] |= 1u64 << (pid & 63);
+                            }
+                        }
+                    }
+                }
+
+                // 2. Microbial 25-mer check (sampled hash mask)
+                if use_fused_micro && (h & micro_stride_mask) == 0 {
+                    if let Some(mhit) = self.microbial.lookup_kmer_premixed(canon25, h) {
+                        micro_hits.push(mhit);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Finalize an accumulated scan into a full [`FastqQcReport`].
+    pub fn finalize(
+        &self,
+        acc: FastqQcAccum,
+        cfg: &FastqQcConfig,
+        is_paired: bool,
+    ) -> FastqQcReport {
+        // Count distinct probes hit per ProbeClass
+        let mut class_distinct = [0u32; ProbeClass::COUNT];
+        for (pid, &cls) in self.sex_probe_classes.iter().enumerate() {
+            if ((acc.sex_distinct_bits[pid >> 6] >> (pid & 63)) & 1) != 0 {
+                class_distinct[cls as usize] += 1;
+            }
+        }
+
+        let assay_inferred = infer_assay(
+            cfg.assay,
+            &acc.sex_class_frags,
+            &class_distinct,
+            &self.probes.class_probe_counts,
+        );
+
+        let fp_cfg = FingerprintConfig::for_profile(assay_inferred.fingerprint_profile());
+        let fingerprint = authenticate_sample(self.fp_panel, &acc.site_counts, &fp_cfg, None);
+
+        // Compute covered SNP depth stats & non-PAR chrX het SNP counts
+        let mut fp_covered_snps = 0usize;
+        let mut fp_total_dp = 0u64;
+        let mut chrx_covered_snps = 0usize;
+        let mut chrx_het_snps = 0usize;
+        for (si, sc) in acc.site_counts.iter().enumerate() {
+            let dp = sc.depth();
+            if dp > 0 {
+                fp_covered_snps += 1;
+                fp_total_dp += dp as u64;
+            }
+            if self.fp_panel.snp_is_chrx(si) && dp >= 5 {
+                chrx_covered_snps += 1;
+                let alt = sc.alt_total();
+                let r = sc.ref_total();
+                let vaf = (alt as f64) / (dp as f64);
+                if alt >= 2 && r >= 2 && (0.15..=0.85).contains(&vaf) {
+                    chrx_het_snps += 1;
+                }
+            }
+        }
+        let fp_mean_dp = if fp_covered_snps > 0 {
+            (fp_total_dp as f64) / (fp_covered_snps as f64)
+        } else {
+            0.0
+        };
+
+        let sex = classify_sex_from_probes(
+            assay_inferred,
+            acc.reads_scanned,
+            &acc.sex_class_frags,
+            &acc.sex_probe_hits,
+            &class_distinct,
+            &self.probes.class_probe_counts,
+            chrx_covered_snps,
+            chrx_het_snps,
+        );
+
+        let microbial = summarize_microbial(
+            self.microbial,
+            &acc.microbial,
+            acc.reads_scanned.max(1),
+            SpikeInSpecies::None,
+            u64::MAX,
+        );
+
+        let contam = &fingerprint.ref_free_contam;
+        let contam_status = if contam.hom_sites_tested < 15 {
+            "Insufficient"
+        } else if contam.estimated_alpha >= 0.05 {
+            "Contaminated"
+        } else if contam.estimated_alpha >= 0.02 {
+            "Low_Trace"
+        } else {
+            "Clean"
+        };
+
+        // Vector & top microbial summary telemetry
+        let mut top_vec: Option<(&str, f64)> = None;
+        let mut top_micro: Option<(&str, f64)> = None;
+        let mut mouse_reads = 0u64;
+        for t in &microbial.all_detected {
+            let lname = t.name.to_ascii_lowercase();
+            if lname.contains("mus_musculus") || lname.contains("mouse") {
+                mouse_reads = mouse_reads.saturating_add(t.reads);
+            }
+            if t.role == "Vector" {
+                if t.status == "Detected" && top_vec.is_none() {
+                    top_vec = Some((t.name.as_str(), t.rpm));
+                }
+            } else if matches!(t.status, "Detected" | "Contaminated" | "Low_Trace")
+                && top_micro.is_none()
+            {
+                top_micro = Some((t.name.as_str(), t.rpm));
+            }
+        }
+        let (vector_status, vector_top_hit) = match top_vec {
+            Some((nm, rpm)) => ("Detected", format!("{nm}:{rpm:.1}RPM")),
+            None => ("Clean", "None".to_owned()),
+        };
+        let microbial_top_hit = match top_micro {
+            Some((nm, rpm)) => format!("{nm}:{rpm:.1}RPM"),
+            None => "None".to_owned(),
+        };
+        let mouse_pct = if acc.reads_scanned > 0 {
+            100.0 * (mouse_reads as f64) / (acc.reads_scanned as f64)
+        } else {
+            0.0
+        };
+
+        FastqQcReport {
+            sample_name: cfg.sample_name.clone(),
+            reads_scanned: acc.reads_scanned,
+            is_paired,
+            assay_inferred,
+            fp_covered_snps,
+            fp_mean_dp,
+            site_counts: acc.site_counts,
+            fingerprint,
+            sex,
+            microbial,
+            contam_status,
+            vector_status,
+            vector_top_hit,
+            microbial_top_hit,
+            mouse_pct,
+        }
+    }
+}
+
+#[inline]
+fn record_site_obs(sc: &mut SiteCounts, is_alt: bool, is_fwd: bool) {
+    match (is_alt, is_fwd) {
+        (false, true) => sc.ref_fwd = sc.ref_fwd.saturating_add(1),
+        (false, false) => sc.ref_rev = sc.ref_rev.saturating_add(1),
+        (true, true) => sc.alt_fwd = sc.alt_fwd.saturating_add(1),
+        (true, false) => sc.alt_rev = sc.alt_rev.saturating_add(1),
+    }
+}
+
+fn infer_assay(
+    mode: QcAssayMode,
+    class_frags: &[u64; ProbeClass::COUNT],
+    class_distinct: &[u32; ProbeClass::COUNT],
+    probe_counts: &[u32; ProbeClass::COUNT],
+) -> InferredAssay {
+    let sj_frags = class_frags[ProbeClass::AutoSpliceJunction as usize];
+    let sj_distinct = class_distinct[ProbeClass::AutoSpliceJunction as usize];
+    let hk_frags = class_frags[ProbeClass::AutoHousekeepingExon as usize];
+    let gen_frags = class_frags[ProbeClass::AutoGenomic as usize];
+
+    let hk_n = probe_counts[ProbeClass::AutoHousekeepingExon as usize].max(1) as f64;
+    let gen_n = probe_counts[ProbeClass::AutoGenomic as usize].max(1) as f64;
+    let hk_per_probe = (hk_frags as f64) / hk_n;
+    let gen_per_probe = (gen_frags as f64) / gen_n;
+
+    let classify_dna_subtype = || -> InferredAssay {
+        if hk_frags >= 50 && hk_per_probe >= 4.0 * gen_per_probe.max(0.01) {
+            InferredAssay::DnaWes
+        } else {
+            InferredAssay::Dna
+        }
+    };
+
+    match mode {
+        QcAssayMode::Rna => InferredAssay::Rna,
+        QcAssayMode::Dna => classify_dna_subtype(),
+        QcAssayMode::Auto => {
+            let sj_ratio = if hk_frags > 0 {
+                (sj_frags as f64) / (hk_frags as f64)
+            } else if sj_frags > 0 {
+                1.0
+            } else {
+                0.0
+            };
+            let is_rna = (sj_frags >= 10 && sj_distinct >= 3 && sj_ratio >= 0.01)
+                || (sj_frags >= 25 && sj_distinct >= 5);
+            if is_rna {
+                InferredAssay::Rna
+            } else {
+                classify_dna_subtype()
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_sex_from_probes(
+    assay: InferredAssay,
+    reads_scanned: u64,
+    class_frags: &[u64; ProbeClass::COUNT],
+    class_probe_hits: &[u64; ProbeClass::COUNT],
+    class_distinct: &[u32; ProbeClass::COUNT],
+    probe_counts: &[u32; ProbeClass::COUNT],
+    chrx_covered_snps: usize,
+    chrx_het_snps: usize,
+) -> FastqQcSexReport {
+    let denom = reads_scanned.max(1) as f64;
+    let xist_frags = class_frags[ProbeClass::XistExon as usize];
+    let xist_distinct = class_distinct[ProbeClass::XistExon as usize];
+    let chry_rna_frags = class_frags[ProbeClass::ChrYRnaExon as usize];
+    let chry_rna_distinct = class_distinct[ProbeClass::ChrYRnaExon as usize];
+    let hk_frags = class_frags[ProbeClass::AutoHousekeepingExon as usize];
+
+    let xist_rpm = 1e6 * (xist_frags as f64) / denom;
+    let chry_rpm = 1e6 * (chry_rna_frags as f64) / denom;
+    let chrx_het_rate = if chrx_covered_snps > 0 {
+        (chrx_het_snps as f64) / (chrx_covered_snps as f64)
+    } else {
+        0.0
+    };
+
+    if assay == InferredAssay::Rna {
+        // Compute exonic chrX/auto and chrY/auto ratios for telemetry
+        let auto_n = probe_counts[ProbeClass::AutoHousekeepingExon as usize].max(1) as f64;
+        let x_n = probe_counts[ProbeClass::ChrXNonParExon as usize].max(1) as f64;
+        let y_n = probe_counts[ProbeClass::ChrYRnaExon as usize].max(1) as f64;
+        let auto_rate = (hk_frags as f64) / auto_n;
+        let chrx_auto_ratio = if auto_rate > 1e-9 {
+            ((class_frags[ProbeClass::ChrXNonParExon as usize] as f64) / x_n) / auto_rate
+        } else {
+            0.0
+        };
+        let chry_auto_ratio = if auto_rate > 1e-9 {
+            ((chry_rna_frags as f64) / y_n) / auto_rate
+        } else {
+            0.0
+        };
+
+        let male_y = chry_rna_frags >= 5 && chry_rna_distinct >= 3 && chry_rpm >= 10.0;
+        let female_xist = xist_frags >= 5 && xist_distinct >= 3 && xist_rpm >= 10.0;
+        let female_x_het = chrx_covered_snps >= 4 && chrx_het_snps >= 2 && chrx_het_rate >= 0.15;
+
+        // Guard against 1-2% flowcell index-hopping triggering false Ambiguous_XX_XY on a
+        // strongly single-sex RNA-seq sample (e.g. XIST=660 RPM with 8-12 RPM male bleed).
+        let male_y_strong = chry_rna_frags >= 15
+            && chry_rna_distinct >= 5
+            && chry_rpm >= 20.0
+            && chry_rpm >= 0.05 * xist_rpm;
+        let female_xist_strong = xist_frags >= 15
+            && xist_distinct >= 5
+            && xist_rpm >= 20.0
+            && xist_rpm >= 0.05 * chry_rpm;
+
+        let inferred_sex = if reads_scanned < 500 && !male_y && !female_xist {
+            "Uncertain"
+        } else if male_y && female_xist {
+            if male_y_strong && female_xist_strong {
+                "Ambiguous_XX_XY"
+            } else if xist_rpm >= chry_rpm {
+                "Female"
+            } else {
+                "Male"
+            }
+        } else if male_y {
+            "Male"
+        } else if female_xist || female_x_het {
+            "Female"
+        } else if hk_frags >= 2_000 && chry_rna_frags == 0 && chrx_het_snps >= 1 {
+            // XIST-silenced female line with absent chrY at high depth and chrX het support
+            "Female"
+        } else {
+            "Uncertain"
+        };
+
+        return FastqQcSexReport {
+            inferred_sex,
+            assay_inferred: assay,
+            class_frags: *class_frags,
+            class_probe_hits: *class_probe_hits,
+            class_distinct_probes: *class_distinct,
+            xist_rpm,
+            chry_rpm,
+            chrx_auto_ratio,
+            chry_auto_ratio,
+            chrx_covered_snps,
+            chrx_het_snps,
+        };
+    }
+
+    // DNA mode (WES uses exonic probes; WGS/ATAC/ChIP/Hi-C combines genomic + exonic probes)
+    let (auto_frags, chrx_frags, chry_frags, auto_probes, chrx_probes, chry_probes) =
+        if assay == InferredAssay::DnaWes {
+            (
+                class_frags[ProbeClass::AutoHousekeepingExon as usize],
+                class_frags[ProbeClass::ChrXNonParExon as usize],
+                class_frags[ProbeClass::ChrYRnaExon as usize],
+                probe_counts[ProbeClass::AutoHousekeepingExon as usize],
+                probe_counts[ProbeClass::ChrXNonParExon as usize],
+                probe_counts[ProbeClass::ChrYRnaExon as usize],
+            )
+        } else {
+            (
+                class_frags[ProbeClass::AutoGenomic as usize]
+                    + class_frags[ProbeClass::AutoHousekeepingExon as usize],
+                class_frags[ProbeClass::ChrXNonParGenomic as usize]
+                    + class_frags[ProbeClass::ChrXNonParExon as usize],
+                class_frags[ProbeClass::ChrYMsyGenomic as usize]
+                    + class_frags[ProbeClass::ChrYRnaExon as usize],
+                probe_counts[ProbeClass::AutoGenomic as usize]
+                    + probe_counts[ProbeClass::AutoHousekeepingExon as usize],
+                probe_counts[ProbeClass::ChrXNonParGenomic as usize]
+                    + probe_counts[ProbeClass::ChrXNonParExon as usize],
+                probe_counts[ProbeClass::ChrYMsyGenomic as usize]
+                    + probe_counts[ProbeClass::ChrYRnaExon as usize],
+            )
+        };
+
+    let auto_eff_mb = (auto_probes.max(1) as f64) / 1000.0;
+    let chrx_eff_mb = (chrx_probes.max(1) as f64) / 1000.0;
+    let chry_eff_mb = (chry_probes.max(1) as f64) / 1000.0;
+
+    // Preserve exact ratios in `classify_dna_sex` while allowing shallow k-mer probe counts
+    // (`auto_frags >= 30`) without bypassing `classify_dna_sex`'s real `chry_msy_xdeg_frags >= 5` floor.
+    let (adj_auto_frags, adj_auto_eff_mb) = if (30..500).contains(&auto_frags) {
+        let scale = 500.0 / (auto_frags as f64);
+        (500u64, auto_eff_mb * scale)
+    } else {
+        (auto_frags, auto_eff_mb)
+    };
+
+    let dna_rep = classify_dna_sex(&DnaSexInput {
+        auto_frags: adj_auto_frags,
+        chrx_non_par_frags: chrx_frags,
+        chry_msy_xdeg_frags: chry_frags,
+        auto_eff_mb: adj_auto_eff_mb,
+        chrx_eff_mb,
+        chry_eff_mb,
+        chrx_het_snps,
+        chrx_covered_snps,
+        xist_tpm: None,
+        chry_tpm_sum: None,
+    });
+
+    FastqQcSexReport {
+        inferred_sex: dna_rep.inferred_sex,
+        assay_inferred: assay,
+        class_frags: *class_frags,
+        class_probe_hits: *class_probe_hits,
+        class_distinct_probes: *class_distinct,
+        xist_rpm,
+        chry_rpm,
+        chrx_auto_ratio: dna_rep.chrx_auto_ratio,
+        chry_auto_ratio: dna_rep.chry_auto_ratio,
+        chrx_covered_snps,
+        chrx_het_snps,
+    }
+}
+
+/// Run the full alignment-free single-pass forensic QC scan over a FASTQ/FASTA input stream.
+///
+/// Guarantees strict bit-identical results across thread counts (`-t 1 == -t 4 == -t 8`) by
+/// partitioning every wave into fixed-size deterministic sub-chunks and merging worker
+/// accumulators in chunk order.
+pub fn scan_fastq_qc(
+    input: &FastqQcInput,
+    cfg: &FastqQcConfig,
+    panels: FastqQcExternalPanels<'_>,
+) -> Result<FastqQcReport> {
+    let scanner = FastqQcScanner::new(panels, cfg.min_bq);
+    let threads = cfg.threads.max(1);
+    let wave_chunks = 8usize;
+    let sub_chunk_size = (cfg.wave_size.max(64) / wave_chunks).max(64);
+    let max_reads = if cfg.max_reads == 0 {
+        usize::MAX
+    } else {
+        cfg.max_reads
+    };
+
+    let pool = if threads > 1 {
+        Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .map_err(|e| QcError::InvalidParam(format!("failed to build rayon pool: {e}")))?,
+        )
+    } else {
+        None
+    };
+
+    let mut total_acc = scanner.new_accum();
+    let is_paired = !matches!(input, FastqQcInput::SingleEnd(_));
+
+    match input {
+        FastqQcInput::SingleEnd(path) => {
+            let mut reader = FastqReader::open(path, UmiMode::None)?;
+            let mut chunks: Vec<QualFastqChunk> = (0..wave_chunks)
+                .map(|_| QualFastqChunk::with_capacity(sub_chunk_size, false))
+                .collect();
+            let mut remaining = max_reads;
+
+            while remaining > 0 {
+                let mut filled = 0usize;
+                for slot in &mut chunks {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = remaining.min(sub_chunk_size);
+                    if !reader.fill_chunk(slot, take)? {
+                        break;
+                    }
+                    remaining -= slot.len();
+                    filled += 1;
+                }
+                if filled == 0 {
+                    break;
+                }
+                process_se_wave(&scanner, &chunks[..filled], pool.as_ref(), &mut total_acc);
+            }
+        }
+        FastqQcInput::PairedEnd { r1, r2 } => {
+            let mut reader = PairedFastqReader::open_separate(r1, r2, UmiMode::None)?;
+            scan_paired_reader(
+                &scanner,
+                &mut reader,
+                wave_chunks,
+                sub_chunk_size,
+                max_reads,
+                pool.as_ref(),
+                &mut total_acc,
+            )?;
+        }
+        FastqQcInput::Interleaved(path) => {
+            let mut reader = PairedFastqReader::open_interleaved(path, UmiMode::None)?;
+            scan_paired_reader(
+                &scanner,
+                &mut reader,
+                wave_chunks,
+                sub_chunk_size,
+                max_reads,
+                pool.as_ref(),
+                &mut total_acc,
+            )?;
+        }
+    }
+
+    Ok(scanner.finalize(total_acc, cfg, is_paired))
+}
+
+fn process_se_wave(
+    scanner: &FastqQcScanner<'_>,
+    chunks: &[QualFastqChunk],
+    pool: Option<&rayon::ThreadPool>,
+    total_acc: &mut FastqQcAccum,
+) {
+    if let Some(p) = pool {
+        let partials: Vec<FastqQcAccum> = p.install(|| {
+            chunks
+                .par_iter()
+                .map(|chunk| {
+                    let mut local = scanner.new_accum();
+                    for i in 0..chunk.len() {
+                        scanner.scan_pair_into(chunk.seq(i), chunk.qual(i), &[], &[], &mut local);
+                    }
+                    local
+                })
+                .collect()
+        });
+        for part in partials {
+            total_acc.merge_from(part);
+        }
+    } else {
+        for chunk in chunks {
+            for i in 0..chunk.len() {
+                scanner.scan_pair_into(chunk.seq(i), chunk.qual(i), &[], &[], total_acc);
+            }
+        }
+    }
+}
+
+fn process_pe_wave(
+    scanner: &FastqQcScanner<'_>,
+    chunks: &[PairedQualChunk],
+    pool: Option<&rayon::ThreadPool>,
+    total_acc: &mut FastqQcAccum,
+) {
+    if let Some(p) = pool {
+        let partials: Vec<FastqQcAccum> = p.install(|| {
+            chunks
+                .par_iter()
+                .map(|chunk| {
+                    let mut local = scanner.new_accum();
+                    for i in 0..chunk.len() {
+                        scanner.scan_pair_into(
+                            chunk.r1.seq(i),
+                            chunk.r1.qual(i),
+                            chunk.r2.seq(i),
+                            chunk.r2.qual(i),
+                            &mut local,
+                        );
+                    }
+                    local
+                })
+                .collect()
+        });
+        for part in partials {
+            total_acc.merge_from(part);
+        }
+    } else {
+        for chunk in chunks {
+            for i in 0..chunk.len() {
+                scanner.scan_pair_into(
+                    chunk.r1.seq(i),
+                    chunk.r1.qual(i),
+                    chunk.r2.seq(i),
+                    chunk.r2.qual(i),
+                    total_acc,
+                );
+            }
+        }
+    }
+}
+
+fn scan_paired_reader(
+    scanner: &FastqQcScanner<'_>,
+    reader: &mut PairedFastqReader,
+    wave_chunks: usize,
+    sub_chunk_size: usize,
+    max_reads: usize,
+    pool: Option<&rayon::ThreadPool>,
+    total_acc: &mut FastqQcAccum,
+) -> Result<()> {
+    let mut chunks: Vec<PairedQualChunk> = (0..wave_chunks)
+        .map(|_| PairedQualChunk::with_capacity(sub_chunk_size, false))
+        .collect();
+    let mut chunk_id = 0u64;
+    let mut remaining = max_reads;
+    let wave_cap = wave_chunks * sub_chunk_size;
+
+    while remaining > 0 {
+        let filled = if remaining >= wave_cap {
+            if pool.is_some() {
+                reader.fill_wave(&mut chunks, &mut chunk_id, sub_chunk_size)?
+            } else {
+                let mut n = 0usize;
+                for slot in &mut chunks {
+                    if !reader.fill_chunk_single_thread(slot, chunk_id, sub_chunk_size)? {
+                        break;
+                    }
+                    chunk_id += 1;
+                    n += 1;
+                }
+                n
+            }
+        } else {
+            let mut n = 0usize;
+            let mut rem_wave = remaining;
+            for slot in &mut chunks {
+                if rem_wave == 0 {
+                    break;
+                }
+                let take = rem_wave.min(sub_chunk_size);
+                let ok = if pool.is_some() {
+                    reader.fill_chunk(slot, chunk_id, take)?
+                } else {
+                    reader.fill_chunk_single_thread(slot, chunk_id, take)?
+                };
+                if !ok {
+                    break;
+                }
+                chunk_id += 1;
+                rem_wave -= slot.len();
+                n += 1;
+            }
+            n
+        };
+
+        if filled == 0 {
+            break;
+        }
+        let wave_pairs: usize = chunks[..filled].iter().map(PairedQualChunk::len).sum();
+        remaining = remaining.saturating_sub(wave_pairs);
+        process_pe_wave(scanner, &chunks[..filled], pool, total_acc);
+    }
+
+    Ok(())
+}
+
+/// Paths of all 4 standard output files emitted by [`write_fastq_qc_outputs`].
+#[derive(Clone, Debug)]
+pub struct FastqQcOutputPaths {
+    pub qc_tsv: PathBuf,
+    pub fp_sites_tsv_gz: PathBuf,
+    pub fingerprint_tsv: PathBuf,
+    pub microbial_tsv: PathBuf,
+}
+
+/// Write the 4 standard forensic QC files at `<out_prefix>`:
+/// 1. `<out_prefix>.qc.tsv` (2-line horizontal TSV starting with all 10 [`CANONICAL_QC_COLUMNS`])
+/// 2. `<out_prefix>.fp_sites.tsv.gz` (SAMv1 BGZF, compatible with [`crate::cohort::run_cohort_qc`])
+/// 3. `<out_prefix>.fingerprint.tsv`
+/// 4. `<out_prefix>.microbial.tsv`
+pub fn write_fastq_qc_outputs(
+    out_prefix: &Path,
+    report: &FastqQcReport,
+    fp_panel: Option<&dyn FingerprintPanel>,
+) -> Result<FastqQcOutputPaths> {
+    if let Some(parent) = out_prefix.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| QcError::io_path(parent, e))?;
+        }
+    }
+
+    let prefix_str = out_prefix.to_string_lossy();
+    let qc_tsv = PathBuf::from(format!("{prefix_str}.qc.tsv"));
+    let fp_sites_tsv_gz = PathBuf::from(format!("{prefix_str}.fp_sites.tsv.gz"));
+    let fingerprint_tsv = PathBuf::from(format!("{prefix_str}.fingerprint.tsv"));
+    let microbial_tsv = PathBuf::from(format!("{prefix_str}.microbial.tsv"));
+
+    // 1. <out_prefix>.qc.tsv
+    {
+        let f = File::create(&qc_tsv).map_err(|e| QcError::io_path(&qc_tsv, e))?;
+        let mut w = BufWriter::new(f);
+
+        let extra_cols = [
+            "Assay_Inferred",
+            "Reads_Scanned",
+            "FP_Covered_SNPs",
+            "FP_Mean_DP",
+            "FP_TopScore",
+            "FP_RunnerUp",
+            "FP_Mixture_Lines",
+            "Contam_Sites",
+            "Sex_XIST_RPM",
+            "Sex_ChrY_RPM",
+            "Sex_ChrX_Auto",
+            "Sex_ChrY_Auto",
+            "Vector_Status",
+            "Vector_TopHit",
+            "Microbial_TopHit",
+            "Mouse_Pct",
+        ];
+
+        for (i, col) in CANONICAL_QC_COLUMNS
+            .iter()
+            .chain(extra_cols.iter())
+            .enumerate()
+        {
+            if i > 0 {
+                w.write_all(b"\t")?;
+            }
+            w.write_all(col.as_bytes())?;
+        }
+        w.write_all(b"\n")?;
+
+        let fp_top_match = report
+            .fingerprint
+            .top_matches
+            .first()
+            .map(|m| m.name.as_str())
+            .unwrap_or("None");
+        let fp_top_score = report
+            .fingerprint
+            .top_matches
+            .first()
+            .map(|m| format!("{:.2}", m.lod_score))
+            .unwrap_or_else(|| "NA".to_owned());
+        let fp_runner_up = report
+            .fingerprint
+            .top_matches
+            .get(1)
+            .map(|m| m.name.as_str())
+            .unwrap_or("None");
+        let fp_mixture = report
+            .fingerprint
+            .mixture
+            .as_ref()
+            .map(|m| {
+                format!(
+                    "{}+{}({:.1}%)",
+                    m.primary_name,
+                    m.contaminant_name,
+                    m.alpha * 100.0
+                )
+            })
+            .unwrap_or_else(|| "None".to_owned());
+
+        writeln!(
+            w,
+            "{}\t{}\tNA\tNA\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{}\t{}\t{}\t{}\t{:.2}\t{:.2}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{:.3}",
+            report.sample_name,
+            report.reads_scanned,
+            report.sex.inferred_sex,
+            report.fingerprint.ref_free_contam.estimated_alpha,
+            report.contam_status,
+            report.fingerprint.status.as_str(),
+            fp_top_match,
+            report.microbial.mycoplasma_status,
+            report.assay_inferred.as_str(),
+            report.reads_scanned,
+            report.fp_covered_snps,
+            report.fp_mean_dp,
+            fp_top_score,
+            fp_runner_up,
+            fp_mixture,
+            report.fingerprint.ref_free_contam.hom_sites_tested,
+            report.sex.xist_rpm,
+            report.sex.chry_rpm,
+            report.sex.chrx_auto_ratio,
+            report.sex.chry_auto_ratio,
+            report.vector_status,
+            report.vector_top_hit,
+            report.microbial_top_hit,
+            report.mouse_pct,
+        )?;
+        w.flush()?;
+    }
+
+    // 2. <out_prefix>.fp_sites.tsv.gz (SAMv1 BGZF, compatible with cohort-qc)
+    let active_fp: &dyn FingerprintPanel = fp_panel.unwrap_or_else(|| builtin_depmap_panel());
+    write_fp_sites_tsv_gz(&fp_sites_tsv_gz, active_fp, &report.site_counts, 1)?;
+
+    // 3. <out_prefix>.fingerprint.tsv
+    write_fingerprint_tsv(&fingerprint_tsv, &report.sample_name, &report.fingerprint)?;
+
+    // 4. <out_prefix>.microbial.tsv
+    write_microbial_tsv(&microbial_tsv, &report.microbial)?;
+
+    Ok(FastqQcOutputPaths {
+        qc_tsv,
+        fp_sites_tsv_gz,
+        fingerprint_tsv,
+        microbial_tsv,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cohort::{parse_qc_tsv, run_cohort_qc, CohortQcConfig};
+    use crate::fingerprint::FingerprintStatus;
+    use crate::microbial::{builtin_microbial_panel, unpack_microbial_kmer, unpack_microbial_taxon};
+    use crate::vector_cassettes::BUILTIN_VECTOR_CASSETTES;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use genomics_core::seq::{decode_base_2bit, revcomp};
+    use std::io::Write;
+
+    fn decode_25mer(mut km: u64) -> Vec<u8> {
+        let mut out = vec![0u8; 25];
+        for i in (0..25).rev() {
+            out[i] = decode_base_2bit((km & 3) as u8);
+            km >>= 2;
+        }
+        out
+    }
+
+    fn write_fq_record(w: &mut impl Write, name: &str, seq: &[u8], qual: &[u8]) {
+        writeln!(w, "@{name}").unwrap();
+        w.write_all(seq).unwrap();
+        w.write_all(b"\n+\n").unwrap();
+        w.write_all(qual).unwrap();
+        w.write_all(b"\n").unwrap();
+    }
+
+    #[test]
+    fn test_builtin_probes_decode_and_invariants() {
+        let probes = builtin_kmer_qc_probes();
+        assert_eq!(probes.k, 25);
+        assert!(probes.snp_probes.len() >= 350, "expected >=350 SNP probes");
+        assert_eq!(
+            probes.class_probe_counts[ProbeClass::XistExon as usize],
+            250
+        );
+        assert_eq!(
+            probes.class_probe_counts[ProbeClass::ChrYRnaExon as usize],
+            300
+        );
+        assert_eq!(
+            probes.class_probe_counts[ProbeClass::ChrXNonParExon as usize],
+            300
+        );
+        assert_eq!(
+            probes.class_probe_counts[ProbeClass::AutoHousekeepingExon as usize],
+            500
+        );
+        assert_eq!(
+            probes.class_probe_counts[ProbeClass::AutoSpliceJunction as usize],
+            250
+        );
+        assert_eq!(
+            probes.class_probe_counts[ProbeClass::ChrYMsyGenomic as usize],
+            500
+        );
+        assert_eq!(
+            probes.class_probe_counts[ProbeClass::ChrXNonParGenomic as usize],
+            500
+        );
+        assert_eq!(
+            probes.class_probe_counts[ProbeClass::AutoGenomic as usize],
+            1000
+        );
+    }
+
+    #[test]
+    fn test_rolling_rc21_equals_independent_k21() {
+        let seq = b"ACGTACGTNNTTGGCCAAACCGGTTTACGTACGTACGTTTAGGCTAGCTAGCTAACGT";
+        let mut fwd25 = 0u64;
+        let mut rc25 = 0u64;
+        let mut valid25 = 0usize;
+
+        let mut fwd21_ref = 0u64;
+        let mut rc21_ref = 0u64;
+        let mut valid21_ref = 0usize;
+
+        for &b in seq {
+            let c = ASCII_TO_2BIT[b as usize];
+            if c >= 4 {
+                fwd25 = 0;
+                rc25 = 0;
+                valid25 = 0;
+                fwd21_ref = 0;
+                rc21_ref = 0;
+                valid21_ref = 0;
+                continue;
+            }
+            let c64 = c as u64;
+            fwd25 = ((fwd25 << 2) | c64) & K25_MASK;
+            rc25 = (rc25 >> 2) | ((c64 ^ 3) << 48);
+            valid25 += 1;
+
+            fwd21_ref = ((fwd21_ref << 2) | c64) & K21_MASK;
+            rc21_ref = (rc21_ref >> 2) | ((c64 ^ 3) << 40);
+            valid21_ref += 1;
+
+            if valid25 >= 21 {
+                assert_eq!(valid25, valid21_ref);
+                assert_eq!(fwd25 & K21_MASK, fwd21_ref);
+                assert_eq!(rc25 >> 8, rc21_ref);
+                assert_eq!(
+                    (fwd25 & K21_MASK).min(rc25 >> 8),
+                    fwd21_ref.min(rc21_ref)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_synthetic_snp_genotyping_bq_filter_rc_shifted_and_overlap_dedup() {
+        let probes = builtin_kmer_qc_probes();
+        // Find one centered probe and one shifted probe (if present; otherwise second probe)
+        let ref_probe = probes
+            .snp_probes
+            .iter()
+            .find(|p| !p.is_alt && !p.is_spliced && p.snp_offset == 12)
+            .copied()
+            .unwrap();
+        let alt_probe = probes
+            .snp_probes
+            .iter()
+            .find(|p| p.snp_idx == ref_probe.snp_idx && p.is_alt && !p.is_spliced)
+            .copied()
+            .unwrap();
+        let shifted_probe = probes
+            .snp_probes
+            .iter()
+            .find(|p| !p.is_alt && !p.is_spliced && p.snp_offset != 12)
+            .copied()
+            .unwrap_or(ref_probe);
+
+        let scanner = FastqQcScanner::new(FastqQcExternalPanels::default(), 20);
+        let mut acc = scanner.new_accum();
+
+        // Build padded read containing ref_probe in canonical orientation
+        let mut seq_ref = b"NNNN".to_vec();
+        seq_ref.extend_from_slice(&decode_25mer(ref_probe.canon_kmer));
+        seq_ref.extend_from_slice(b"NNNN");
+        let high_q = vec![b'I'; seq_ref.len()]; // Phred 40
+
+        // 1. Forward high-BQ REF read
+        scanner.scan_pair_into(&seq_ref, &high_q, &[], &[], &mut acc);
+        assert_eq!(acc.site_counts[ref_probe.snp_idx as usize].ref_total(), 1);
+        assert_eq!(acc.site_counts[ref_probe.snp_idx as usize].alt_total(), 0);
+
+        // 2. Low-BQ at exact SNP base MUST be rejected
+        let mut low_snp_q = high_q.clone();
+        let snp_pos = 4 + (ref_probe.canon_snp_offset() as usize);
+        low_snp_q[snp_pos] = 33 + 15; // Phred 15 < min_bq=20
+        scanner.scan_pair_into(&seq_ref, &low_snp_q, &[], &[], &mut acc);
+        assert_eq!(acc.site_counts[ref_probe.snp_idx as usize].ref_total(), 1);
+
+        // 3. Reverse-complement ALT read with high BQ -> counts ALT once
+        let mut seq_alt_rc = b"NNNN".to_vec();
+        seq_alt_rc.extend_from_slice(&revcomp(&decode_25mer(alt_probe.canon_kmer)));
+        seq_alt_rc.extend_from_slice(b"NNNN");
+        scanner.scan_pair_into(&seq_alt_rc, &high_q, &[], &[], &mut acc);
+        assert_eq!(acc.site_counts[ref_probe.snp_idx as usize].alt_total(), 1);
+
+        // 4. Reverse-complement ALT read with low BQ at mirrored SNP base -> rejected
+        let mut low_rc_q = high_q.clone();
+        let rc_snp_pos = 4 + (24 - alt_probe.canon_snp_offset() as usize);
+        low_rc_q[rc_snp_pos] = 33 + 10;
+        scanner.scan_pair_into(&seq_alt_rc, &low_rc_q, &[], &[], &mut acc);
+        assert_eq!(acc.site_counts[ref_probe.snp_idx as usize].alt_total(), 1);
+
+        // 5. Overlapping R1+R2 both observing REF on the same SNP -> deduplicated to +1
+        scanner.scan_pair_into(&seq_ref, &high_q, &seq_ref, &high_q, &mut acc);
+        assert_eq!(acc.site_counts[ref_probe.snp_idx as usize].ref_total(), 2);
+
+        // 6. Overlapping R1(REF Q40) vs R2(ALT Q40) discordant -> skipped (neither incremented)
+        scanner.scan_pair_into(&seq_ref, &high_q, &seq_alt_rc, &high_q, &mut acc);
+        assert_eq!(acc.site_counts[ref_probe.snp_idx as usize].ref_total(), 2);
+        assert_eq!(acc.site_counts[ref_probe.snp_idx as usize].alt_total(), 1);
+
+        // 7. Shifted-offset probe BQ check on exact shifted position (both fwd and rc)
+        let mut seq_sh = b"NNN".to_vec();
+        seq_sh.extend_from_slice(&decode_25mer(shifted_probe.canon_kmer));
+        seq_sh.extend_from_slice(b"NNN");
+        let q_sh_hi = vec![b'I'; seq_sh.len()];
+        let mut q_sh_lo = q_sh_hi.clone();
+        q_sh_lo[3 + shifted_probe.canon_snp_offset() as usize] = 33 + 12;
+        let before = acc.site_counts[shifted_probe.snp_idx as usize].ref_total();
+        scanner.scan_pair_into(&seq_sh, &q_sh_lo, &[], &[], &mut acc);
+        assert_eq!(
+            acc.site_counts[shifted_probe.snp_idx as usize].ref_total(),
+            before
+        );
+        scanner.scan_pair_into(&seq_sh, &q_sh_hi, &[], &[], &mut acc);
+        assert_eq!(
+            acc.site_counts[shifted_probe.snp_idx as usize].ref_total(),
+            before + 1
+        );
+    }
+
+    #[test]
+    fn test_synthetic_sex_classification_rna_dna_wes_and_auto_assay() {
+        let probes = builtin_kmer_qc_probes();
+        let by_class = |cls: ProbeClass| -> Vec<u64> {
+            probes
+                .sex_probes
+                .iter()
+                .filter(|p| p.class == cls)
+                .map(|p| p.canon_kmer)
+                .collect()
+        };
+
+        let xist = by_class(ProbeClass::XistExon);
+        let chry_rna = by_class(ProbeClass::ChrYRnaExon);
+        let chrx_exon = by_class(ProbeClass::ChrXNonParExon);
+        let hk = by_class(ProbeClass::AutoHousekeepingExon);
+        let sj = by_class(ProbeClass::AutoSpliceJunction);
+        let chry_gen = by_class(ProbeClass::ChrYMsyGenomic);
+        let chrx_gen = by_class(ProbeClass::ChrXNonParGenomic);
+        let auto_gen = by_class(ProbeClass::AutoGenomic);
+
+        let scanner = FastqQcScanner::new(FastqQcExternalPanels::default(), 20);
+        let cfg = FastqQcConfig {
+            sample_name: "SEX_TEST".to_owned(),
+            assay: QcAssayMode::Auto,
+            ..Default::default()
+        };
+        let q = vec![b'I'; 25];
+
+        // 1. RNA Female (Auto -> RNA, Female)
+        let mut acc = scanner.new_accum();
+        for i in 0..80 {
+            scanner.scan_pair_into(&decode_25mer(hk[i % hk.len()]), &q, &[], &[], &mut acc);
+        }
+        for i in 0..30 {
+            scanner.scan_pair_into(&decode_25mer(sj[i % sj.len()]), &q, &[], &[], &mut acc);
+        }
+        for i in 0..25 {
+            scanner.scan_pair_into(&decode_25mer(xist[i % xist.len()]), &q, &[], &[], &mut acc);
+        }
+        let rep = scanner.finalize(acc, &cfg, false);
+        assert_eq!(rep.assay_inferred, InferredAssay::Rna);
+        assert_eq!(rep.sex.inferred_sex, "Female");
+
+        // 2. RNA Male (Auto -> RNA, Male)
+        let mut acc = scanner.new_accum();
+        for i in 0..80 {
+            scanner.scan_pair_into(&decode_25mer(hk[i % hk.len()]), &q, &[], &[], &mut acc);
+        }
+        for i in 0..30 {
+            scanner.scan_pair_into(&decode_25mer(sj[i % sj.len()]), &q, &[], &[], &mut acc);
+        }
+        for i in 0..25 {
+            scanner.scan_pair_into(
+                &decode_25mer(chry_rna[i % chry_rna.len()]),
+                &q,
+                &[],
+                &[],
+                &mut acc,
+            );
+        }
+        let rep = scanner.finalize(acc, &cfg, false);
+        assert_eq!(rep.assay_inferred, InferredAssay::Rna);
+        assert_eq!(rep.sex.inferred_sex, "Male");
+
+        // 3. RNA Ambiguous XX+XY mixed sample
+        let mut acc = scanner.new_accum();
+        for i in 0..80 {
+            scanner.scan_pair_into(&decode_25mer(hk[i % hk.len()]), &q, &[], &[], &mut acc);
+        }
+        for i in 0..30 {
+            scanner.scan_pair_into(&decode_25mer(sj[i % sj.len()]), &q, &[], &[], &mut acc);
+        }
+        for i in 0..25 {
+            scanner.scan_pair_into(&decode_25mer(xist[i % xist.len()]), &q, &[], &[], &mut acc);
+            scanner.scan_pair_into(
+                &decode_25mer(chry_rna[i % chry_rna.len()]),
+                &q,
+                &[],
+                &[],
+                &mut acc,
+            );
+        }
+        let rep = scanner.finalize(acc, &cfg, false);
+        assert_eq!(rep.assay_inferred, InferredAssay::Rna);
+        assert_eq!(rep.sex.inferred_sex, "Ambiguous_XX_XY");
+
+        // 3b. RNA Female with 1.5% male flowcell index-hopping stays Female
+        let mut acc = scanner.new_accum();
+        for i in 0..80 {
+            scanner.scan_pair_into(&decode_25mer(hk[i % hk.len()]), &q, &[], &[], &mut acc);
+        }
+        for i in 0..30 {
+            scanner.scan_pair_into(&decode_25mer(sj[i % sj.len()]), &q, &[], &[], &mut acc);
+        }
+        for i in 0..400 {
+            scanner.scan_pair_into(&decode_25mer(xist[i % xist.len()]), &q, &[], &[], &mut acc);
+        }
+        for i in 0..6 {
+            scanner.scan_pair_into(
+                &decode_25mer(chry_rna[i % chry_rna.len()]),
+                &q,
+                &[],
+                &[],
+                &mut acc,
+            );
+        }
+        let rep = scanner.finalize(acc, &cfg, false);
+        assert_eq!(rep.assay_inferred, InferredAssay::Rna);
+        assert_eq!(rep.sex.inferred_sex, "Female");
+
+        // 4. DNA WGS/ATAC Male (Auto -> DNA, XY)
+        let mut acc = scanner.new_accum();
+        for i in 0..300 {
+            scanner.scan_pair_into(
+                &decode_25mer(auto_gen[i % auto_gen.len()]),
+                &q,
+                &[],
+                &[],
+                &mut acc,
+            );
+        }
+        for i in 0..75 {
+            scanner.scan_pair_into(
+                &decode_25mer(chrx_gen[i % chrx_gen.len()]),
+                &q,
+                &[],
+                &[],
+                &mut acc,
+            );
+            scanner.scan_pair_into(
+                &decode_25mer(chry_gen[i % chry_gen.len()]),
+                &q,
+                &[],
+                &[],
+                &mut acc,
+            );
+        }
+        let rep = scanner.finalize(acc, &cfg, false);
+        assert_eq!(rep.assay_inferred, InferredAssay::Dna);
+        assert_eq!(rep.sex.inferred_sex, "XY");
+
+        // 5. DNA WGS/ATAC Female (Auto -> DNA, XX)
+        let mut acc = scanner.new_accum();
+        for i in 0..300 {
+            scanner.scan_pair_into(
+                &decode_25mer(auto_gen[i % auto_gen.len()]),
+                &q,
+                &[],
+                &[],
+                &mut acc,
+            );
+        }
+        for i in 0..160 {
+            scanner.scan_pair_into(
+                &decode_25mer(chrx_gen[i % chrx_gen.len()]),
+                &q,
+                &[],
+                &[],
+                &mut acc,
+            );
+        }
+        let rep = scanner.finalize(acc, &cfg, false);
+        assert_eq!(rep.assay_inferred, InferredAssay::Dna);
+        assert_eq!(rep.sex.inferred_sex, "XX");
+
+        // 6. DNA WES Female (Auto -> DNA_WES, XX)
+        let mut acc = scanner.new_accum();
+        for i in 0..200 {
+            scanner.scan_pair_into(&decode_25mer(hk[i % hk.len()]), &q, &[], &[], &mut acc);
+        }
+        for i in 0..120 {
+            scanner.scan_pair_into(
+                &decode_25mer(chrx_exon[i % chrx_exon.len()]),
+                &q,
+                &[],
+                &[],
+                &mut acc,
+            );
+        }
+        let rep = scanner.finalize(acc, &cfg, false);
+        assert_eq!(rep.assay_inferred, InferredAssay::DnaWes);
+        assert_eq!(rep.sex.inferred_sex, "XX");
+    }
+
+    #[test]
+    fn test_fused_mycoplasma_and_vector_detection() {
+        let mpanel = builtin_microbial_panel();
+        // Pick first Mycoplasma taxon (taxon 0) and extract 130 distinct k-mers from it
+        let target_tid = mpanel
+            .taxa
+            .iter()
+            .position(|t| t.category == crate::microbial::MicrobialCategory::Mycoplasma)
+            .unwrap() as u16;
+        let myco_kmers: Vec<u64> = mpanel
+            .kmers
+            .iter()
+            .filter_map(|&e| {
+                if unpack_microbial_taxon(e) == target_tid {
+                    Some(unpack_microbial_kmer(e))
+                } else {
+                    None
+                }
+            })
+            .take(240)
+            .collect();
+        assert!(myco_kmers.len() >= 240);
+
+        let scanner = FastqQcScanner::new(FastqQcExternalPanels::default(), 20);
+        let mut acc = scanner.new_accum();
+        let q = [b'I'; 120];
+
+        // Emit 120 synthetic paired Mycoplasma reads (each pair carries 2 distinct Mycoplasma 25-mers)
+        for pair_i in 0..120 {
+            let mut s1 = decode_25mer(myco_kmers[pair_i * 2]);
+            s1.extend_from_slice(b"NNNN");
+            s1.extend_from_slice(&decode_25mer(myco_kmers[pair_i * 2 + 1]));
+            let q1 = vec![b'I'; s1.len()];
+            scanner.scan_pair_into(&s1, &q1, &[], &[], &mut acc);
+        }
+
+        // Emit 30 synthetic Cas9 vector reads
+        let cas9_seq = BUILTIN_VECTOR_CASSETTES
+            .iter()
+            .find(|&&(n, _, _)| n.contains("Cas9"))
+            .unwrap()
+            .2;
+        for i in 0..30 {
+            let off = (i * 20) % (cas9_seq.len() - 100);
+            let sub = &cas9_seq[off..off + 100];
+            scanner.scan_pair_into(sub, &q[..100], &[], &[], &mut acc);
+        }
+
+        let cfg = FastqQcConfig {
+            sample_name: "CONTAM_VEC".to_owned(),
+            ..Default::default()
+        };
+        let rep = scanner.finalize(acc, &cfg, false);
+        assert_eq!(rep.microbial.mycoplasma_status, "Contaminated");
+        assert_eq!(rep.vector_status, "Detected");
+        assert!(
+            rep.vector_top_hit.contains("Cas9"),
+            "expected Cas9 top hit, got {}",
+            rep.vector_top_hit
+        );
+    }
+
+    #[test]
+    fn test_synthetic_mixture_determinism_interleaved_max_reads_and_cohort_roundtrip() {
+        let panel = builtin_depmap_panel();
+        let probes = builtin_kmer_qc_probes();
+
+        // Map snp_idx -> (ref_kmer, alt_kmer) for genomic probes
+        let mut ref_k: FxHashMap<u16, Vec<u8>> = FxHashMap::default();
+        let mut alt_k: FxHashMap<u16, Vec<u8>> = FxHashMap::default();
+        for p in &probes.snp_probes {
+            if !p.is_spliced {
+                if p.is_alt {
+                    alt_k.insert(p.snp_idx, decode_25mer(p.canon_kmer));
+                } else {
+                    ref_k.insert(p.snp_idx, decode_25mer(p.canon_kmer));
+                }
+            }
+        }
+
+        // Pick two well-genotyped distinct cell lines whose patient_id is unique across the panel
+        let mut pt_counts: FxHashMap<&str, usize> = FxHashMap::default();
+        for ci in 0..panel.num_cell_lines() {
+            *pt_counts
+                .entry(panel.cell_line_info(ci).patient_id)
+                .or_insert(0) += 1;
+        }
+        let is_unique_donor = |ci: usize| -> bool {
+            pt_counts
+                .get(panel.cell_line_info(ci).patient_id)
+                .copied()
+                .unwrap_or(0)
+                == 1
+        };
+        let find_unique_line = |preferred: &[&str], skip: Option<usize>| -> usize {
+            for &want in preferred {
+                if let Some(i) = (0..panel.num_cell_lines()).find(|&ci| {
+                    Some(ci) != skip
+                        && is_unique_donor(ci)
+                        && panel.cell_line_info(ci).name.eq_ignore_ascii_case(want)
+                }) {
+                    return i;
+                }
+            }
+            (0..panel.num_cell_lines())
+                .find(|&ci| Some(ci) != skip && is_unique_donor(ci))
+                .unwrap()
+        };
+        let cl_a = find_unique_line(&["A549", "HCC827"], None);
+        let cl_b = find_unique_line(&["K-562", "K562", "HELA", "MCF7"], Some(cl_a));
+        let dir = tempfile::tempdir().unwrap();
+        let r1_path = dir.path().join("mix_R1.fq.gz");
+        let r2_path = dir.path().join("mix_R2.fq.gz");
+        let inter_path = dir.path().join("mix_inter.fq");
+        let pure_path = dir.path().join("pure_R1.fq");
+
+        let mut gz1 = GzEncoder::new(File::create(&r1_path).unwrap(), Compression::fast());
+        let mut gz2 = GzEncoder::new(File::create(&r2_path).unwrap(), Compression::fast());
+        let mut inter_f = BufWriter::new(File::create(&inter_path).unwrap());
+        let mut pure_f = BufWriter::new(File::create(&pure_path).unwrap());
+
+        let q25 = vec![b'I'; 25];
+        let mut rid = 0usize;
+
+        // Generate 90% cl_a + 10% cl_b at 100x per SNP across all probed SNPs
+        for si in 0..panel.num_snps() {
+            let si16 = si as u16;
+            let (Some(rk), Some(ak)) = (ref_k.get(&si16), alt_k.get(&si16)) else {
+                continue;
+            };
+            let da = panel.cell_line_genotype(cl_a, si).dosage().unwrap_or(0.5);
+            let db = panel.cell_line_genotype(cl_b, si).dosage().unwrap_or(0.5);
+            let p_mix = 0.90 * da + 0.10 * db;
+            let alt_n = (p_mix * 100.0).round() as usize;
+            let pure_alt_n = (da * 40.0).round() as usize;
+
+            for k in 0..100 {
+                let seq = if k < alt_n { ak.as_slice() } else { rk.as_slice() };
+                let nm = format!("r{rid}");
+                write_fq_record(&mut gz1, &nm, seq, &q25);
+                write_fq_record(&mut gz2, &nm, seq, &q25);
+                write_fq_record(&mut inter_f, &format!("{nm}/1"), seq, &q25);
+                write_fq_record(&mut inter_f, &format!("{nm}/2"), seq, &q25);
+                rid += 1;
+            }
+            for k in 0..40 {
+                let seq = if k < pure_alt_n {
+                    ak.as_slice()
+                } else {
+                    rk.as_slice()
+                };
+                write_fq_record(&mut pure_f, &format!("p{si}_{k}"), seq, &q25);
+            }
+        }
+        gz1.finish().unwrap();
+        gz2.finish().unwrap();
+        inter_f.flush().unwrap();
+        pure_f.flush().unwrap();
+
+        // 1. Verify -t 1 == -t 4 bit-identical outputs AND 10% mixture detection
+        let cfg1 = FastqQcConfig {
+            sample_name: "MIX_10PCT".to_owned(),
+            max_reads: 0,
+            threads: 1,
+            min_bq: 20,
+            assay: QcAssayMode::Dna,
+            wave_size: 512,
+        };
+        let cfg4 = FastqQcConfig {
+            threads: 4,
+            ..cfg1.clone()
+        };
+        let input_pe = FastqQcInput::PairedEnd {
+            r1: r1_path.clone(),
+            r2: r2_path.clone(),
+        };
+        let rep1 = scan_fastq_qc(&input_pe, &cfg1, FastqQcExternalPanels::default()).unwrap();
+        let rep4 = scan_fastq_qc(&input_pe, &cfg4, FastqQcExternalPanels::default()).unwrap();
+        assert_eq!(rep1.reads_scanned, rid as u64);
+        assert_eq!(rep1.site_counts, rep4.site_counts);
+        assert_eq!(rep1.fingerprint.status, FingerprintStatus::CrossContaminated);
+        let mix = rep1
+            .fingerprint
+            .mixture
+            .as_ref()
+            .expect("expected 10% 2-line mixture call");
+        assert_eq!(mix.primary_name, panel.cell_line_info(cl_a).name);
+        assert_eq!(mix.contaminant_name, panel.cell_line_info(cl_b).name);
+        assert!((mix.alpha - 0.10).abs() < 0.03);
+
+        let out1 = dir.path().join("out_t1/sample");
+        let out4 = dir.path().join("out_t4/sample");
+        let paths1 = write_fastq_qc_outputs(&out1, &rep1, None).unwrap();
+        let paths4 = write_fastq_qc_outputs(&out4, &rep4, None).unwrap();
+        assert_eq!(
+            std::fs::read(&paths1.qc_tsv).unwrap(),
+            std::fs::read(&paths4.qc_tsv).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(&paths1.fp_sites_tsv_gz).unwrap(),
+            std::fs::read(&paths4.fp_sites_tsv_gz).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(&paths1.fingerprint_tsv).unwrap(),
+            std::fs::read(&paths4.fingerprint_tsv).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(&paths1.microbial_tsv).unwrap(),
+            std::fs::read(&paths4.microbial_tsv).unwrap()
+        );
+
+        // 2. Verify interleaved stream produces exact same counts + max_reads truncation works
+        let rep_inter = scan_fastq_qc(
+            &FastqQcInput::Interleaved(inter_path.clone()),
+            &cfg4,
+            FastqQcExternalPanels::default(),
+        )
+        .unwrap();
+        assert_eq!(rep_inter.site_counts, rep1.site_counts);
+
+        let cfg_trunc = FastqQcConfig {
+            max_reads: 1_234,
+            ..cfg4.clone()
+        };
+        let rep_trunc = scan_fastq_qc(
+            &FastqQcInput::Interleaved(inter_path),
+            &cfg_trunc,
+            FastqQcExternalPanels::default(),
+        )
+        .unwrap();
+        assert_eq!(rep_trunc.reads_scanned, 1_234);
+
+        // 3. Verify cohort-qc roundtrip ingestion of .qc.tsv + .fp_sites.tsv.gz
+        let kv = parse_qc_tsv(&paths1.qc_tsv).unwrap();
+        for col in CANONICAL_QC_COLUMNS {
+            assert!(kv.contains_key(col), "missing canonical column {col}");
+        }
+
+        let cfg_pure = FastqQcConfig {
+            sample_name: "PURE_A".to_owned(),
+            max_reads: 0,
+            threads: 2,
+            min_bq: 20,
+            assay: QcAssayMode::Dna,
+            wave_size: 512,
+        };
+        let rep_pure = scan_fastq_qc(
+            &FastqQcInput::SingleEnd(pure_path),
+            &cfg_pure,
+            FastqQcExternalPanels::default(),
+        )
+        .unwrap();
+        assert_eq!(rep_pure.fingerprint.status, FingerprintStatus::ConfirmedMatch);
+        assert_eq!(
+            rep_pure.fingerprint.top_matches[0].name,
+            panel.cell_line_info(cl_a).name
+        );
+
+        let out_pure = dir.path().join("cohort_in/pure_a");
+        let out_pure_copy = dir.path().join("cohort_in/pure_a_rep2");
+        write_fastq_qc_outputs(&out_pure, &rep_pure, None).unwrap();
+        let mut rep_pure2 = rep_pure;
+        rep_pure2.sample_name = "PURE_A_REP2".to_owned();
+        write_fastq_qc_outputs(&out_pure_copy, &rep_pure2, None).unwrap();
+
+        let cohort_out = dir.path().join("cohort_out/run");
+        let stats = run_cohort_qc(
+            &[dir.path().join("cohort_in")],
+            &cohort_out,
+            &CohortQcConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(stats.num_samples, 2);
+        assert_eq!(stats.num_fp_samples, 2);
+        assert_eq!(stats.num_same_donor_pairs, 1);
+    }
+}

@@ -211,6 +211,11 @@ pub trait FingerprintPanel: Sync {
     fn snp_maf(&self, snp_idx: usize) -> f32;
     fn snp_is_chrx(&self, snp_idx: usize) -> bool;
     fn snp_chrom_pos(&self, snp_idx: usize) -> (&str, u32);
+    /// Optional `(ref_base, alt_base)` ASCII bases for `snp_idx` (e.g. `(b'A', b'G')`).
+    /// Defaults to `None` for custom implementations that do not expose allele bases.
+    fn snp_ref_alt_bases(&self, _snp_idx: usize) -> Option<(u8, u8)> {
+        None
+    }
     fn num_cell_lines(&self) -> usize;
     fn cell_line_info(&self, cl_idx: usize) -> CellLineInfo<'_>;
     fn cell_line_genotype(&self, cl_idx: usize, snp_idx: usize) -> CellLineGenotype;
@@ -251,6 +256,11 @@ impl FingerprintPanel for InMemoryFingerprintPanel {
     fn snp_chrom_pos(&self, snp_idx: usize) -> (&str, u32) {
         let s = &self.snps[snp_idx];
         (&s.chrom, s.pos)
+    }
+
+    fn snp_ref_alt_bases(&self, snp_idx: usize) -> Option<(u8, u8)> {
+        let s = &self.snps[snp_idx];
+        Some((s.ref_base, s.alt_base))
     }
 
     fn num_cell_lines(&self) -> usize {
@@ -556,7 +566,7 @@ struct FpObsSite {
 
 /// Assay-agnostic DepMap/CCLE cell-line authentication on `&[SiteCounts]` (parallelized with `rayon`,
 /// strictly deterministic via tie-broken sorting by `(lod_score DESC, model_id ASC)`).
-pub fn authenticate_sample<P: FingerprintPanel>(
+pub fn authenticate_sample<P: FingerprintPanel + ?Sized>(
     panel: &P,
     site_counts: &[SiteCounts],
     cfg: &FingerprintConfig,
@@ -568,7 +578,7 @@ pub fn authenticate_sample<P: FingerprintPanel>(
 /// Assay-agnostic cell-line authentication with an optional broader autosomal common-BAF site
 /// slice `(maf, SiteCounts)` for VerifyBamID `ref_free_contam` estimation (useful on sparse
 /// ATAC/CUT&RUN libraries paired with compact fingerprint panels).
-pub fn authenticate_sample_with_contam_sites<P: FingerprintPanel>(
+pub fn authenticate_sample_with_contam_sites<P: FingerprintPanel + ?Sized>(
     panel: &P,
     site_counts: &[SiteCounts],
     contam_sites: Option<&[(f32, SiteCounts)]>,
@@ -797,7 +807,7 @@ pub fn authenticate_sample_with_contam_sites<P: FingerprintPanel>(
     }
 }
 
-fn solve_mixture_top2<P: FingerprintPanel>(
+fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
     panel: &P,
     scored: &[CellLineMatch],
     sites: &[FpObsSite],
@@ -1077,7 +1087,7 @@ pub fn write_fingerprint_tsv(
 }
 
 /// Emit Loris/Drongo-compatible SAMv1 BGZF `<prefix>.fp_sites.tsv.gz` (`Chrom\tPos\tGT\tVAF\tDP`).
-pub fn write_fp_sites_tsv_gz<P: FingerprintPanel>(
+pub fn write_fp_sites_tsv_gz<P: FingerprintPanel + ?Sized>(
     path: &Path,
     panel: &P,
     site_counts: &[SiteCounts],
@@ -1744,6 +1754,12 @@ impl FingerprintPanel for MmapFpdb {
     }
 
     #[inline]
+    fn snp_ref_alt_bases(&self, snp_idx: usize) -> Option<(u8, u8)> {
+        let s = &self.fp_snps()[snp_idx];
+        Some((s.ref_base(), s.alt_base()))
+    }
+
+    #[inline]
     fn num_cell_lines(&self) -> usize {
         self.cell_lines().len()
     }
@@ -2028,6 +2044,11 @@ impl FingerprintPanel for OwnedFpPanel {
     fn snp_chrom_pos(&self, snp_idx: usize) -> (&str, u32) {
         let s = &self.snps[snp_idx];
         (self.chrom_name(s.chrom_id), s.pos)
+    }
+
+    #[inline]
+    fn snp_ref_alt_bases(&self, snp_idx: usize) -> Option<(u8, u8)> {
+        Some(self.snp_ref_alt(snp_idx))
     }
 
     #[inline]
