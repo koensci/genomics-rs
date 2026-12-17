@@ -1,8 +1,27 @@
-//! Unified zero-copy companion annotation DB reader & builders supporting **100%
-//! backwards-compatible reading and writing of BOTH Loris `.lann v1` (`LORISAN1`) AND
-//! Spurfowl `.sann v1` (`SPURAN01`)** files on disk.
+//! Unified zero-copy companion annotation DB reader & builders for canonical
+//! **`.gann v1` (`GENANN01`)** databases plus **100% backwards-compatible reading and writing
+//! of legacy Loris `.lann v1` (`LORISAN1`) AND Spurfowl `.sann v1` (`SPURAN01`)** files on disk.
 //!
-//! # Reconciled On-Disk Differences Between `.lann v1` and `.sann v1`
+//! # Canonical `.gann v1` (`GENANN01`) Format
+//! Built directly on [`genomics_core::container`] (`SECTION_ALIGN = 64`, 128-byte [`GannHeader`]
+//! with header+section-table CRC32, per-section CRC32s, unified bitflags, lossless 8-variant
+//! [`MaskedRegionKind`] discriminants, and 72-byte [`GannChromRecord`] O(1) per-chromosome slice
+//! directories across all 13 optional sections):
+//! 1. `StringPool`
+//! 2. `Chroms` ([`GannChromRecord`])
+//! 3. `GnomadSnps` ([`GnomadSnpRecord`])
+//! 4. `RediSites` ([`RediSiteRecord`])
+//! 5. `Hotspots` ([`HotspotRecord`])
+//! 6. `PonSites` ([`PonSiteRecord`])
+//! 7. `FpSnps` ([`FpSnpRecord`])
+//! 8. `CellLines` ([`CellLineRecord`], `tail0 = gt_byte_offset`, `tail1 = flags`)
+//! 9. `CellLineGenotypes` (2-bit packed rows, 4-byte-aligned stride)
+//! 10. `MaskedRegions` ([`MaskedRegionRecord`], canonical lossless `MaskedRegionKind` codes)
+//! 11. `SpliceFlanks` ([`SpliceFlankRecord`])
+//! 12. `MicrobialTaxa` ([`MicrobialTaxonRecord`])
+//! 13. `MicrobialKmers` (`u64` sorted packed `(canon_kmer << 14) | taxon_code`)
+//!
+//! # Reconciled On-Disk Differences Between Legacy `.lann v1` and `.sann v1`
 //! 1. **Header size & CRC32 scope:**
 //!    - `LORISAN1` ([`LannHeader`], 96 bytes): `header_crc32` hashes the zeroed 96-byte header
 //!      **plus** the `AnnSectionEntry` table.
@@ -29,25 +48,38 @@
 use crate::error::{AnnoError, Result};
 use bytemuck::{Pod, Zeroable};
 pub use genomics_core::container::{StrRef, SECTION_ALIGN};
-use genomics_core::container::{align_up, ReadOnlyMmap};
+use genomics_core::container::{
+    align_up, write_section_container, ContainerReader, ReadOnlyMmap, SectionEntry, SectionPayload,
+};
 use genomics_core::seq::{base_to_2bit, canonical_chrom_bare, decode_base_2bit};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 
-/// Magic header for Loris / Drongo `.lann v1` files.
+/// Magic header for canonical unified `.gann v1` files.
+pub const GANN_MAGIC: [u8; 8] = *b"GENANN01";
+/// Magic header for legacy Loris / Drongo `.lann v1` files.
 pub const LANN_MAGIC: [u8; 8] = *b"LORISAN1";
-/// Magic header for Spurfowl `.sann v1` files.
+/// Magic header for legacy Spurfowl `.sann v1` files.
 pub const SANN_MAGIC: [u8; 8] = *b"SPURAN01";
-/// Supported on-disk format version for both `.lann v1` and `.sann v1`.
+/// Supported on-disk format version for `.gann v1`, `.lann v1`, and `.sann v1`.
 pub const ANN_VERSION: u32 = 1;
 
 /// Shared header flag: per-section CRC32 values are populated in the section table.
 pub const FLAG_HAS_SECTION_CRC32: u32 = 1 << 0;
 /// Shared header flag: cell-line metadata and genotype sections are populated.
 pub const FLAG_HAS_CELL_LINES: u32 = 1 << 1;
+
+/// Canonical `.gann v1` (`GENANN01`) header flag: `SpliceFlanks` section is populated.
+pub const GANN_FLAG_HAS_SPLICE_FLANKS: u32 = 1 << 2;
+/// Canonical `.gann v1` (`GENANN01`) header flag: `MicrobialTaxa` and `MicrobialKmers` are populated.
+pub const GANN_FLAG_HAS_MICROBIAL: u32 = 1 << 3;
+/// Canonical `.gann v1` (`GENANN01`) header flag: `PonSites` section is populated.
+pub const GANN_FLAG_HAS_PON: u32 = 1 << 4;
+/// Canonical `.gann v1` (`GENANN01`) header flag: `RediSites` section is populated.
+pub const GANN_FLAG_HAS_REDI_SITES: u32 = 1 << 5;
 
 /// `LORISAN1`-specific header flag: `SpliceFlanks` section is populated.
 pub const LANN_FLAG_HAS_SPLICE_FLANKS: u32 = 1 << 2;
@@ -103,10 +135,60 @@ pub const CELLLINE_FLAG_MSI_HIGH: u32 = 1 << 2;
 
 
 
-/// Companion DB container format detected from the 8-byte file magic.
+/// Exact on-disk companion DB container format detected from the 8-byte file magic.
+///
+/// Prefer [`MmapAnn::format`] over [`MmapAnn::kind`] in new code and CLI `inspect-db` output
+/// so canonical `.gann v1` (`GENANN01`) files are distinguished from legacy `.lann v1` / `.sann v1`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum AnnFormat {
+    /// Canonical unified `.gann v1` (`GENANN01`).
+    GannV1,
+    /// Legacy Loris / Drongo `.lann v1` (`LORISAN1`).
+    LannV1,
+    /// Legacy Spurfowl `.sann v1` (`SPURAN01`).
+    SannV1,
+}
+
+impl AnnFormat {
+    /// Human-readable label for logging / CLI `inspect-db`.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GannV1 => "genomics-rs .gann v1",
+            Self::LannV1 => "Loris .lann v1",
+            Self::SannV1 => "Spurfowl .sann v1",
+        }
+    }
+
+    /// 8-byte on-disk file magic for this format.
+    #[inline]
+    pub const fn magic(self) -> [u8; 8] {
+        match self {
+            Self::GannV1 => GANN_MAGIC,
+            Self::LannV1 => LANN_MAGIC,
+            Self::SannV1 => SANN_MAGIC,
+        }
+    }
+
+    /// Canonical filename extension (without leading dot).
+    #[inline]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::GannV1 => "gann",
+            Self::LannV1 => "lann",
+            Self::SannV1 => "sann",
+        }
+    }
+}
+
+/// Legacy 2-variant DB container discriminator preserved for semver backward compatibility.
+///
+/// For canonical `.gann v1` (`GENANN01`) files, [`MmapAnn::kind`] returns [`AnnDbKind::LannV1`]
+/// (matching the `tail0 = gt_byte_offset`, `tail1 = flags` cell-line tail layout). Use
+/// [`MmapAnn::format`] to distinguish all three on-disk formats ([`AnnFormat`]).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum AnnDbKind {
-    /// Loris / Drongo `.lann v1` (`LORISAN1`).
+    /// Loris / Drongo `.lann v1` (`LORISAN1`) — also returned for `.gann v1` compatibility.
     LannV1,
     /// Spurfowl `.sann v1` (`SPURAN01`).
     SannV1,
@@ -119,6 +201,50 @@ impl AnnDbKind {
         match self {
             Self::LannV1 => "Loris .lann v1",
             Self::SannV1 => "Spurfowl .sann v1",
+        }
+    }
+}
+
+/// Section tags for canonical `.gann v1` (`GENANN01`, 13 optional sections).
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum GannSectionTag {
+    StringPool = 1,
+    Chroms = 2,
+    GnomadSnps = 3,
+    RediSites = 4,
+    Hotspots = 5,
+    PonSites = 6,
+    FpSnps = 7,
+    CellLines = 8,
+    CellLineGenotypes = 9,
+    MaskedRegions = 10,
+    SpliceFlanks = 11,
+    MicrobialTaxa = 12,
+    MicrobialKmers = 13,
+}
+
+impl GannSectionTag {
+    /// Total number of sections in every `.gann v1` container.
+    pub const COUNT: usize = 13;
+
+    /// Decode a `.gann v1` section tag (`1..=13`).
+    pub const fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            1 => Some(Self::StringPool),
+            2 => Some(Self::Chroms),
+            3 => Some(Self::GnomadSnps),
+            4 => Some(Self::RediSites),
+            5 => Some(Self::Hotspots),
+            6 => Some(Self::PonSites),
+            7 => Some(Self::FpSnps),
+            8 => Some(Self::CellLines),
+            9 => Some(Self::CellLineGenotypes),
+            10 => Some(Self::MaskedRegions),
+            11 => Some(Self::SpliceFlanks),
+            12 => Some(Self::MicrobialTaxa),
+            13 => Some(Self::MicrobialKmers),
+            _ => None,
         }
     }
 }
@@ -215,6 +341,36 @@ pub struct AnnSectionEntry {
     pub elem_count: u64,
 }
 
+/// Canonical unified `.gann v1` (`GENANN01`) file header (128 bytes).
+///
+/// `header_crc32` hashes this 128-byte header (with `header_crc32 = 0`) followed by
+/// the complete 13-entry [`SectionEntry`] table.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct GannHeader {
+    pub magic: [u8; 8],
+    pub format_version: u32,
+    pub flags: u32,
+    pub section_count: u32,
+    pub header_crc32: u32,
+    pub num_chroms: u32,
+    pub num_gnomad_snps: u32,
+    pub num_redi_sites: u32,
+    pub num_hotspots: u32,
+    pub num_pon_sites: u32,
+    pub num_fp_snps: u32,
+    pub num_cell_lines: u32,
+    pub gt_stride_bytes: u32,
+    pub num_masked_regions: u32,
+    pub num_splice_flanks: u32,
+    pub num_microbial_taxa: u32,
+    pub microbial_k: u8,
+    pub microbial_stride_shift: u8,
+    pub _pad0: u16,
+    pub num_microbial_kmers: u64,
+    pub _reserved: [u32; 12],
+}
+
 /// Loris `.lann v1` file header (96 bytes).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -263,6 +419,31 @@ pub struct SannHeader {
     pub num_microbial_kmers: u64,
     pub header_crc32: u32,
     pub _reserved: [u32; 5],
+}
+
+/// Per-chromosome directory record in canonical `.gann v1` (72 bytes).
+///
+/// Provides O(1) `(offset, count)` slice indexing into every chromosome-sorted section
+/// (`GnomadSnps`, `RediSites`, `Hotspots`, `PonSites`, `FpSnps`, `MaskedRegions`, `SpliceFlanks`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct GannChromRecord {
+    pub name: StrRef,
+    pub canonical_name: StrRef,
+    pub gnomad_offset: u32,
+    pub gnomad_count: u32,
+    pub redi_offset: u32,
+    pub redi_count: u32,
+    pub hotspot_offset: u32,
+    pub hotspot_count: u32,
+    pub pon_offset: u32,
+    pub pon_count: u32,
+    pub fp_offset: u32,
+    pub fp_count: u32,
+    pub mask_offset: u32,
+    pub mask_count: u32,
+    pub flank_offset: u32,
+    pub flank_count: u32,
 }
 
 /// Per-chromosome directory record in `.lann v1` (64 bytes).
@@ -502,6 +683,28 @@ pub struct CellLineRecord {
 }
 
 impl CellLineRecord {
+    /// Construct a canonical `.gann v1` cell-line record (`tail0 = gt_byte_offset`, `tail1 = flags`).
+    #[inline]
+    pub const fn new_gann(
+        model_id: StrRef,
+        name: StrRef,
+        patient_id: StrRef,
+        lineage: StrRef,
+        synonyms: StrRef,
+        gt_byte_offset: u32,
+        flags: u32,
+    ) -> Self {
+        Self {
+            model_id,
+            name,
+            patient_id,
+            lineage,
+            synonyms,
+            tail0: gt_byte_offset,
+            tail1: flags,
+        }
+    }
+
     /// Construct a `.lann v1` cell-line record (`tail0 = gt_byte_offset`, `tail1 = flags`).
     #[inline]
     pub const fn new_lann(
@@ -545,13 +748,28 @@ impl CellLineRecord {
         }
     }
 
-    /// Format-aware flags accessor.
+    /// Format-aware flags accessor (legacy 2-variant [`AnnDbKind`]).
     #[inline]
     pub const fn flags_for(&self, kind: AnnDbKind) -> u32 {
         match kind {
             AnnDbKind::LannV1 => self.tail1,
             AnnDbKind::SannV1 => self.tail0,
         }
+    }
+
+    /// Format-aware flags accessor for all three formats ([`AnnFormat`]).
+    #[inline]
+    pub const fn flags_for_format(&self, format: AnnFormat) -> u32 {
+        match format {
+            AnnFormat::GannV1 | AnnFormat::LannV1 => self.tail1,
+            AnnFormat::SannV1 => self.tail0,
+        }
+    }
+
+    /// Genotype byte offset (`tail0`) for `.gann v1` and `.lann v1`.
+    #[inline]
+    pub const fn gt_byte_offset(&self) -> u32 {
+        self.tail0
     }
 
     /// `.lann v1` genotype byte offset (`tail0`).
@@ -575,6 +793,63 @@ pub enum MaskedRegionKind {
 }
 
 impl MaskedRegionKind {
+    /// Decode a canonical `.gann v1` lossless `MaskedRegionRecord::kind` discriminant (`0..=7`).
+    ///
+    /// Mapping: `1=Imprinted, 2=Hla, 3=IgTcr, 4=ChrXClonal, 5=LowMappability,
+    /// 6=SegDupParalog, 7=LowComplexity, 0|_=Custom`.
+    #[inline]
+    pub const fn from_gann_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Imprinted,
+            2 => Self::Hla,
+            3 => Self::IgTcr,
+            4 => Self::ChrXClonal,
+            5 => Self::LowMappability,
+            6 => Self::SegDupParalog,
+            7 => Self::LowComplexity,
+            _ => Self::Custom,
+        }
+    }
+
+    /// Encode to a canonical `.gann v1` lossless `MaskedRegionRecord::kind` discriminant (`0..=7`).
+    #[inline]
+    pub const fn to_gann_u32(self) -> u32 {
+        match self {
+            Self::Custom => 0,
+            Self::Imprinted => 1,
+            Self::Hla => 2,
+            Self::IgTcr => 3,
+            Self::ChrXClonal => 4,
+            Self::LowMappability => 5,
+            Self::SegDupParalog => 6,
+            Self::LowComplexity => 7,
+        }
+    }
+
+    /// Parse a free-text BED/TSV label into a [`MaskedRegionKind`].
+    pub fn parse_label(s: &str) -> Self {
+        let lower = s.trim().to_ascii_lowercase();
+        if lower.contains("imprint") {
+            Self::Imprinted
+        } else if lower.contains("hla") || lower.contains("mhc") {
+            Self::Hla
+        } else if lower.contains("ig") || lower.contains("tcr") {
+            Self::IgTcr
+        } else if lower.contains("chrx") {
+            Self::ChrXClonal
+        } else if lower.contains("segdup") || lower.contains("paralog") {
+            Self::SegDupParalog
+        } else if lower.contains("lowcomp") || lower.contains("low_comp") || lower.contains("complexity")
+        {
+            Self::LowComplexity
+        } else if lower.contains("mappab") || lower.contains("blacklist") || lower.contains("lowmap")
+        {
+            Self::LowMappability
+        } else {
+            Self::Custom
+        }
+    }
+
     /// Decode a `.lann v1` `MaskedRegionRecord::kind` discriminant (`1..=5`).
     #[inline]
     pub const fn from_lann_u32(v: u32) -> Self {
@@ -725,9 +1000,11 @@ pub struct MicrobialTaxonRecord {
     pub indexed_kmers: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<GannHeader>() == 128);
 const _: () = assert!(std::mem::size_of::<LannHeader>() == 96);
 const _: () = assert!(std::mem::size_of::<SannHeader>() == 88);
 const _: () = assert!(std::mem::size_of::<AnnSectionEntry>() == 32);
+const _: () = assert!(std::mem::size_of::<GannChromRecord>() == 72);
 const _: () = assert!(std::mem::size_of::<LannChromRecord>() == 64);
 const _: () = assert!(std::mem::size_of::<SannChromRecord>() == 8);
 const _: () = assert!(std::mem::size_of::<GnomadSnpRecord>() == 16);
@@ -739,6 +1016,17 @@ const _: () = assert!(std::mem::size_of::<CellLineRecord>() == 48);
 const _: () = assert!(std::mem::size_of::<MaskedRegionRecord>() == 24);
 const _: () = assert!(std::mem::size_of::<SpliceFlankRecord>() == 24);
 const _: () = assert!(std::mem::size_of::<MicrobialTaxonRecord>() == 24);
+
+/// Compute the canonical `.gann v1` header CRC32 (`GannHeader` with `header_crc32=0` followed by
+/// the [`SectionEntry`] table).
+pub fn compute_gann_header_crc32(hdr: &GannHeader, table: &[SectionEntry]) -> u32 {
+    let mut hdr_zero = *hdr;
+    hdr_zero.header_crc32 = 0;
+    let mut h = crc32fast::Hasher::new();
+    h.update(bytemuck::bytes_of(&hdr_zero));
+    h.update(bytemuck::cast_slice(table));
+    h.finalize()
+}
 
 /// Compute the `.lann v1` header CRC32 (`header` with `header_crc32=0` followed by section table).
 pub fn compute_lann_header_crc32(hdr: &LannHeader, table: &[AnnSectionEntry]) -> u32 {
@@ -778,10 +1066,35 @@ pub struct AnnSummary {
     pub microbial_stride_shift: u8,
 }
 
-/// Zero-copy unified mmap reader supporting BOTH Loris `.lann v1` (`LORISAN1`) and
-/// Spurfowl `.sann v1` (`SPURAN01`) companion DBs without any `unsafe` code in this crate.
+enum AnnBacking {
+    Raw(ReadOnlyMmap),
+    Gann(ContainerReader<GannHeader>),
+}
+
+impl AnnBacking {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Raw(m) => m.as_bytes(),
+            Self::Gann(c) => c.as_bytes(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Raw(m) => m.len(),
+            Self::Gann(c) => c.file_size_bytes(),
+        }
+    }
+}
+
+/// Zero-copy unified mmap reader supporting canonical **`.gann v1` (`GENANN01`)** as well as
+/// legacy Loris `.lann v1` (`LORISAN1`) and Spurfowl `.sann v1` (`SPURAN01`) companion DBs
+/// without any `unsafe` code in this crate.
 pub struct MmapAnn {
-    mmap: ReadOnlyMmap,
+    backing: AnnBacking,
+    format: AnnFormat,
     kind: AnnDbKind,
     raw_flags: u32,
     header_crc32: u32,
@@ -807,27 +1120,199 @@ pub struct MmapAnn {
 }
 
 impl MmapAnn {
-    /// Open and validate a `.lann v1` (`LORISAN1`) or `.sann v1` (`SPURAN01`) file on disk.
+    /// Open and validate a `.gann v1` (`GENANN01`), `.lann v1` (`LORISAN1`), or `.sann v1`
+    /// (`SPURAN01`) file on disk.
     ///
     /// Automatically detects the magic header, verifies the format-specific header CRC32,
     /// validates every section offset/alignment/length, and pre-caches chromosome names.
     pub fn open(path: &Path) -> Result<Self> {
-        let mmap = ReadOnlyMmap::open(path)?;
-        if mmap.len() < std::mem::size_of::<SannHeader>() {
-            return Err(AnnoError::InvalidAnn(
-                "truncated annotation DB header".to_owned(),
-            ));
+        let mut magic = [0u8; 8];
+        {
+            let mut f = File::open(path).map_err(|e| AnnoError::io_path(path, e))?;
+            let n = f.read(&mut magic).map_err(|e| AnnoError::io_path(path, e))?;
+            if n < 8 {
+                return Err(AnnoError::InvalidAnn(
+                    "truncated annotation DB header".to_owned(),
+                ));
+            }
         }
-        let magic: [u8; 8] = mmap.as_bytes()[0..8].try_into().unwrap();
-        if magic == LANN_MAGIC {
+        if magic == GANN_MAGIC {
+            Self::open_gann(path)
+        } else if magic == LANN_MAGIC {
+            let mmap = ReadOnlyMmap::open(path)?;
             Self::open_lann(mmap)
         } else if magic == SANN_MAGIC {
+            let mmap = ReadOnlyMmap::open(path)?;
             Self::open_sann(mmap)
         } else {
             Err(AnnoError::InvalidAnn(format!(
-                "unrecognized DB magic {magic:?} (expected LORISAN1 or SPURAN01)"
+                "unrecognized DB magic {magic:?} (expected GENANN01, LORISAN1, or SPURAN01)"
             )))
         }
+    }
+
+    fn open_gann(path: &Path) -> Result<Self> {
+        let reader = ContainerReader::<GannHeader>::open_with_sections(
+            path,
+            |hdr| {
+                if hdr.magic != GANN_MAGIC {
+                    return Err(genomics_core::CoreError::InvalidContainer(format!(
+                        "unexpected .gann magic {:?}",
+                        hdr.magic
+                    )));
+                }
+                if hdr.format_version != ANN_VERSION {
+                    return Err(genomics_core::CoreError::InvalidContainer(format!(
+                        "unsupported .gann version {} (expected {ANN_VERSION})",
+                        hdr.format_version
+                    )));
+                }
+                let sec_count = hdr.section_count as usize;
+                if sec_count != GannSectionTag::COUNT {
+                    return Err(genomics_core::CoreError::InvalidContainer(format!(
+                        "unexpected .gann section_count {sec_count} (expected {})",
+                        GannSectionTag::COUNT
+                    )));
+                }
+                // Defer per-section CRC32 hashing to parallel `verify_section_crcs()` so
+                // `MmapAnn::open` stays lazy and consistent with `.lann` / `.sann`.
+                Ok((sec_count, false))
+            },
+            |hdr, table| {
+                let expected = compute_gann_header_crc32(hdr, table);
+                if expected != hdr.header_crc32 {
+                    return Err(genomics_core::CoreError::InvalidContainer(format!(
+                        ".gann header CRC32 mismatch: expected {:#010x}, got {:#010x}",
+                        hdr.header_crc32, expected
+                    )));
+                }
+                Ok(())
+            },
+        )
+        .map_err(|e| match e {
+            genomics_core::CoreError::Io(io) => AnnoError::Io(io),
+            genomics_core::CoreError::IoPath { path, source } => AnnoError::IoPath { path, source },
+            other => AnnoError::InvalidAnn(other.to_string()),
+        })?;
+
+        let header = *reader.header();
+        let to_ann_entry = |e: SectionEntry| AnnSectionEntry {
+            tag: e.tag,
+            crc32: e.crc32,
+            byte_offset: e.byte_offset,
+            byte_len: e.byte_len,
+            elem_count: e.elem_count,
+        };
+        let get = |tag: GannSectionTag| {
+            reader
+                .section_entry(tag as u32)
+                .map(to_ann_entry)
+                .unwrap_or_else(AnnSectionEntry::zeroed)
+        };
+        let sections_all: Vec<AnnSectionEntry> =
+            reader.entries().iter().copied().map(to_ann_entry).collect();
+
+        let sec_string_pool = get(GannSectionTag::StringPool);
+        let sec_chroms = get(GannSectionTag::Chroms);
+        let sec_gnomad = get(GannSectionTag::GnomadSnps);
+        let sec_redi = get(GannSectionTag::RediSites);
+        let sec_hotspots = get(GannSectionTag::Hotspots);
+        let sec_pon = get(GannSectionTag::PonSites);
+        let sec_fp_snps = get(GannSectionTag::FpSnps);
+        let sec_cell_lines = get(GannSectionTag::CellLines);
+        let sec_gts = get(GannSectionTag::CellLineGenotypes);
+        let sec_masked_regions = get(GannSectionTag::MaskedRegions);
+        let sec_splice_flanks = get(GannSectionTag::SpliceFlanks);
+        let sec_microbial_taxa = get(GannSectionTag::MicrobialTaxa);
+        let sec_microbial_kmers = get(GannSectionTag::MicrobialKmers);
+
+        let n_cl = header.num_cell_lines as usize;
+        let min_stride = (header.num_fp_snps as usize).div_ceil(4);
+        let gt_stride = if header.gt_stride_bytes > 0 {
+            header.gt_stride_bytes as usize
+        } else if n_cl > 0
+            && sec_gts.byte_len > 0
+            && (sec_gts.byte_len as usize).is_multiple_of(n_cl)
+        {
+            ((sec_gts.byte_len as usize) / n_cl).max(min_stride)
+        } else {
+            min_stride
+        };
+
+        let mut ann = Self {
+            backing: AnnBacking::Gann(reader),
+            format: AnnFormat::GannV1,
+            kind: AnnDbKind::LannV1,
+            raw_flags: header.flags,
+            header_crc32: header.header_crc32,
+            sections_all,
+            sec_string_pool,
+            sec_chroms,
+            sec_gnomad,
+            sec_redi,
+            sec_hotspots,
+            sec_pon,
+            sec_fp_snps,
+            sec_cell_lines,
+            sec_cell_line_gts: sec_gts,
+            sec_masked_regions,
+            sec_splice_flanks,
+            sec_microbial_taxa,
+            sec_microbial_kmers,
+            gt_stride_bytes: gt_stride,
+            microbial_k: if header.microbial_k == 0 {
+                25
+            } else {
+                header.microbial_k as usize
+            },
+            microbial_stride_shift: header.microbial_stride_shift,
+            chrom_names: Vec::new(),
+            chrom_canonical: Vec::new(),
+        };
+
+        check_section_layout::<GannChromRecord>(ann.sec_chroms, ".gann Chroms")?;
+        check_section_layout::<GnomadSnpRecord>(ann.sec_gnomad, ".gann GnomadSnps")?;
+        check_section_layout::<RediSiteRecord>(ann.sec_redi, ".gann RediSites")?;
+        check_section_layout::<HotspotRecord>(ann.sec_hotspots, ".gann Hotspots")?;
+        check_section_layout::<PonSiteRecord>(ann.sec_pon, ".gann PonSites")?;
+        check_section_layout::<FpSnpRecord>(ann.sec_fp_snps, ".gann FpSnps")?;
+        check_section_layout::<CellLineRecord>(ann.sec_cell_lines, ".gann CellLines")?;
+        check_section_layout::<MaskedRegionRecord>(ann.sec_masked_regions, ".gann MaskedRegions")?;
+        check_section_layout::<SpliceFlankRecord>(ann.sec_splice_flanks, ".gann SpliceFlanks")?;
+        check_section_layout::<MicrobialTaxonRecord>(
+            ann.sec_microbial_taxa,
+            ".gann MicrobialTaxa",
+        )?;
+        check_section_layout::<u64>(ann.sec_microbial_kmers, ".gann MicrobialKmers")?;
+
+        // Validate every GannChromRecord slice bound so O(1) chrom indexing cannot panic.
+        let gnomad_len = ann.gnomad_snps().len();
+        let redi_len = ann.redi_sites().len();
+        let hotspot_len = ann.hotspots().len();
+        let pon_len = ann.pon_sites().len();
+        let fp_len = ann.fp_snps().len();
+        let mask_len = ann.masked_regions().len();
+        let flank_len = ann.splice_flanks().len();
+
+        let recs: &[GannChromRecord] = ann.cast_section(ann.sec_chroms);
+        let mut names = Vec::with_capacity(recs.len());
+        let mut canons = Vec::with_capacity(recs.len());
+        for (i, r) in recs.iter().enumerate() {
+            check_chrom_range(r.gnomad_offset, r.gnomad_count, gnomad_len, i, "gnomad")?;
+            check_chrom_range(r.redi_offset, r.redi_count, redi_len, i, "redi")?;
+            check_chrom_range(r.hotspot_offset, r.hotspot_count, hotspot_len, i, "hotspot")?;
+            check_chrom_range(r.pon_offset, r.pon_count, pon_len, i, "pon")?;
+            check_chrom_range(r.fp_offset, r.fp_count, fp_len, i, "fp")?;
+            check_chrom_range(r.mask_offset, r.mask_count, mask_len, i, "mask")?;
+            check_chrom_range(r.flank_offset, r.flank_count, flank_len, i, "flank")?;
+            let nm = ann.get_str(r.name).to_owned();
+            let cn = canonical_chrom_bare(&nm);
+            names.push(nm);
+            canons.push(cn);
+        }
+        ann.chrom_names = names;
+        ann.chrom_canonical = canons;
+        Ok(ann)
     }
 
     fn open_lann(mmap: ReadOnlyMmap) -> Result<Self> {
@@ -884,7 +1369,8 @@ impl MmapAnn {
         let sections_all = table.to_vec();
 
         let mut ann = Self {
-            mmap,
+            backing: AnnBacking::Raw(mmap),
+            format: AnnFormat::LannV1,
             kind: AnnDbKind::LannV1,
             raw_flags: header.flags,
             header_crc32: header.header_crc32,
@@ -940,6 +1426,11 @@ impl MmapAnn {
     fn open_sann(mmap: ReadOnlyMmap) -> Result<Self> {
         let bytes = mmap.as_bytes();
         let hdr_len = std::mem::size_of::<SannHeader>();
+        if bytes.len() < hdr_len {
+            return Err(AnnoError::InvalidAnn(
+                "truncated .sann v1 header".to_owned(),
+            ));
+        }
         let header: SannHeader = *bytemuck::try_from_bytes(&bytes[..hdr_len])
             .map_err(|e| AnnoError::InvalidAnn(format!(".sann header cast error: {e}")))?;
         if header.format_version != ANN_VERSION {
@@ -988,7 +1479,8 @@ impl MmapAnn {
 
         let sections_all = table.to_vec();
         let mut ann = Self {
-            mmap,
+            backing: AnnBacking::Raw(mmap),
+            format: AnnFormat::SannV1,
             kind: AnnDbKind::SannV1,
             raw_flags: header.flags,
             header_crc32: header.header_crc32,
@@ -1051,7 +1543,7 @@ impl MmapAnn {
         if len == 0 {
             &[]
         } else {
-            &self.mmap.as_bytes()[s..s + len]
+            &self.backing.as_bytes()[s..s + len]
         }
     }
 
@@ -1065,10 +1557,35 @@ impl MmapAnn {
         }
     }
 
-    /// Detected on-disk format ([`AnnDbKind::LannV1`] or [`AnnDbKind::SannV1`]).
+    /// Exact detected on-disk format ([`AnnFormat::GannV1`], [`AnnFormat::LannV1`], or
+    /// [`AnnFormat::SannV1`]).
+    #[inline]
+    pub fn format(&self) -> AnnFormat {
+        self.format
+    }
+
+    /// 8-byte on-disk file magic (`GENANN01`, `LORISAN1`, or `SPURAN01`).
+    #[inline]
+    pub fn magic(&self) -> [u8; 8] {
+        self.format.magic()
+    }
+
+    /// Legacy 2-variant detected format ([`AnnDbKind::LannV1`] or [`AnnDbKind::SannV1`]).
+    ///
+    /// Returns [`AnnDbKind::LannV1`] for canonical `.gann v1` files for semver compatibility.
+    /// Prefer [`MmapAnn::format`] in new code.
     #[inline]
     pub fn kind(&self) -> AnnDbKind {
         self.kind
+    }
+
+    /// Access the raw [`GannHeader`] when opened from a canonical `.gann v1` (`GENANN01`) file.
+    #[inline]
+    pub fn gann_header(&self) -> Option<&GannHeader> {
+        match &self.backing {
+            AnnBacking::Gann(c) => Some(c.header()),
+            AnnBacking::Raw(_) => None,
+        }
     }
 
     /// Raw header `flags` bitmask (format-specific; prefer the semantic `has_*` methods).
@@ -1077,7 +1594,7 @@ impl MmapAnn {
         self.raw_flags
     }
 
-    /// Verified header CRC32 checksum stored in the `.lann` / `.sann` file header.
+    /// Verified header CRC32 checksum stored in the `.gann` / `.lann` / `.sann` file header.
     #[inline]
     pub fn header_crc32(&self) -> u32 {
         self.header_crc32
@@ -1095,50 +1612,68 @@ impl MmapAnn {
         (self.raw_flags & FLAG_HAS_CELL_LINES) != 0 && !self.cell_lines().is_empty()
     }
 
-    /// Format-reconciled check: whether `±20 bp` intronic splice flanks are present (`.lann v1` only).
+    /// Format-reconciled check: whether `±20 bp` intronic splice flanks are present.
     #[inline]
     pub fn has_splice_flanks(&self) -> bool {
-        self.kind == AnnDbKind::LannV1
-            && (self.raw_flags & LANN_FLAG_HAS_SPLICE_FLANKS) != 0
-            && !self.splice_flanks().is_empty()
+        let flag_ok = match self.format {
+            AnnFormat::GannV1 => (self.raw_flags & GANN_FLAG_HAS_SPLICE_FLANKS) != 0,
+            AnnFormat::LannV1 => (self.raw_flags & LANN_FLAG_HAS_SPLICE_FLANKS) != 0,
+            AnnFormat::SannV1 => false,
+        };
+        flag_ok && !self.splice_flanks().is_empty()
     }
 
     /// Format-reconciled check: whether the microbial/viral contamination k-mer panel is present.
     #[inline]
     pub fn has_microbial(&self) -> bool {
-        let flag_bit = match self.kind {
-            AnnDbKind::LannV1 => LANN_FLAG_HAS_MICROBIAL,
-            AnnDbKind::SannV1 => SANN_FLAG_HAS_MICROBIAL,
+        let flag_bit = match self.format {
+            AnnFormat::GannV1 => GANN_FLAG_HAS_MICROBIAL,
+            AnnFormat::LannV1 => LANN_FLAG_HAS_MICROBIAL,
+            AnnFormat::SannV1 => SANN_FLAG_HAS_MICROBIAL,
         };
         (self.raw_flags & flag_bit) != 0
             && !self.microbial_taxa().is_empty()
             && !self.microbial_kmers().is_empty()
     }
 
-    /// Format-reconciled check: whether Panel-of-Normals sites are present (`.sann v1` only).
+    /// Format-reconciled check: whether Panel-of-Normals sites are present.
     #[inline]
     pub fn has_pon(&self) -> bool {
-        self.kind == AnnDbKind::SannV1
-            && (self.raw_flags & SANN_FLAG_HAS_PON) != 0
-            && !self.pon_sites().is_empty()
+        let flag_ok = match self.format {
+            AnnFormat::GannV1 => (self.raw_flags & GANN_FLAG_HAS_PON) != 0,
+            AnnFormat::LannV1 => false,
+            AnnFormat::SannV1 => (self.raw_flags & SANN_FLAG_HAS_PON) != 0,
+        };
+        flag_ok && !self.pon_sites().is_empty()
     }
 
-    /// Format-reconciled check: whether REDIportal RNA editing sites are present (`.lann v1` only).
+    /// Format-reconciled check: whether REDIportal RNA editing sites are present.
     #[inline]
     pub fn has_redi_sites(&self) -> bool {
-        self.kind == AnnDbKind::LannV1 && !self.redi_sites().is_empty()
+        match self.format {
+            AnnFormat::GannV1 => {
+                (self.raw_flags & GANN_FLAG_HAS_REDI_SITES) != 0 && !self.redi_sites().is_empty()
+            }
+            AnnFormat::LannV1 => !self.redi_sites().is_empty(),
+            AnnFormat::SannV1 => false,
+        }
     }
 
     /// Total mapped file size in bytes.
     #[inline]
     pub fn file_size_bytes(&self) -> usize {
-        self.mmap.len()
+        self.backing.len()
     }
 
     /// Verify per-section CRC32 checksums across all sections in the file (in parallel).
     pub fn verify_section_crcs(&self) -> Result<()> {
         if !self.has_section_crc32() {
             return Ok(());
+        }
+        if let AnnBacking::Gann(reader) = &self.backing {
+            return reader
+                .verify_all_section_crcs()
+                .map_err(|e| AnnoError::InvalidAnn(e.to_string()));
         }
         self.sections_all.par_iter().try_for_each(|&e| {
             let actual = crc32fast::hash(self.bytes_of(e));
@@ -1173,23 +1708,162 @@ impl MmapAnn {
         &self.chrom_canonical
     }
 
-    /// `.lann v1` per-chromosome directory slice (`&[]` when opened from a `.sann v1` file).
+    /// Canonical `.gann v1` per-chromosome directory slice (`&[]` when opened from `.lann`/`.sann`).
     #[inline]
-    pub fn lann_chroms(&self) -> &[LannChromRecord] {
-        if self.kind == AnnDbKind::LannV1 {
+    pub fn gann_chroms(&self) -> &[GannChromRecord] {
+        if self.format == AnnFormat::GannV1 {
             self.cast_section(self.sec_chroms)
         } else {
             &[]
         }
     }
 
-    /// `.sann v1` per-chromosome slice (`&[]` when opened from a `.lann v1` file).
+    /// Legacy `.lann v1` per-chromosome directory slice (`&[]` when opened from `.gann`/`.sann`).
     #[inline]
-    pub fn sann_chroms(&self) -> &[SannChromRecord] {
-        if self.kind == AnnDbKind::SannV1 {
+    pub fn lann_chroms(&self) -> &[LannChromRecord] {
+        if self.format == AnnFormat::LannV1 {
             self.cast_section(self.sec_chroms)
         } else {
             &[]
+        }
+    }
+
+    /// Legacy `.sann v1` per-chromosome slice (`&[]` when opened from `.gann`/`.lann`).
+    #[inline]
+    pub fn sann_chroms(&self) -> &[SannChromRecord] {
+        if self.format == AnnFormat::SannV1 {
+            self.cast_section(self.sec_chroms)
+        } else {
+            &[]
+        }
+    }
+
+    /// Per-chromosome gnomAD SNP slice (O(1) on `.gann`/`.lann`, O(log N) on `.sann`).
+    #[inline]
+    pub fn chrom_gnomad_snps(&self, chrom_id: u32) -> &[GnomadSnpRecord] {
+        let all = self.gnomad_snps();
+        match self.format {
+            AnnFormat::GannV1 => self
+                .gann_chroms()
+                .get(chrom_id as usize)
+                .and_then(|c| slice_range(all, c.gnomad_offset, c.gnomad_count))
+                .unwrap_or(&[]),
+            AnnFormat::LannV1 => self
+                .lann_chroms()
+                .get(chrom_id as usize)
+                .and_then(|c| slice_range(all, c.gnomad_offset, c.gnomad_count))
+                .unwrap_or(&[]),
+            AnnFormat::SannV1 => chrom_slice_binary(all, chrom_id, |r| r.chrom_id),
+        }
+    }
+
+    /// Per-chromosome REDIportal RNA-editing slice (O(1) on `.gann`/`.lann`).
+    #[inline]
+    pub fn chrom_redi_sites(&self, chrom_id: u32) -> &[RediSiteRecord] {
+        let all = self.redi_sites();
+        match self.format {
+            AnnFormat::GannV1 => self
+                .gann_chroms()
+                .get(chrom_id as usize)
+                .and_then(|c| slice_range(all, c.redi_offset, c.redi_count))
+                .unwrap_or(&[]),
+            AnnFormat::LannV1 => self
+                .lann_chroms()
+                .get(chrom_id as usize)
+                .and_then(|c| slice_range(all, c.redi_offset, c.redi_count))
+                .unwrap_or(&[]),
+            AnnFormat::SannV1 => &[],
+        }
+    }
+
+    /// Per-chromosome hotspot slice (O(1) on `.gann`/`.lann`, O(log N) on `.sann`).
+    #[inline]
+    pub fn chrom_hotspots(&self, chrom_id: u32) -> &[HotspotRecord] {
+        let all = self.hotspots();
+        match self.format {
+            AnnFormat::GannV1 => self
+                .gann_chroms()
+                .get(chrom_id as usize)
+                .and_then(|c| slice_range(all, c.hotspot_offset, c.hotspot_count))
+                .unwrap_or(&[]),
+            AnnFormat::LannV1 => self
+                .lann_chroms()
+                .get(chrom_id as usize)
+                .and_then(|c| slice_range(all, c.hotspot_offset, c.hotspot_count))
+                .unwrap_or(&[]),
+            AnnFormat::SannV1 => chrom_slice_binary(all, chrom_id, |r| r.chrom_id),
+        }
+    }
+
+    /// Per-chromosome Panel-of-Normals slice (O(1) on `.gann`, O(log N) on `.sann`).
+    #[inline]
+    pub fn chrom_pon_sites(&self, chrom_id: u32) -> &[PonSiteRecord] {
+        let all = self.pon_sites();
+        match self.format {
+            AnnFormat::GannV1 => self
+                .gann_chroms()
+                .get(chrom_id as usize)
+                .and_then(|c| slice_range(all, c.pon_offset, c.pon_count))
+                .unwrap_or(&[]),
+            AnnFormat::LannV1 => &[],
+            AnnFormat::SannV1 => chrom_slice_binary(all, chrom_id, |r| r.chrom_id),
+        }
+    }
+
+    /// Per-chromosome fingerprint SNP slice (O(1) on `.gann`/`.lann`, O(log N) on `.sann`).
+    #[inline]
+    pub fn chrom_fp_snps(&self, chrom_id: u32) -> &[FpSnpRecord] {
+        let all = self.fp_snps();
+        match self.format {
+            AnnFormat::GannV1 => self
+                .gann_chroms()
+                .get(chrom_id as usize)
+                .and_then(|c| slice_range(all, c.fp_offset, c.fp_count))
+                .unwrap_or(&[]),
+            AnnFormat::LannV1 => self
+                .lann_chroms()
+                .get(chrom_id as usize)
+                .and_then(|c| slice_range(all, c.fp_offset, c.fp_count))
+                .unwrap_or(&[]),
+            AnnFormat::SannV1 => chrom_slice_binary(all, chrom_id, |r| r.chrom_id),
+        }
+    }
+
+    /// Per-chromosome masked-region slice (O(1) on `.gann`/`.lann`, O(log N) on `.sann`).
+    #[inline]
+    pub fn chrom_masked_regions(&self, chrom_id: u32) -> &[MaskedRegionRecord] {
+        let all = self.masked_regions();
+        match self.format {
+            AnnFormat::GannV1 => self
+                .gann_chroms()
+                .get(chrom_id as usize)
+                .and_then(|c| slice_range(all, c.mask_offset, c.mask_count))
+                .unwrap_or(&[]),
+            AnnFormat::LannV1 => self
+                .lann_chroms()
+                .get(chrom_id as usize)
+                .and_then(|c| slice_range(all, c.mask_offset, c.mask_count))
+                .unwrap_or(&[]),
+            AnnFormat::SannV1 => chrom_slice_binary(all, chrom_id, |r| r.chrom_id),
+        }
+    }
+
+    /// Per-chromosome `±20 bp` splice-flank slice (O(1) on `.gann`/`.lann`).
+    #[inline]
+    pub fn chrom_splice_flanks(&self, chrom_id: u32) -> &[SpliceFlankRecord] {
+        let all = self.splice_flanks();
+        match self.format {
+            AnnFormat::GannV1 => self
+                .gann_chroms()
+                .get(chrom_id as usize)
+                .and_then(|c| slice_range(all, c.flank_offset, c.flank_count))
+                .unwrap_or(&[]),
+            AnnFormat::LannV1 => self
+                .lann_chroms()
+                .get(chrom_id as usize)
+                .and_then(|c| slice_range(all, c.flank_offset, c.flank_count))
+                .unwrap_or(&[]),
+            AnnFormat::SannV1 => &[],
         }
     }
 
@@ -1268,7 +1942,7 @@ impl MmapAnn {
     pub fn cell_line_flags(&self, cl_idx: usize) -> u32 {
         self.cell_lines()
             .get(cl_idx)
-            .map_or(0, |r| r.flags_for(self.kind))
+            .map_or(0, |r| r.flags_for_format(self.format))
     }
 
     /// Format-safe cell-line annotated sex code (`0=Unknown, 1=XX, 2=XY`).
@@ -1283,16 +1957,40 @@ impl MmapAnn {
         (self.cell_line_flags(cl_idx) & CELLLINE_FLAG_MSI_HIGH) != 0
     }
 
+    /// Format-safe packed 2-bit genotype byte slice for cell line `cl_idx`.
+    #[inline]
+    pub fn cell_line_gt_slice(&self, cl_idx: usize) -> &[u8] {
+        let gts = self.cell_line_genotypes();
+        let row_off = match self.format {
+            AnnFormat::GannV1 | AnnFormat::LannV1 => match self.cell_lines().get(cl_idx) {
+                Some(cl) => cl.gt_byte_offset() as usize,
+                None => return &[],
+            },
+            AnnFormat::SannV1 => {
+                if cl_idx >= self.cell_lines().len() {
+                    return &[];
+                }
+                cl_idx.saturating_mul(self.gt_stride_bytes)
+            }
+        };
+        let end = row_off.saturating_add(self.gt_stride_bytes).min(gts.len());
+        if row_off <= end {
+            &gts[row_off..end]
+        } else {
+            &[]
+        }
+    }
+
     /// Format-safe 2-bit packed genotype lookup for cell line `cl_idx` at fingerprinting SNP `fp_idx`.
     #[inline]
     pub fn cell_line_genotype(&self, cl_idx: usize, fp_idx: usize) -> CellLineGenotype {
         let gts = self.cell_line_genotypes();
-        let row_off = match self.kind {
-            AnnDbKind::LannV1 => match self.cell_lines().get(cl_idx) {
-                Some(cl) => cl.lann_gt_byte_offset() as usize,
+        let row_off = match self.format {
+            AnnFormat::GannV1 | AnnFormat::LannV1 => match self.cell_lines().get(cl_idx) {
+                Some(cl) => cl.gt_byte_offset() as usize,
                 None => return CellLineGenotype::Missing,
             },
-            AnnDbKind::SannV1 => cl_idx.saturating_mul(self.gt_stride_bytes),
+            AnnFormat::SannV1 => cl_idx.saturating_mul(self.gt_stride_bytes),
         };
         let byte_idx = row_off + (fp_idx >> 2);
         if byte_idx >= gts.len() {
@@ -1305,18 +2003,19 @@ impl MmapAnn {
     /// Format-safe decoder for [`MaskedRegionRecord::kind`].
     #[inline]
     pub fn masked_region_kind(&self, rec: &MaskedRegionRecord) -> MaskedRegionKind {
-        match self.kind {
-            AnnDbKind::LannV1 => MaskedRegionKind::from_lann_u32(rec.kind),
-            AnnDbKind::SannV1 => MaskedRegionKind::from_sann_u32(rec.kind),
+        match self.format {
+            AnnFormat::GannV1 => MaskedRegionKind::from_gann_u32(rec.kind),
+            AnnFormat::LannV1 => MaskedRegionKind::from_lann_u32(rec.kind),
+            AnnFormat::SannV1 => MaskedRegionKind::from_sann_u32(rec.kind),
         }
     }
 
     /// Binary search for all gnomAD SNP records at `(chrom_id, pos_1based)`.
     pub fn find_gnomad_at(&self, chrom_id: u32, pos: u32) -> &[GnomadSnpRecord] {
-        let snps = self.gnomad_snps();
-        let lo = snps.partition_point(|r| (r.chrom_id, r.pos) < (chrom_id, pos));
+        let snps = self.chrom_gnomad_snps(chrom_id);
+        let lo = snps.partition_point(|r| r.pos < pos);
         let mut hi = lo;
-        while hi < snps.len() && snps[hi].chrom_id == chrom_id && snps[hi].pos == pos {
+        while hi < snps.len() && snps[hi].pos == pos {
             hi += 1;
         }
         &snps[lo..hi]
@@ -1337,10 +2036,10 @@ impl MmapAnn {
 
     /// Binary search for a REDIportal RNA-editing site at `(chrom_id, pos_1based)`.
     pub fn find_redi(&self, chrom_id: u32, pos: u32) -> &[RediSiteRecord] {
-        let sites = self.redi_sites();
-        let lo = sites.partition_point(|r| (r.chrom_id, r.pos) < (chrom_id, pos));
+        let sites = self.chrom_redi_sites(chrom_id);
+        let lo = sites.partition_point(|r| r.pos < pos);
         let mut hi = lo;
-        while hi < sites.len() && sites[hi].chrom_id == chrom_id && sites[hi].pos == pos {
+        while hi < sites.len() && sites[hi].pos == pos {
             hi += 1;
         }
         &sites[lo..hi]
@@ -1348,10 +2047,10 @@ impl MmapAnn {
 
     /// Binary search for curated hotspots at `(chrom_id, pos_1based)`.
     pub fn find_hotspots(&self, chrom_id: u32, pos: u32) -> &[HotspotRecord] {
-        let hs = self.hotspots();
-        let lo = hs.partition_point(|r| (r.chrom_id, r.pos) < (chrom_id, pos));
+        let hs = self.chrom_hotspots(chrom_id);
+        let lo = hs.partition_point(|r| r.pos < pos);
         let mut hi = lo;
-        while hi < hs.len() && hs[hi].chrom_id == chrom_id && hs[hi].pos == pos {
+        while hi < hs.len() && hs[hi].pos == pos {
             hi += 1;
         }
         &hs[lo..hi]
@@ -1359,10 +2058,10 @@ impl MmapAnn {
 
     /// Binary search for all Panel-of-Normals artifact records at `(chrom_id, pos_1based)`.
     pub fn find_pon_at(&self, chrom_id: u32, pos: u32) -> &[PonSiteRecord] {
-        let pons = self.pon_sites();
-        let lo = pons.partition_point(|r| (r.chrom_id, r.pos) < (chrom_id, pos));
+        let pons = self.chrom_pon_sites(chrom_id);
+        let lo = pons.partition_point(|r| r.pos < pos);
         let mut hi = lo;
-        while hi < pons.len() && pons[hi].chrom_id == chrom_id && pons[hi].pos == pos {
+        while hi < pons.len() && pons[hi].pos == pos {
             hi += 1;
         }
         &pons[lo..hi]
@@ -1383,10 +2082,8 @@ impl MmapAnn {
 
     /// Check whether `(chrom_id, pos_1based)` falls inside a masked region, returning the first match.
     pub fn find_masked_region(&self, chrom_id: u32, pos: u32) -> Option<&MaskedRegionRecord> {
-        let regs = self.masked_regions();
-        let start_idx = regs.partition_point(|r| r.chrom_id < chrom_id);
-        for r in &regs[start_idx..] {
-            if r.chrom_id != chrom_id || r.start > pos {
+        for r in self.chrom_masked_regions(chrom_id) {
+            if r.start > pos {
                 break;
             }
             if pos <= r.end {
@@ -1432,6 +2129,40 @@ impl MmapAnn {
     }
 }
 
+fn slice_range<T>(all: &[T], offset: u32, count: u32) -> Option<&[T]> {
+    let s = offset as usize;
+    let e = s.checked_add(count as usize)?;
+    all.get(s..e)
+}
+
+fn chrom_slice_binary<T>(all: &[T], chrom_id: u32, key: impl Fn(&T) -> u32) -> &[T] {
+    let lo = all.partition_point(|r| key(r) < chrom_id);
+    let hi = lo + all[lo..].partition_point(|r| key(r) == chrom_id);
+    &all[lo..hi]
+}
+
+fn check_chrom_range(
+    offset: u32,
+    count: u32,
+    section_len: usize,
+    chrom_idx: usize,
+    label: &str,
+) -> Result<()> {
+    let end = (offset as usize)
+        .checked_add(count as usize)
+        .ok_or_else(|| {
+            AnnoError::InvalidAnn(format!(
+                ".gann chrom[{chrom_idx}] {label} offset+count overflow"
+            ))
+        })?;
+    if end > section_len {
+        return Err(AnnoError::InvalidAnn(format!(
+            ".gann chrom[{chrom_idx}] {label} range [{offset}, {end}) exceeds section len {section_len}"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_section_bounds(
     table: &[AnnSectionEntry],
     file_len: u64,
@@ -1473,6 +2204,167 @@ fn check_section_layout<T: Pod>(e: AnnSectionEntry, label: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Complete owned buffers ready to serialize into a canonical `.gann v1` (`GENANN01`) file.
+#[derive(Clone, Debug, Default)]
+pub struct GannBuffers {
+    pub flags: u32,
+    /// Optional explicit 2-bit genotype row stride in bytes. When `0`, inferred automatically
+    /// from `cell_line_genotypes` / `fp_snps`.
+    pub gt_stride_bytes: u32,
+    pub string_pool: Vec<u8>,
+    pub chroms: Vec<GannChromRecord>,
+    pub gnomad_snps: Vec<GnomadSnpRecord>,
+    pub redi_sites: Vec<RediSiteRecord>,
+    pub hotspots: Vec<HotspotRecord>,
+    pub pon_sites: Vec<PonSiteRecord>,
+    pub fp_snps: Vec<FpSnpRecord>,
+    pub cell_lines: Vec<CellLineRecord>,
+    pub cell_line_genotypes: Vec<u8>,
+    pub masked_regions: Vec<MaskedRegionRecord>,
+    pub splice_flanks: Vec<SpliceFlankRecord>,
+    pub microbial_k: u8,
+    pub microbial_stride_shift: u8,
+    pub microbial_taxa: Vec<MicrobialTaxonRecord>,
+    pub microbial_kmers: Vec<u64>,
+}
+
+/// Write a validated, 64-byte-aligned canonical `.gann v1` (`GENANN01`) file atomically via
+/// [`genomics_core::container::write_section_container`].
+///
+/// Emits unified bitflags (`FLAG_HAS_SECTION_CRC32`, `FLAG_HAS_CELL_LINES`,
+/// `GANN_FLAG_HAS_SPLICE_FLANKS`, `GANN_FLAG_HAS_MICROBIAL`, `GANN_FLAG_HAS_PON`,
+/// `GANN_FLAG_HAS_REDI_SITES`), 128-byte [`GannHeader`] + section-table CRC32, and per-section
+/// CRC32 checksums across all 13 sections.
+pub fn write_gann(path: &Path, buf: &GannBuffers) -> Result<u64> {
+    let sections: [SectionPayload<'_>; GannSectionTag::COUNT] = [
+        SectionPayload {
+            tag: GannSectionTag::StringPool as u32,
+            bytes: &buf.string_pool,
+            elem_count: buf.string_pool.len() as u64,
+        },
+        SectionPayload {
+            tag: GannSectionTag::Chroms as u32,
+            bytes: bytemuck::cast_slice(&buf.chroms),
+            elem_count: buf.chroms.len() as u64,
+        },
+        SectionPayload {
+            tag: GannSectionTag::GnomadSnps as u32,
+            bytes: bytemuck::cast_slice(&buf.gnomad_snps),
+            elem_count: buf.gnomad_snps.len() as u64,
+        },
+        SectionPayload {
+            tag: GannSectionTag::RediSites as u32,
+            bytes: bytemuck::cast_slice(&buf.redi_sites),
+            elem_count: buf.redi_sites.len() as u64,
+        },
+        SectionPayload {
+            tag: GannSectionTag::Hotspots as u32,
+            bytes: bytemuck::cast_slice(&buf.hotspots),
+            elem_count: buf.hotspots.len() as u64,
+        },
+        SectionPayload {
+            tag: GannSectionTag::PonSites as u32,
+            bytes: bytemuck::cast_slice(&buf.pon_sites),
+            elem_count: buf.pon_sites.len() as u64,
+        },
+        SectionPayload {
+            tag: GannSectionTag::FpSnps as u32,
+            bytes: bytemuck::cast_slice(&buf.fp_snps),
+            elem_count: buf.fp_snps.len() as u64,
+        },
+        SectionPayload {
+            tag: GannSectionTag::CellLines as u32,
+            bytes: bytemuck::cast_slice(&buf.cell_lines),
+            elem_count: buf.cell_lines.len() as u64,
+        },
+        SectionPayload {
+            tag: GannSectionTag::CellLineGenotypes as u32,
+            bytes: &buf.cell_line_genotypes,
+            elem_count: buf.cell_line_genotypes.len() as u64,
+        },
+        SectionPayload {
+            tag: GannSectionTag::MaskedRegions as u32,
+            bytes: bytemuck::cast_slice(&buf.masked_regions),
+            elem_count: buf.masked_regions.len() as u64,
+        },
+        SectionPayload {
+            tag: GannSectionTag::SpliceFlanks as u32,
+            bytes: bytemuck::cast_slice(&buf.splice_flanks),
+            elem_count: buf.splice_flanks.len() as u64,
+        },
+        SectionPayload {
+            tag: GannSectionTag::MicrobialTaxa as u32,
+            bytes: bytemuck::cast_slice(&buf.microbial_taxa),
+            elem_count: buf.microbial_taxa.len() as u64,
+        },
+        SectionPayload {
+            tag: GannSectionTag::MicrobialKmers as u32,
+            bytes: bytemuck::cast_slice(&buf.microbial_kmers),
+            elem_count: buf.microbial_kmers.len() as u64,
+        },
+    ];
+
+    let mut flags = buf.flags | FLAG_HAS_SECTION_CRC32;
+    if !buf.cell_lines.is_empty() {
+        flags |= FLAG_HAS_CELL_LINES;
+    }
+    if !buf.splice_flanks.is_empty() {
+        flags |= GANN_FLAG_HAS_SPLICE_FLANKS;
+    }
+    if !buf.microbial_taxa.is_empty() && !buf.microbial_kmers.is_empty() {
+        flags |= GANN_FLAG_HAS_MICROBIAL;
+    }
+    if !buf.pon_sites.is_empty() {
+        flags |= GANN_FLAG_HAS_PON;
+    }
+    if !buf.redi_sites.is_empty() {
+        flags |= GANN_FLAG_HAS_REDI_SITES;
+    }
+
+    let gt_stride_bytes = if buf.gt_stride_bytes > 0 {
+        buf.gt_stride_bytes
+    } else if !buf.cell_lines.is_empty()
+        && !buf.cell_line_genotypes.is_empty()
+        && buf
+            .cell_line_genotypes
+            .len()
+            .is_multiple_of(buf.cell_lines.len())
+    {
+        (buf.cell_line_genotypes.len() / buf.cell_lines.len()) as u32
+    } else {
+        buf.fp_snps.len().div_ceil(4) as u32
+    };
+
+    let header = GannHeader {
+        magic: GANN_MAGIC,
+        format_version: ANN_VERSION,
+        flags,
+        section_count: GannSectionTag::COUNT as u32,
+        header_crc32: 0,
+        num_chroms: buf.chroms.len() as u32,
+        num_gnomad_snps: buf.gnomad_snps.len() as u32,
+        num_redi_sites: buf.redi_sites.len() as u32,
+        num_hotspots: buf.hotspots.len() as u32,
+        num_pon_sites: buf.pon_sites.len() as u32,
+        num_fp_snps: buf.fp_snps.len() as u32,
+        num_cell_lines: buf.cell_lines.len() as u32,
+        gt_stride_bytes,
+        num_masked_regions: buf.masked_regions.len() as u32,
+        num_splice_flanks: buf.splice_flanks.len() as u32,
+        num_microbial_taxa: buf.microbial_taxa.len() as u32,
+        microbial_k: buf.microbial_k,
+        microbial_stride_shift: buf.microbial_stride_shift,
+        _pad0: 0,
+        num_microbial_kmers: buf.microbial_kmers.len() as u64,
+        _reserved: [0u32; 12],
+    };
+
+    let written = write_section_container(path, header, &sections, |hdr, table| {
+        hdr.header_crc32 = compute_gann_header_crc32(hdr, table);
+    })?;
+    Ok(written)
 }
 
 /// Complete owned buffers ready to serialize into a Loris/Drongo `.lann v1` (`LORISAN1`) file.
@@ -2181,7 +3073,323 @@ mod tests {
         let ann = MmapAnn::open(&path).unwrap();
         ann.verify_section_crcs().unwrap();
         assert_eq!(ann.kind(), AnnDbKind::LannV1);
+        assert_eq!(ann.format(), AnnFormat::LannV1);
+        assert_eq!(ann.magic(), LANN_MAGIC);
+        assert!(ann.gann_header().is_none());
         assert!(!ann.has_microbial());
         assert!(ann.find_gnomad(0, 12345, b'A', b'G').is_some());
+    }
+
+    #[test]
+    fn gann_v1_roundtrip_all_13_sections_and_lossless_masks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unified.gann");
+
+        let mut pool = StringPoolBuilder::new();
+        let c1_name = pool.push("chr7");
+        let c1_canon = pool.push("7");
+        let c2_name = pool.push("chr17");
+        let c2_canon = pool.push("17");
+        let ref_a = pool.push("A");
+        let alt_t = pool.push("T");
+        let ref_c = pool.push("C");
+        let gene_braf = pool.push("BRAF");
+        let lbl_v600e = pool.push("V600E");
+        let mid1 = pool.push("ACH-000001");
+        let cname1 = pool.push("A375");
+        let pid1 = pool.push("PT-001");
+        let lin1 = pool.push("Skin");
+        let syn1 = pool.push("A-375");
+        let mid2 = pool.push("ACH-000002");
+        let cname2 = pool.push("K562");
+        let pid2 = pool.push("PT-002");
+        let lin2 = pool.push("Myeloid");
+        let syn2 = pool.push("K-562");
+        let tax_name = pool.push("Mycoplasma_hyorhinis");
+        let tax_acc = pool.push("NC_014448.1");
+
+        let all_mask_kinds = [
+            MaskedRegionKind::Imprinted,
+            MaskedRegionKind::Hla,
+            MaskedRegionKind::IgTcr,
+            MaskedRegionKind::ChrXClonal,
+            MaskedRegionKind::LowMappability,
+            MaskedRegionKind::SegDupParalog,
+            MaskedRegionKind::LowComplexity,
+            MaskedRegionKind::Custom,
+        ];
+        let mut masked_regions = Vec::new();
+        for (i, &mk) in all_mask_kinds.iter().enumerate() {
+            let s = (i as u32 + 1) * 1_000;
+            let lbl = pool.push(&format!("MASK_{i}"));
+            masked_regions.push(MaskedRegionRecord {
+                chrom_id: 0,
+                start: s,
+                end: s + 500,
+                kind: mk.to_gann_u32(),
+                label: lbl,
+            });
+        }
+
+        // 4 FP SNPs -> 4-byte aligned row stride = 4 bytes per cell line
+        let mut gt_blob = Vec::new();
+        gt_blob.extend_from_slice(&[0b11_10_01_00, 0, 0, 0]); // line 0: [HomRef, Het, HomAlt, Missing]
+        gt_blob.extend_from_slice(&[0b00_01_10_11, 0, 0, 0]); // line 1: [Missing, HomAlt, Het, HomRef]
+
+        let flank =
+            SpliceFlankRecord::new(0, 140_753_337, true, true, b"GTAAGTACGTACGTAC").unwrap();
+
+        let buf = GannBuffers {
+            flags: 0,
+            gt_stride_bytes: 4,
+            string_pool: pool.into_bytes(),
+            chroms: vec![
+                GannChromRecord {
+                    name: c1_name,
+                    canonical_name: c1_canon,
+                    gnomad_offset: 0,
+                    gnomad_count: 1,
+                    redi_offset: 0,
+                    redi_count: 1,
+                    hotspot_offset: 0,
+                    hotspot_count: 1,
+                    pon_offset: 0,
+                    pon_count: 0,
+                    fp_offset: 0,
+                    fp_count: 2,
+                    mask_offset: 0,
+                    mask_count: masked_regions.len() as u32,
+                    flank_offset: 0,
+                    flank_count: 1,
+                },
+                GannChromRecord {
+                    name: c2_name,
+                    canonical_name: c2_canon,
+                    gnomad_offset: 1,
+                    gnomad_count: 1,
+                    redi_offset: 1,
+                    redi_count: 0,
+                    hotspot_offset: 1,
+                    hotspot_count: 0,
+                    pon_offset: 0,
+                    pon_count: 1,
+                    fp_offset: 2,
+                    fp_count: 2,
+                    mask_offset: masked_regions.len() as u32,
+                    mask_count: 0,
+                    flank_offset: 1,
+                    flank_count: 0,
+                },
+            ],
+            gnomad_snps: vec![
+                GnomadSnpRecord::new(0, 140_753_336, 0.25, 0, 2, GNOMAD_FLAG_COMMON_BAF),
+                GnomadSnpRecord::new(1, 7_675_088, 0.0005, 1, 3, 0),
+            ],
+            redi_sites: vec![RediSiteRecord::new(
+                0,
+                140_753_400,
+                0,
+                2,
+                RediSiteRecord::STRAND_POS,
+                true,
+            )],
+            hotspots: vec![HotspotRecord {
+                chrom_id: 0,
+                pos: 140_753_336,
+                ref_seq: ref_a,
+                alt_seq: alt_t,
+                gene_name: gene_braf,
+                label: lbl_v600e,
+                flags: HOTSPOT_FLAG_CANCER_HOTSPOT | HOTSPOT_FLAG_CLINVAR_PATH,
+                _pad: 0,
+            }],
+            pon_sites: vec![PonSiteRecord {
+                chrom_id: 1,
+                pos: 7_675_100,
+                ref_seq: ref_c,
+                alt_seq: alt_t,
+                pon_count: 17,
+                _pad: 0,
+            }],
+            fp_snps: vec![
+                FpSnpRecord::new(0, 100, 0.45, 0, 2, 0),
+                FpSnpRecord::new(0, 200, 0.40, 1, 3, FP_FLAG_3P_ENRICHED),
+                FpSnpRecord::new(1, 300, 0.35, 2, 0, 0),
+                FpSnpRecord::new(1, 400, 0.30, 3, 1, FP_FLAG_CHRX),
+            ],
+            cell_lines: vec![
+                CellLineRecord::new_gann(
+                    mid1,
+                    cname1,
+                    pid1,
+                    lin1,
+                    syn1,
+                    0,
+                    CELLLINE_SEX_XX | CELLLINE_FLAG_MSI_HIGH,
+                ),
+                CellLineRecord::new_gann(mid2, cname2, pid2, lin2, syn2, 4, CELLLINE_SEX_XY),
+            ],
+            cell_line_genotypes: gt_blob,
+            masked_regions,
+            splice_flanks: vec![flank],
+            microbial_k: 25,
+            microbial_stride_shift: 2,
+            microbial_taxa: vec![MicrobialTaxonRecord {
+                name: tax_name,
+                accession: tax_acc,
+                category: MicrobialCategory::Mycoplasma as u32,
+                indexed_kmers: 1,
+            }],
+            microbial_kmers: vec![pack_microbial_entry(0xCAFEBABE, 0)],
+        };
+
+        let nbytes = write_gann(&path, &buf).unwrap();
+        assert_eq!(nbytes % SECTION_ALIGN, 0);
+
+        let ann = MmapAnn::open(&path).unwrap();
+        ann.verify_section_crcs().unwrap();
+
+        assert_eq!(ann.format(), AnnFormat::GannV1);
+        assert_eq!(ann.format().as_str(), "genomics-rs .gann v1");
+        assert_eq!(ann.format().extension(), "gann");
+        assert_eq!(ann.magic(), GANN_MAGIC);
+        assert_eq!(ann.kind(), AnnDbKind::LannV1);
+        assert!(ann.gann_header().is_some());
+        assert_eq!(ann.gann_chroms().len(), 2);
+        assert!(ann.lann_chroms().is_empty());
+        assert!(ann.sann_chroms().is_empty());
+
+        // Unified flags
+        assert!(ann.has_section_crc32());
+        assert!(ann.has_cell_lines());
+        assert!(ann.has_splice_flanks());
+        assert!(ann.has_microbial());
+        assert!(ann.has_pon());
+        assert!(ann.has_redi_sites());
+        assert_ne!(ann.raw_flags() & GANN_FLAG_HAS_SPLICE_FLANKS, 0);
+        assert_ne!(ann.raw_flags() & GANN_FLAG_HAS_MICROBIAL, 0);
+        assert_ne!(ann.raw_flags() & GANN_FLAG_HAS_PON, 0);
+        assert_ne!(ann.raw_flags() & GANN_FLAG_HAS_REDI_SITES, 0);
+
+        // Per-chrom O(1) directory slices
+        assert_eq!(ann.chrom_names(), &["chr7", "chr17"]);
+        assert_eq!(ann.chrom_canonical_names(), &["7", "17"]);
+        assert_eq!(ann.chrom_gnomad_snps(0).len(), 1);
+        assert_eq!(ann.chrom_gnomad_snps(1).len(), 1);
+        assert_eq!(ann.chrom_redi_sites(0).len(), 1);
+        assert_eq!(ann.chrom_redi_sites(1).len(), 0);
+        assert_eq!(ann.chrom_hotspots(0).len(), 1);
+        assert_eq!(ann.chrom_pon_sites(0).len(), 0);
+        assert_eq!(ann.chrom_pon_sites(1).len(), 1);
+        assert_eq!(ann.chrom_fp_snps(0).len(), 2);
+        assert_eq!(ann.chrom_fp_snps(1).len(), 2);
+        assert_eq!(ann.chrom_masked_regions(0).len(), 8);
+        assert_eq!(ann.chrom_splice_flanks(0).len(), 1);
+
+        // Point lookups
+        assert!(ann.find_gnomad(0, 140_753_336, b'A', b'G').is_some());
+        assert!(ann.find_gnomad(1, 7_675_088, b'C', b'T').is_some());
+        assert_eq!(ann.find_redi(0, 140_753_400).len(), 1);
+        assert_eq!(ann.find_hotspots(0, 140_753_336).len(), 1);
+        assert_eq!(ann.find_pon(1, 7_675_100, "C", "T").unwrap().pon_count, 17);
+        assert_eq!(ann.find_microbial_taxon(0xCAFEBABE), Some(0));
+        assert_eq!(ann.microbial_k(), 25);
+        assert_eq!(ann.microbial_stride_shift(), 2);
+
+        // Cell lines + genotypes
+        assert_eq!(ann.cell_line_sex_code(0), CELLLINE_SEX_XX);
+        assert!(ann.cell_line_is_msi_high(0));
+        assert_eq!(ann.cell_line_sex_code(1), CELLLINE_SEX_XY);
+        assert!(!ann.cell_line_is_msi_high(1));
+        assert_eq!(ann.cell_line_gt_slice(0), &[0b11_10_01_00, 0, 0, 0]);
+        assert_eq!(ann.cell_line_gt_slice(1), &[0b00_01_10_11, 0, 0, 0]);
+        assert_eq!(ann.cell_line_genotype(0, 0), CellLineGenotype::HomRef);
+        assert_eq!(ann.cell_line_genotype(0, 1), CellLineGenotype::Het);
+        assert_eq!(ann.cell_line_genotype(0, 2), CellLineGenotype::HomAlt);
+        assert_eq!(ann.cell_line_genotype(0, 3), CellLineGenotype::Missing);
+        assert_eq!(ann.cell_line_genotype(1, 0), CellLineGenotype::Missing);
+        assert_eq!(ann.cell_line_genotype(1, 1), CellLineGenotype::HomAlt);
+        assert_eq!(ann.cell_line_genotype(1, 2), CellLineGenotype::Het);
+        assert_eq!(ann.cell_line_genotype(1, 3), CellLineGenotype::HomRef);
+
+        // All 8 MaskedRegionKind variants survive losslessly
+        for (i, &expected) in all_mask_kinds.iter().enumerate() {
+            let pos = (i as u32 + 1) * 1_000 + 250;
+            let rec = ann.find_masked_region(0, pos).unwrap();
+            assert_eq!(ann.masked_region_kind(rec), expected);
+        }
+
+        // Summary sanity
+        let s = ann.summary();
+        assert_eq!(s.num_chroms, 2);
+        assert_eq!(s.num_gnomad_snps, 2);
+        assert_eq!(s.num_redi_sites, 1);
+        assert_eq!(s.num_hotspots, 1);
+        assert_eq!(s.num_pon_sites, 1);
+        assert_eq!(s.num_fp_snps, 4);
+        assert_eq!(s.num_cell_lines, 2);
+        assert_eq!(s.num_masked_regions, 8);
+        assert_eq!(s.num_splice_flanks, 1);
+        assert_eq!(s.num_microbial_taxa, 1);
+        assert_eq!(s.num_microbial_kmers, 1);
+    }
+
+    #[test]
+    fn gann_v1_rejects_corrupted_header_section_crc_and_oob_chrom_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("check.gann");
+
+        let mut pool = StringPoolBuilder::new();
+        let cname = pool.push("chr1");
+        let ccanon = pool.push("1");
+        let buf = GannBuffers {
+            string_pool: pool.into_bytes(),
+            chroms: vec![GannChromRecord {
+                name: cname,
+                canonical_name: ccanon,
+                gnomad_offset: 0,
+                gnomad_count: 1,
+                ..GannChromRecord::zeroed()
+            }],
+            gnomad_snps: vec![GnomadSnpRecord::new(0, 1000, 0.25, 0, 2, 0)],
+            ..Default::default()
+        };
+        write_gann(&path, &buf).unwrap();
+
+        // 1. Corrupt a byte in string_pool -> open succeeds, verify_section_crcs fails.
+        let mut raw_sec = std::fs::read(&path).unwrap();
+        let tbl_off = std::mem::size_of::<GannHeader>();
+        let first_entry: SectionEntry = *bytemuck::from_bytes(&raw_sec[tbl_off..tbl_off + 32]);
+        raw_sec[first_entry.byte_offset as usize] ^= 0x01;
+        let bad_sec = dir.path().join("bad_sec.gann");
+        std::fs::write(&bad_sec, &raw_sec).unwrap();
+        let ann = MmapAnn::open(&bad_sec).unwrap();
+        assert!(ann.verify_section_crcs().is_err());
+
+        // 2. Corrupt header flags -> open fails immediately with CRC mismatch.
+        let mut raw_hdr = std::fs::read(&path).unwrap();
+        raw_hdr[12] ^= 0x01;
+        let bad_hdr = dir.path().join("bad_hdr.gann");
+        std::fs::write(&bad_hdr, &raw_hdr).unwrap();
+        assert!(MmapAnn::open(&bad_hdr).is_err());
+
+        // 3. Out-of-bounds GannChromRecord range -> open rejects even with valid CRCs!
+        let mut bad_buf = buf.clone();
+        bad_buf.chroms[0].gnomad_count = 99;
+        let bad_oob = dir.path().join("bad_oob.gann");
+        write_gann(&bad_oob, &bad_buf).unwrap();
+        assert!(MmapAnn::open(&bad_oob).is_err());
+    }
+
+    #[test]
+    fn opens_optional_external_db_from_env() {
+        let Ok(path_str) = std::env::var("GENOMICS_ANNO_TEST_DB") else {
+            return;
+        };
+        let ann = MmapAnn::open(Path::new(&path_str)).unwrap();
+        ann.verify_section_crcs().unwrap();
+        let s = ann.summary();
+        assert!(s.num_chroms > 0);
+        assert!(s.file_size_bytes > 0);
     }
 }

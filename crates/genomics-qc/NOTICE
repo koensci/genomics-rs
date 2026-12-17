@@ -1,0 +1,35 @@
+genomics-qc Licensing and Data Attribution Notice
+==================================================
+
+1. Rust Source Code (MIT License)
+---------------------------------
+All Rust source code in `genomics-qc` is licensed under the MIT License.
+See `../../LICENSE` in the repository root for the full license text.
+
+2. Embedded Built-In Cell-Line Fingerprinting Panel
+   (`data/builtin_depmap_grch38.fpdb.gz`) — CC BY 4.0
+-----------------------------------------------------
+`data/builtin_depmap_grch38.fpdb.gz` contains a compact GRCh38 cell-line
+authentication panel (180 fingerprinting SNPs across 1,042 human cancer cell
+lines) derived from:
+
+- Broad Institute DepMap Public (`Model.csv` and public cell-line genotypes),
+  licensed under Creative Commons Attribution 4.0 International (CC BY 4.0):
+  https://depmap.org/portal/
+  https://creativecommons.org/licenses/by/4.0/
+
+- SIB Swiss Institute of Bioinformatics Cellosaurus (cell-line synonyms and
+  donor/patient clustering metadata), licensed under Creative Commons
+  Attribution 4.0 International (CC BY 4.0):
+  https://www.cellosaurus.org/
+  https://creativecommons.org/licenses/by/4.0/
+
+3. Embedded Built-In Microbial & Viral Contamination Panel
+   (`data/builtin_microbial_grch38.bin.gz`) — Public Domain
+-----------------------------------------------------------
+`data/builtin_microbial_grch38.bin.gz` contains human-subtracted canonical
+25-mer signatures (`stride_shift = 5`) for 8 common cell-culture
+Mycoplasma/Acholeplasma species and 6 oncogenic/laboratory viruses (EBV,
+HPV16, HPV18, HBV, SV40, Sendai), derived from NCBI RefSeq reference genomes
+(U.S. Government works in the Public Domain):
+https://www.ncbi.nlm.nih.gov/refseq/

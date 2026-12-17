@@ -6,11 +6,16 @@
 //! (all memory-mapped I/O goes through [`genomics_core::container::ReadOnlyMmap`]).
 //!
 //! # Modules
-//! - [`ann`]: Unified zero-copy reader & builders supporting **100% backwards-compatible
-//!   reading and writing of BOTH Loris `.lann v1` (`LORISAN1`) and Spurfowl `.sann v1`
-//!   (`SPURAN01`)** files on disk, reconciling header CRC32 scope, header bitflag drift,
-//!   section-tag numbering, `CellLineRecord` tail layout, `MaskedRegionKind` discriminants,
-//!   and `MicrobialCategory` (`0..=4`).
+//! - [`ann`]: Unified zero-copy reader & builders for canonical **`.gann v1` (`GENANN01`)**
+//!   companion databases plus **100% backwards-compatible reading and writing of legacy Loris
+//!   `.lann v1` (`LORISAN1`) and Spurfowl `.sann v1` (`SPURAN01`)** files on disk, reconciling
+//!   header CRC32 scope, header bitflag drift, section-tag numbering, `CellLineRecord` tail
+//!   layout, `MaskedRegionKind` discriminants, and `MicrobialCategory` (`0..=4`).
+//! - [`build`]: Shared pure-Rust file compiler (`build_gann_from_files` /
+//!   `build_gann_from_files_with_hooks`) ingesting gnomAD, REDIportal, ClinVar, hotspots, PoN,
+//!   fingerprint SNPs, DepMap/CCLE cell lines + Cellosaurus synonyms + genotype matrices,
+//!   masked regions, splice flanks, and human-subtracted microbial/viral/vector k-mer panels
+//!   into deterministic `.gann v1` databases.
 //! - [`orf`]: Zero-FASTA pipelined multi-threaded `.gtf.gz` / `.gtf` slab parser,
 //!   `MANE_Select` canonical transcript selector, nuclear (Table 1) + mitochondrial
 //!   (`chrM`, Table 2) codon translation, 3'-shifted HGVS `c.` & `p.`, canonical `±1-2 bp`
@@ -18,6 +23,7 @@
 //!   behind the 1-method [`orf::ExonSeqProvider`] trait.
 
 pub mod ann;
+pub mod build;
 pub mod error;
 pub mod orf;
 

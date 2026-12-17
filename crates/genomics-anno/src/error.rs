@@ -25,7 +25,7 @@ pub enum AnnoError {
         source: std::io::Error,
     },
 
-    /// Corrupted, truncated, or incompatible `.lann` / `.sann` companion DB.
+    /// Corrupted, truncated, or incompatible `.gann` / `.lann` / `.sann` companion DB.
     #[error("invalid annotation DB: {0}")]
     InvalidAnn(String),
 

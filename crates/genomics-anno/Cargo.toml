@@ -1,6 +1,6 @@
 [package]
 name = "genomics-anno"
-description = "Zero-copy companion annotation DB reader/builder (100% backwards-compatible with Loris .lann v1 and Spurfowl .sann v1) and zero-FASTA pipelined GENCODE GTF2.2 ORF, HGVS c./p., and 50-nt EJC NMD annotator."
+description = "Zero-copy companion annotation DB reader/builder for canonical .gann v1 (GENANN01) plus 100% backwards-compatible Loris .lann v1 and Spurfowl .sann v1, shared file compiler, and zero-FASTA pipelined GENCODE GTF2.2 ORF/HGVS/NMD annotator."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

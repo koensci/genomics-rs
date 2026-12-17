@@ -23,8 +23,9 @@ use genomics_core::stats::{
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// Strand-resolved per-site REF/ALT observation counts passed into authentication & contamination QC.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -1772,6 +1773,309 @@ impl FingerprintPanel for MmapFpdb {
     }
 }
 
+/// Owned in-memory `.fpdb v1` fingerprint panel (such as the embedded built-in GRCh38
+/// DepMap/CCLE panel returned by [`builtin_depmap_panel`]).
+///
+/// Implements [`FingerprintPanel`] directly so all profilers (`langur`, `loris`, `spurfowl`,
+/// `drongo`) can run zero-setup cell-line authentication, 2-line mixture deconvolution, and
+/// VerifyBamID contamination QC without an external `.gann` download.
+#[derive(Clone, Debug)]
+pub struct OwnedFpPanel {
+    chrom_names: Vec<String>,
+    chrom_canonical: Vec<String>,
+    snps: Vec<FpdbSnpRecord>,
+    cell_lines: Vec<OwnedCellLine>,
+    gt_offsets: Vec<usize>,
+    gt_stride_bytes: usize,
+    gt_bytes: Vec<u8>,
+}
+
+impl OwnedFpPanel {
+    /// Decode and validate an uncompressed `.fpdb v1` byte slice (verifying magic, version,
+    /// header CRC32, per-section CRC32s, alignment, and string-pool/genotype bounds).
+    pub fn from_fpdb_bytes(raw: &[u8]) -> Result<Self> {
+        let hdr_len = std::mem::size_of::<FpdbHeader>();
+        if raw.len() < hdr_len {
+            return Err(QcError::InvalidFpdb("truncated .fpdb header".into()));
+        }
+        let header: FpdbHeader = *bytemuck::try_from_bytes(&raw[..hdr_len])
+            .map_err(|e| QcError::InvalidFpdb(format!(".fpdb header cast error: {e}")))?;
+        if header.magic != FPDB_MAGIC {
+            return Err(QcError::InvalidFpdb(format!(
+                "invalid .fpdb magic {:?} (expected {:?})",
+                header.magic, FPDB_MAGIC
+            )));
+        }
+        if header.format_version != FPDB_VERSION {
+            return Err(QcError::InvalidFpdb(format!(
+                "unsupported .fpdb version {}",
+                header.format_version
+            )));
+        }
+        let sec_count = header.section_count as usize;
+        let tbl_bytes = sec_count
+            .checked_mul(std::mem::size_of::<SectionEntry>())
+            .ok_or_else(|| QcError::InvalidFpdb("section table size overflow".into()))?;
+        let hdr_and_tbl = hdr_len
+            .checked_add(tbl_bytes)
+            .ok_or_else(|| QcError::InvalidFpdb("header+table size overflow".into()))?;
+        if raw.len() < hdr_and_tbl {
+            return Err(QcError::InvalidFpdb("truncated .fpdb section table".into()));
+        }
+        let table: &[SectionEntry] = bytemuck::try_cast_slice(&raw[hdr_len..hdr_and_tbl])
+            .map_err(|e| QcError::InvalidFpdb(format!("section table cast error: {e}")))?;
+
+        let got_hdr_crc = fpdb_header_crc32(&header, table);
+        if got_hdr_crc != header.header_crc32 {
+            return Err(QcError::InvalidFpdb(format!(
+                ".fpdb header CRC32 mismatch (expected {:#010x}, got {:#010x})",
+                header.header_crc32, got_hdr_crc
+            )));
+        }
+
+        let verify_crc = (header.flags & FPDB_FLAG_HAS_SECTION_CRC32) != 0;
+        let min_off = align_up(hdr_and_tbl as u64, genomics_core::container::SECTION_ALIGN);
+        let mut by_tag: FxHashMap<u32, SectionEntry> =
+            FxHashMap::with_capacity_and_hasher(sec_count, Default::default());
+        for &entry in table {
+            genomics_core::container::validate_section_entry(raw, &entry, min_off, true, verify_crc)?;
+            if by_tag.insert(entry.tag, entry).is_some() {
+                return Err(QcError::InvalidFpdb(format!(
+                    "duplicate .fpdb section tag {}",
+                    entry.tag
+                )));
+            }
+        }
+
+        let sec_bytes = |tag: FpdbSectionTag| -> &[u8] {
+            match by_tag.get(&(tag as u32)) {
+                Some(e) => {
+                    let s = e.byte_offset as usize;
+                    &raw[s..s + e.byte_len as usize]
+                }
+                None => &[],
+            }
+        };
+
+        let pool = sec_bytes(FpdbSectionTag::StringPool);
+        let chrom_recs: &[FpdbChromRecord] = genomics_core::container::cast_aligned_slice(
+            sec_bytes(FpdbSectionTag::Chroms),
+            "Chroms",
+        )?;
+        let snp_recs: &[FpdbSnpRecord] = genomics_core::container::cast_aligned_slice(
+            sec_bytes(FpdbSectionTag::FpSnps),
+            "FpSnps",
+        )?;
+        let cl_recs: &[FpdbCellLineRecord] = genomics_core::container::cast_aligned_slice(
+            sec_bytes(FpdbSectionTag::CellLines),
+            "CellLines",
+        )?;
+        let gt_bytes = sec_bytes(FpdbSectionTag::CellLineGenotypes).to_vec();
+
+        let mut chrom_names = Vec::with_capacity(chrom_recs.len());
+        let mut chrom_canonical = Vec::with_capacity(chrom_recs.len());
+        for c in chrom_recs {
+            check_str_ref(c.name, pool.len())?;
+            check_str_ref(c.canonical_name, pool.len())?;
+            let nm = resolve_str(pool, c.name).to_owned();
+            let cn = canonical_chrom_bare(&nm);
+            chrom_names.push(nm);
+            chrom_canonical.push(cn);
+        }
+
+        for s in snp_recs {
+            if (s.chrom_id as usize) >= chrom_names.len() {
+                return Err(QcError::InvalidFpdb("FpSnp chrom_id out of bounds".into()));
+            }
+        }
+
+        let min_row_bytes = snp_recs.len().div_ceil(4);
+        let mut cell_lines = Vec::with_capacity(cl_recs.len());
+        let mut gt_offsets = Vec::with_capacity(cl_recs.len());
+        for cl in cl_recs {
+            check_str_ref(cl.model_id, pool.len())?;
+            check_str_ref(cl.name, pool.len())?;
+            check_str_ref(cl.patient_id, pool.len())?;
+            check_str_ref(cl.lineage, pool.len())?;
+            check_str_ref(cl.synonyms, pool.len())?;
+            let row_off = cl.gt_byte_offset as usize;
+            if row_off.saturating_add(min_row_bytes) > gt_bytes.len() {
+                return Err(QcError::InvalidFpdb(
+                    "CellLineGenotypes row extends past section bounds".into(),
+                ));
+            }
+            gt_offsets.push(row_off);
+            cell_lines.push(OwnedCellLine {
+                model_id: resolve_str(pool, cl.model_id).to_owned(),
+                name: resolve_str(pool, cl.name).to_owned(),
+                patient_id: resolve_str(pool, cl.patient_id).to_owned(),
+                lineage: resolve_str(pool, cl.lineage).to_owned(),
+                synonyms: resolve_str(pool, cl.synonyms).to_owned(),
+                flags: cl.flags,
+            });
+        }
+
+        Ok(Self {
+            chrom_names,
+            chrom_canonical,
+            snps: snp_recs.to_vec(),
+            cell_lines,
+            gt_offsets,
+            gt_stride_bytes: header.gt_stride_bytes as usize,
+            gt_bytes,
+        })
+    }
+
+    /// Decompress and decode a gzip-compressed `.fpdb.gz` payload.
+    pub fn from_fpdb_gz_bytes(gz_bytes: &[u8]) -> Result<Self> {
+        let mut dec = MultiGzDecoder::new(gz_bytes);
+        let mut raw = Vec::new();
+        dec.read_to_end(&mut raw)?;
+        Self::from_fpdb_bytes(&raw)
+    }
+
+    /// All fingerprint SNP records (`chrom_id`, 1-based `pos`, `maf`, `ref_base()`, `alt_base()`).
+    #[inline]
+    pub fn fp_snps(&self) -> &[FpdbSnpRecord] {
+        &self.snps
+    }
+
+    /// Raw chromosome names indexed by [`FpdbSnpRecord::chrom_id`].
+    #[inline]
+    pub fn chrom_names(&self) -> &[String] {
+        &self.chrom_names
+    }
+
+    /// Bare canonical chromosome names (`"1"`..`"22"`, `"X"`, `"Y"`, `"MT"`) indexed by `chrom_id`.
+    #[inline]
+    pub fn chrom_canonical_names(&self) -> &[String] {
+        &self.chrom_canonical
+    }
+
+    /// Raw chromosome name for `chrom_id` (or `""` if out of bounds).
+    #[inline]
+    pub fn chrom_name(&self, chrom_id: u32) -> &str {
+        self.chrom_names
+            .get(chrom_id as usize)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    /// Bare canonical chromosome name for `chrom_id` (or `""` if out of bounds).
+    #[inline]
+    pub fn chrom_canonical_name(&self, chrom_id: u32) -> &str {
+        self.chrom_canonical
+            .get(chrom_id as usize)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    /// All reference cell-line metadata records.
+    #[inline]
+    pub fn cell_lines(&self) -> &[OwnedCellLine] {
+        &self.cell_lines
+    }
+
+    /// Total number of fingerprint SNP sites.
+    #[inline]
+    pub fn num_fp_sites(&self) -> usize {
+        self.snps.len()
+    }
+
+    /// Total number of reference cell lines.
+    #[inline]
+    pub fn num_cell_lines(&self) -> usize {
+        self.cell_lines.len()
+    }
+
+    /// Row stride in bytes for packed 2-bit genotypes.
+    #[inline]
+    pub fn gt_stride_bytes(&self) -> usize {
+        self.gt_stride_bytes
+    }
+
+    /// Raw packed 2-bit genotype matrix bytes.
+    #[inline]
+    pub fn gt_bytes(&self) -> &[u8] {
+        &self.gt_bytes
+    }
+
+    /// Convenience accessor returning `(ref_base, alt_base)` ASCII bytes for `snp_idx`.
+    #[inline]
+    pub fn snp_ref_alt(&self, snp_idx: usize) -> (u8, u8) {
+        let s = &self.snps[snp_idx];
+        (s.ref_base(), s.alt_base())
+    }
+}
+
+impl FingerprintPanel for OwnedFpPanel {
+    #[inline]
+    fn num_snps(&self) -> usize {
+        self.snps.len()
+    }
+
+    #[inline]
+    fn snp_maf(&self, snp_idx: usize) -> f32 {
+        self.snps[snp_idx].maf
+    }
+
+    #[inline]
+    fn snp_is_chrx(&self, snp_idx: usize) -> bool {
+        self.snps[snp_idx].is_chrx()
+    }
+
+    #[inline]
+    fn snp_chrom_pos(&self, snp_idx: usize) -> (&str, u32) {
+        let s = &self.snps[snp_idx];
+        (self.chrom_name(s.chrom_id), s.pos)
+    }
+
+    #[inline]
+    fn num_cell_lines(&self) -> usize {
+        self.cell_lines.len()
+    }
+
+    #[inline]
+    fn cell_line_info(&self, cl_idx: usize) -> CellLineInfo<'_> {
+        let c = &self.cell_lines[cl_idx];
+        CellLineInfo {
+            model_id: &c.model_id,
+            name: &c.name,
+            patient_id: &c.patient_id,
+            lineage: &c.lineage,
+            synonyms: &c.synonyms,
+        }
+    }
+
+    #[inline]
+    fn cell_line_genotype(&self, cl_idx: usize, snp_idx: usize) -> CellLineGenotype {
+        let Some(&row_off) = self.gt_offsets.get(cl_idx) else {
+            return CellLineGenotype::Missing;
+        };
+        let byte_idx = row_off + (snp_idx >> 2);
+        let Some(&b) = self.gt_bytes.get(byte_idx) else {
+            return CellLineGenotype::Missing;
+        };
+        CellLineGenotype::from_2bit((b >> ((snp_idx & 3) * 2)) & 0x03)
+    }
+}
+
+static BUILTIN_DEPMAP_FPDB_GZ: &[u8] = include_bytes!("../data/builtin_depmap_grch38.fpdb.gz");
+
+/// Lazy-loaded (`OnceLock`) built-in GRCh38 DepMap/CCLE cell-line authentication panel
+/// (`180` GRCh38 fingerprinting SNPs × `1,042` DepMap/CCLE cell lines, ~64 KiB compressed).
+///
+/// Zero external files required; pass directly to [`authenticate_sample`],
+/// [`authenticate_sample_with_contam_sites`], and [`write_fp_sites_tsv_gz`].
+/// See `crates/genomics-qc/NOTICE` for CC BY 4.0 DepMap Public & Cellosaurus attribution.
+pub fn builtin_depmap_panel() -> &'static OwnedFpPanel {
+    static CACHE: OnceLock<OwnedFpPanel> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        OwnedFpPanel::from_fpdb_gz_bytes(BUILTIN_DEPMAP_FPDB_GZ)
+            .expect("embedded builtin_depmap_grch38.fpdb.gz must decode cleanly")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2102,5 +2406,66 @@ mod tests {
         assert_eq!(kin_10[0].relationship, "Same_Donor_or_CellLine");
         assert_eq!(kin_10[1].relationship, "Distinct");
         assert_eq!(kin_10[2].relationship, "Distinct");
+    }
+
+    #[test]
+    fn test_builtin_depmap_panel_authentication() {
+        let t0 = std::time::Instant::now();
+        let panel = builtin_depmap_panel();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(panel.num_fp_sites(), 180);
+        assert_eq!(panel.num_cell_lines(), 1042);
+        assert!(elapsed_ms < 500.0, "unexpectedly slow fpdb init: {elapsed_ms:.2} ms");
+
+        // Verify iconic DepMap cell lines exist and authenticate to exact #1 match with high LOD
+        let cfg = FingerprintConfig::for_profile(AssayProfile::RnaSeq);
+        let norm_name = |s: &str| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_uppercase())
+                .collect::<String>()
+        };
+        let mut tested = 0usize;
+        for target_name in ["K562", "HCC827", "HELA", "A549"] {
+            let Some(cl_idx) = panel
+                .cell_lines()
+                .iter()
+                .position(|c| norm_name(&c.name) == target_name)
+            else {
+                continue;
+            };
+            let counts: Vec<SiteCounts> = (0..panel.num_fp_sites())
+                .map(|si| match panel.cell_line_genotype(cl_idx, si) {
+                    CellLineGenotype::HomRef => SiteCounts::from_ref_alt(80, 0),
+                    CellLineGenotype::Het => SiteCounts::from_ref_alt(40, 40),
+                    CellLineGenotype::HomAlt => SiteCounts::from_ref_alt(0, 80),
+                    CellLineGenotype::Missing => SiteCounts::default(),
+                })
+                .collect();
+            let rep = authenticate_sample(panel, &counts, &cfg, None);
+            assert!(
+                matches!(
+                    rep.status,
+                    FingerprintStatus::ConfirmedMatch | FingerprintStatus::SameDonorSubline
+                ),
+                "unexpected status {:?} for {target_name}",
+                rep.status
+            );
+            let target_pid = &panel.cell_lines()[cl_idx].patient_id;
+            assert!(
+                norm_name(&rep.top_matches[0].name) == target_name
+                    || (!target_pid.is_empty() && rep.top_matches[0].patient_id == *target_pid),
+                "expected {target_name} (patient {target_pid}), got {} (patient {})",
+                rep.top_matches[0].name,
+                rep.top_matches[0].patient_id
+            );
+            assert!(
+                rep.top_matches[0].lod_score > 30.0,
+                "expected high LOD for {target_name}, got {}",
+                rep.top_matches[0].lod_score
+            );
+            tested += 1;
+        }
+        assert!(tested >= 3, "expected at least 3 canonical DepMap cell lines, tested {tested}");
     }
 }

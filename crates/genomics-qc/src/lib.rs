@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cohort;
 pub mod error;
 pub mod fingerprint;
 pub mod microbial;

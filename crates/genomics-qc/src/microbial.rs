@@ -11,12 +11,13 @@
 
 use crate::error::{QcError, Result};
 use crate::vector_cassettes::{BUILTIN_VECTOR_CASSETTES, GRCH38_COLLIDING_VECTOR_K21};
+use flate2::read::MultiGzDecoder;
 use genomics_core::bloom::BlockedBloom5;
 use genomics_core::seq::{for_each_sampled_canonical_kmer, mix64, ASCII_TO_2BIT};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -113,6 +114,174 @@ pub struct MicrobialPanelView<'a> {
     pub stride_shift: u8,
     pub taxa: Vec<MicrobialTaxonInfo>,
     pub kmers: &'a [u64],
+}
+
+/// Owned in-memory microbial/viral k-mer panel (such as the embedded built-in GRCh38
+/// Mycoplasma + virus panel returned by [`builtin_microbial_panel`]).
+#[derive(Clone, Debug)]
+pub struct OwnedMicrobialPanel {
+    pub k: usize,
+    pub stride_shift: u8,
+    pub taxa: Vec<MicrobialTaxonInfo>,
+    /// Sorted packed `(canon_kmer << MICROBIAL_TAXON_BITS) | taxon_code` entries.
+    pub kmers: Vec<u64>,
+}
+
+const GQMCR_MAGIC: [u8; 8] = *b"GQMCR001";
+const GQMCR_VERSION: u32 = 1;
+
+impl OwnedMicrobialPanel {
+    /// Borrow as a [`MicrobialPanelView`] for building a custom [`MicrobialScreenIndex`].
+    pub fn as_view(&self) -> MicrobialPanelView<'_> {
+        MicrobialPanelView {
+            k: self.k,
+            stride_shift: self.stride_shift,
+            taxa: self.taxa.clone(),
+            kmers: &self.kmers,
+        }
+    }
+
+    /// Decode a compact `GQMCR001` gzipped microbial k-mer panel binary.
+    pub fn from_gz_bytes(gz_bytes: &[u8]) -> Result<Self> {
+        let mut dec = MultiGzDecoder::new(gz_bytes);
+        let mut raw = Vec::new();
+        dec.read_to_end(&mut raw)?;
+        Self::from_bytes(&raw)
+    }
+
+    /// Decode an uncompressed `GQMCR001` compact microbial k-mer panel binary.
+    pub fn from_bytes(raw: &[u8]) -> Result<Self> {
+        let mut pos = 0usize;
+        let read_exact = |p: &mut usize, n: usize| -> Result<&[u8]> {
+            let end = p
+                .checked_add(n)
+                .ok_or_else(|| QcError::InvalidParam("GQMCR offset overflow".into()))?;
+            if end > raw.len() {
+                return Err(QcError::InvalidParam("truncated GQMCR payload".into()));
+            }
+            let slice = &raw[*p..end];
+            *p = end;
+            Ok(slice)
+        };
+
+        let magic = read_exact(&mut pos, 8)?;
+        if magic != GQMCR_MAGIC {
+            return Err(QcError::InvalidParam(format!(
+                "invalid GQMCR magic {magic:?}"
+            )));
+        }
+        let version = u32::from_le_bytes(read_exact(&mut pos, 4)?.try_into().unwrap());
+        if version != GQMCR_VERSION {
+            return Err(QcError::InvalidParam(format!(
+                "unsupported GQMCR version {version}"
+            )));
+        }
+        let k = read_exact(&mut pos, 1)?[0] as usize;
+        let stride_shift = read_exact(&mut pos, 1)?[0];
+        let num_taxa = u16::from_le_bytes(read_exact(&mut pos, 2)?.try_into().unwrap()) as usize;
+        let num_kmers = u32::from_le_bytes(read_exact(&mut pos, 4)?.try_into().unwrap()) as usize;
+
+        let mut taxa = Vec::with_capacity(num_taxa);
+        for _ in 0..num_taxa {
+            let nlen = u16::from_le_bytes(read_exact(&mut pos, 2)?.try_into().unwrap()) as usize;
+            let name = std::str::from_utf8(read_exact(&mut pos, nlen)?)
+                .map_err(|e| QcError::InvalidParam(format!("invalid taxon UTF-8: {e}")))?
+                .to_owned();
+            let alen = u16::from_le_bytes(read_exact(&mut pos, 2)?.try_into().unwrap()) as usize;
+            let accession = std::str::from_utf8(read_exact(&mut pos, alen)?)
+                .map_err(|e| QcError::InvalidParam(format!("invalid accession UTF-8: {e}")))?
+                .to_owned();
+            let category = MicrobialCategory::from_u32(read_exact(&mut pos, 1)?[0] as u32);
+            let indexed_kmers = u32::from_le_bytes(read_exact(&mut pos, 4)?.try_into().unwrap());
+            taxa.push(MicrobialTaxonInfo {
+                name,
+                accession,
+                category,
+                indexed_kmers,
+            });
+        }
+
+        let low32_bytes = read_exact(&mut pos, num_kmers * 4)?;
+        let quot_len = u32::from_le_bytes(read_exact(&mut pos, 4)?.try_into().unwrap()) as usize;
+        let quot_bits = read_exact(&mut pos, quot_len)?;
+        let nibbles = read_exact(&mut pos, num_kmers.div_ceil(2))?;
+
+        let mut kmers = Vec::with_capacity(num_kmers);
+        let mut prev = 0u64;
+        let mut q_byte_idx = 0usize;
+        let mut q_bit_pos = 0u8;
+
+        for i in 0..num_kmers {
+            let lo = u32::from_le_bytes(low32_bytes[i * 4..i * 4 + 4].try_into().unwrap()) as u64;
+            let mut q = 0u64;
+            loop {
+                if q_byte_idx >= quot_bits.len() {
+                    return Err(QcError::InvalidParam(
+                        "truncated GQMCR Golomb-Rice bitstream".into(),
+                    ));
+                }
+                let bit = (quot_bits[q_byte_idx] >> q_bit_pos) & 1;
+                q_bit_pos += 1;
+                if q_bit_pos == 8 {
+                    q_bit_pos = 0;
+                    q_byte_idx += 1;
+                }
+                if bit == 0 {
+                    break;
+                }
+                q += 1;
+            }
+            let km = prev + ((q << 32) | lo);
+            prev = km;
+
+            let nib = if (i & 1) == 0 {
+                nibbles[i >> 1] & 0x0F
+            } else {
+                (nibbles[i >> 1] >> 4) & 0x0F
+            };
+            let tc: u16 = match nib {
+                14 => TAXON_SHARED_MYCOPLASMA,
+                15 => TAXON_SHARED_VIRUS,
+                other => other as u16,
+            };
+            kmers.push(pack_microbial_entry(km, tc));
+        }
+
+        Ok(Self {
+            k,
+            stride_shift,
+            taxa,
+            kmers,
+        })
+    }
+}
+
+static BUILTIN_MICROBIAL_BIN_GZ: &[u8] = include_bytes!("../data/builtin_microbial_grch38.bin.gz");
+
+/// Lazy-loaded (`OnceLock`) built-in GRCh38 microbial & viral contamination panel
+/// (8 lab *Mycoplasma*/*Acholeplasma* species + 6 oncogenic/lab viruses, human-subtracted,
+/// `k = 25`, `stride_shift = 5` / stride 32, ~896 KiB compressed).
+///
+/// See `crates/genomics-qc/NOTICE` for Public Domain NCBI RefSeq attribution.
+pub fn builtin_microbial_panel() -> &'static OwnedMicrobialPanel {
+    static CACHE: OnceLock<OwnedMicrobialPanel> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        OwnedMicrobialPanel::from_gz_bytes(BUILTIN_MICROBIAL_BIN_GZ)
+            .expect("embedded builtin_microbial_grch38.bin.gz must decode cleanly")
+    })
+}
+
+/// Lazy-loaded (`OnceLock`) built-in [`MicrobialScreenIndex`] combining the embedded
+/// 8 *Mycoplasma* + 6 virus panel with all 17 built-in PerturbAtlas 21-mer vector cassettes.
+///
+/// Zero allocation after first initialization; pass directly to
+/// [`MicrobialScreenIndex::screen_unmapped_pair`] and [`summarize_microbial`].
+pub fn builtin_microbial_screen() -> &'static MicrobialScreenIndex<'static> {
+    static CACHE: OnceLock<MicrobialScreenIndex<'static>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let panel = builtin_microbial_panel();
+        MicrobialScreenIndex::new(Some(panel.as_view()), default_classify_spikein)
+    })
 }
 
 const AMBIGUOUS_VECTOR_CASSETTE: u16 = u16::MAX;
@@ -1074,5 +1243,83 @@ mod tests {
         let probe_km = unpack_microbial_kmer(kmers[0]);
         assert!(screen.contains_bloom(probe_km));
         assert_eq!(screen.lookup_kmer(probe_km).map(|(_, t)| t), Some(0));
+    }
+
+    #[test]
+    fn test_builtin_microbial_screen_myco_virus_vector_and_latency() {
+        let t0 = std::time::Instant::now();
+        let panel = builtin_microbial_panel();
+        let screen = builtin_microbial_screen();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(panel.k, 25);
+        assert_eq!(panel.stride_shift, 5);
+        assert_eq!(panel.taxa.len(), 14);
+        assert_eq!(screen.num_taxa(), 14);
+        assert!(panel.kmers.len() > 200_000);
+        assert!(
+            elapsed_ms < 500.0,
+            "unexpectedly slow builtin microbial init: {elapsed_ms:.2} ms"
+        );
+
+        let decode_25mer = |canon: u64| -> Vec<u8> {
+            let bases = *b"ACGT";
+            let mut out = vec![0u8; 25];
+            for (i, slot) in out.iter_mut().enumerate() {
+                let shift = 2 * (24 - i);
+                *slot = bases[((canon >> shift) & 3) as usize];
+            }
+            out
+        };
+
+        let myco_tid = panel
+            .taxa
+            .iter()
+            .position(|t| t.name == "Mycoplasma_hyorhinis")
+            .unwrap() as u16;
+        let ebv_tid = panel.taxa.iter().position(|t| t.name == "EBV").unwrap() as u16;
+
+        let myco_kms: Vec<u64> = panel
+            .kmers
+            .iter()
+            .filter(|&&e| unpack_microbial_taxon(e) == myco_tid)
+            .take(4)
+            .map(|&e| unpack_microbial_kmer(e))
+            .collect();
+        let ebv_kms: Vec<u64> = panel
+            .kmers
+            .iter()
+            .filter(|&&e| unpack_microbial_taxon(e) == ebv_tid)
+            .take(4)
+            .map(|&e| unpack_microbial_kmer(e))
+            .collect();
+        assert_eq!(myco_kms.len(), 4);
+        assert_eq!(ebv_kms.len(), 4);
+
+        let mut myco_read = decode_25mer(myco_kms[0]);
+        myco_read.push(b'N');
+        myco_read.extend_from_slice(&decode_25mer(myco_kms[1]));
+
+        let mut ebv_read = decode_25mer(ebv_kms[0]);
+        ebv_read.push(b'N');
+        ebv_read.extend_from_slice(&decode_25mer(ebv_kms[1]));
+
+        // Cas9 built-in PerturbAtlas vector cassette read
+        let cas9_idx = BUILTIN_VECTOR_CASSETTES
+            .iter()
+            .position(|&(n, _, _)| n.contains("Cas9"))
+            .unwrap();
+        let cas9_read = &BUILTIN_VECTOR_CASSETTES[cas9_idx].2[0..100];
+
+        let mut acc = MicrobialAccum::default();
+        screen.screen_unmapped_pair(&myco_read, b"", &mut acc);
+        screen.screen_unmapped_pair(&ebv_read, b"", &mut acc);
+        screen.screen_unmapped_pair(cas9_read, b"", &mut acc);
+
+        assert_eq!(acc.taxon_reads[myco_tid as usize], 1);
+        assert_eq!(acc.taxon_reads[ebv_tid as usize], 1);
+        assert_eq!(acc.vector_reads[cas9_idx], 1);
+        assert!(screen.contains_bloom(myco_kms[0]));
+        assert_eq!(screen.lookup_kmer(ebv_kms[0]).map(|(_, t)| t), Some(ebv_tid));
     }
 }
