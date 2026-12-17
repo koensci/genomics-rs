@@ -18,6 +18,7 @@ use smallvec::SmallVec;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 pub use genomics_core::types::{
     pack_microbial_entry, unpack_microbial_kmer, unpack_microbial_taxon, MicrobialCategory,
@@ -132,6 +133,47 @@ fn taxon_code_category(tc: u16, cats: &[MicrobialCategory]) -> Option<MicrobialC
     }
 }
 
+struct BuiltinVectorIndex {
+    bloom: BlockedBloom5,
+    k21: FxHashMap<u64, u16>,
+    indexed_kmers: Vec<u32>,
+}
+
+fn builtin_vector_index() -> &'static BuiltinVectorIndex {
+    static CACHE: OnceLock<BuiltinVectorIndex> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut k21: FxHashMap<u64, u16> = FxHashMap::default();
+        for (vi, &(_, _, seq)) in BUILTIN_VECTOR_CASSETTES.iter().enumerate() {
+            let tag = vi as u16;
+            for_each_sampled_canonical_kmer(seq, 21, 0, |canon| {
+                if GRCH38_COLLIDING_VECTOR_K21.binary_search(&canon).is_ok() {
+                    return;
+                }
+                k21.entry(canon)
+                    .and_modify(|existing| {
+                        if *existing != tag {
+                            *existing = AMBIGUOUS_VECTOR_CASSETTE;
+                        }
+                    })
+                    .or_insert(tag);
+            });
+        }
+        k21.retain(|_, &mut vi| vi != AMBIGUOUS_VECTOR_CASSETTE);
+
+        let mut bloom = BlockedBloom5::with_words(VECTOR_BLOOM_WORDS);
+        let mut indexed_kmers = vec![0u32; BUILTIN_VECTOR_CASSETTES.len()];
+        for (&canon, &vi) in &k21 {
+            indexed_kmers[vi as usize] += 1;
+            bloom.insert_mixed(mix64(canon));
+        }
+        BuiltinVectorIndex {
+            bloom,
+            k21,
+            indexed_kmers,
+        }
+    })
+}
+
 /// Fast runtime index combining the 17 built-in PerturbAtlas 21-mer cassettes and an optional
 /// companion DB microbial/viral/spike-in k-mer panel.
 pub struct MicrobialScreenIndex<'a> {
@@ -145,9 +187,7 @@ pub struct MicrobialScreenIndex<'a> {
     taxa_spikein: Vec<Option<SpikeInSpecies>>,
     bloom: BlockedBloom5,
     bucket_offsets: Vec<u32>,
-    vector_bloom: BlockedBloom5,
-    vector_k21: FxHashMap<u64, u16>,
-    vector_indexed_kmers: Vec<u32>,
+    vector_idx: &'static BuiltinVectorIndex,
 }
 
 impl<'a> MicrobialScreenIndex<'a> {
@@ -159,38 +199,17 @@ impl<'a> MicrobialScreenIndex<'a> {
     /// Build a combined vector-cassette + microbial panel index with a custom spike-in classifier hook
     /// (pass [`default_classify_spikein`] for chromatin spike-in detection, or `|_, _| None` to
     /// treat all organisms strictly as contaminants as in RNA-seq/WES).
+    ///
+    /// Passing a [`MicrobialPanelView`] with non-empty `taxa` and empty `kmers: &[]` preserves
+    /// full taxon metadata for [`summarize_microbial`] without allocating or building the k-mer
+    /// Bloom filter or bucket directory.
     pub fn new<F>(panel: Option<MicrobialPanelView<'a>>, mut spikein_classifier: F) -> Self
     where
         F: FnMut(&str, &str) -> Option<SpikeInSpecies>,
     {
-        // 1. Build 17-cassette un-subsampled 21-mer index (GRCh38-subtracted, cross-cassette disambiguated)
-        let mut vector_k21: FxHashMap<u64, u16> = FxHashMap::default();
-        for (vi, &(_, _, seq)) in BUILTIN_VECTOR_CASSETTES.iter().enumerate() {
-            let tag = vi as u16;
-            for_each_sampled_canonical_kmer(seq, 21, 0, |canon| {
-                if GRCH38_COLLIDING_VECTOR_K21.binary_search(&canon).is_ok() {
-                    return;
-                }
-                vector_k21
-                    .entry(canon)
-                    .and_modify(|existing| {
-                        if *existing != tag {
-                            *existing = AMBIGUOUS_VECTOR_CASSETTE;
-                        }
-                    })
-                    .or_insert(tag);
-            });
-        }
-        vector_k21.retain(|_, &mut vi| vi != AMBIGUOUS_VECTOR_CASSETTE);
+        let vector_idx = builtin_vector_index();
 
-        let mut vector_bloom = BlockedBloom5::with_words(VECTOR_BLOOM_WORDS);
-        let mut vector_indexed_kmers = vec![0u32; BUILTIN_VECTOR_CASSETTES.len()];
-        for (&canon, &vi) in &vector_k21 {
-            vector_indexed_kmers[vi as usize] += 1;
-            vector_bloom.insert_mixed(mix64(canon));
-        }
-
-        let Some(panel) = panel.filter(|p| !p.kmers.is_empty() && !p.taxa.is_empty()) else {
+        let Some(panel) = panel.filter(|p| !p.taxa.is_empty()) else {
             return Self {
                 k: 25,
                 stride_shift: 3,
@@ -202,9 +221,7 @@ impl<'a> MicrobialScreenIndex<'a> {
                 taxa_spikein: Vec::new(),
                 bloom: BlockedBloom5::with_words(1),
                 bucket_offsets: Vec::new(),
-                vector_bloom,
-                vector_k21,
-                vector_indexed_kmers,
+                vector_idx,
             };
         };
 
@@ -220,6 +237,22 @@ impl<'a> MicrobialScreenIndex<'a> {
             .iter()
             .map(|t| spikein_classifier(&t.name, &t.accession))
             .collect();
+
+        if panel.kmers.is_empty() {
+            return Self {
+                k,
+                stride_shift,
+                stride_mask,
+                kmer_shift_to_bucket,
+                kmers: &[],
+                taxa: panel.taxa,
+                taxa_categories,
+                taxa_spikein,
+                bloom: BlockedBloom5::with_words(1),
+                bucket_offsets: Vec::new(),
+                vector_idx,
+            };
+        }
 
         let mut bloom = BlockedBloom5::with_capacity(panel.kmers.len(), 16, 1 << 13, 1 << 20);
         let mut bucket_counts = vec![0u32; 65_536];
@@ -248,9 +281,7 @@ impl<'a> MicrobialScreenIndex<'a> {
             taxa_spikein,
             bloom,
             bucket_offsets,
-            vector_bloom,
-            vector_k21,
-            vector_indexed_kmers,
+            vector_idx,
         }
     }
 
@@ -261,11 +292,22 @@ impl<'a> MicrobialScreenIndex<'a> {
 
     #[inline]
     pub fn vector_indexed_kmers(&self) -> &[u32] {
-        &self.vector_indexed_kmers
+        &self.vector_idx.indexed_kmers
     }
 
+    /// Fast 5-probe blocked Bloom pre-check for a canonical microbial k-mer (for mapped-read
+    /// cross-species filtering without duplicating the Bloom filter).
     #[inline]
-    fn lookup_kmer(&self, canon: u64) -> Option<(u32, u16)> {
+    pub fn contains_bloom(&self, canon: u64) -> bool {
+        if self.kmers.is_empty() {
+            return false;
+        }
+        self.bloom.contains_mixed(mix64(canon) >> self.stride_shift)
+    }
+
+    /// Exact companion-DB k-mer lookup returning `(kmer_index, taxon_code)` if present.
+    #[inline]
+    pub fn lookup_kmer(&self, canon: u64) -> Option<(u32, u16)> {
         if self.kmers.is_empty() {
             return None;
         }
@@ -327,7 +369,12 @@ impl<'a> MicrobialScreenIndex<'a> {
                         let c = code as u64;
                         fwd = ((fwd << 2) | c) & K21_MASK;
                         rc = (rc >> 2) | ((c ^ 3) << 40);
-                        check_canon(fwd.min(rc), &self.vector_bloom, &self.vector_k21, out);
+                        check_canon(
+                            fwd.min(rc),
+                            &self.vector_idx.bloom,
+                            &self.vector_idx.k21,
+                            out,
+                        );
                     }
                     valid += 8;
                     i += 8;
@@ -347,13 +394,34 @@ impl<'a> MicrobialScreenIndex<'a> {
             rc = (rc >> 2) | ((c ^ 3) << 40);
             valid += 1;
             if valid >= 21 {
-                check_canon(fwd.min(rc), &self.vector_bloom, &self.vector_k21, out);
+                check_canon(
+                    fwd.min(rc),
+                    &self.vector_idx.bloom,
+                    &self.vector_idx.k21,
+                    out,
+                );
             }
         }
     }
 
     /// Screen one unmapped read pair (or single-end read when `s2` is empty).
+    ///
+    /// Automatically resizes `acc` vectors if `acc` was constructed via `MicrobialAccum::default()`.
     pub fn screen_unmapped_pair(&self, s1: &[u8], s2: &[u8], acc: &mut MicrobialAccum) {
+        let n_vec = BUILTIN_VECTOR_CASSETTES.len();
+        if acc.vector_reads.len() < n_vec {
+            acc.vector_reads.resize(n_vec, 0);
+            acc.vector_unique_kmers.resize_with(n_vec, FxHashSet::default);
+        }
+        let n_taxa = self.taxa.len();
+        if acc.taxon_reads.len() < n_taxa {
+            acc.taxon_reads.resize(n_taxa, 0);
+            acc.taxon_unique_kmers
+                .resize_with(n_taxa, FxHashSet::default);
+            acc.spikein_dedup_hashes
+                .resize_with(n_taxa, FxHashSet::default);
+        }
+
         acc.unmapped_screened += 1;
 
         // 1. Built-in 17-cassette 21-mer screen
@@ -363,7 +431,6 @@ impl<'a> MicrobialScreenIndex<'a> {
         if !s2.is_empty() {
             self.probe_vector_21mers(s2, &mut vec_hits);
         }
-        let mut matched_builtin_vector = false;
         if vec_hits.len() >= 2 {
             vec_hits.sort_unstable();
             vec_hits.dedup();
@@ -388,13 +455,12 @@ impl<'a> MicrobialScreenIndex<'a> {
                                 .insert((mix64(km) & 0xFFFF_FFFF) as u32);
                         }
                     }
-                    matched_builtin_vector = true;
                 }
             }
         }
 
         // 2. Companion DB microbial / viral / spike-in / cross-species k-mer screen
-        if self.kmers.is_empty() || matched_builtin_vector {
+        if self.kmers.is_empty() {
             return;
         }
         let mut hits: SmallVec<[(u32, u16); 16]> = SmallVec::new();
@@ -759,7 +825,7 @@ pub fn summarize_microbial(
         if reads == 0 {
             continue;
         }
-        let idx_k = screen.vector_indexed_kmers[vi];
+        let idx_k = screen.vector_indexed_kmers()[vi];
         let rpm = 1e6 * (reads as f64) / denom;
         let breadth = if idx_k > 0 {
             100.0 * (uk as f64) / (idx_k as f64)
@@ -979,5 +1045,34 @@ mod tests {
         let rep_broad = summarize_microbial(&screen, &acc_broad, 100_000, SpikeInSpecies::None, 500);
         assert_eq!(rep_broad.mycoplasma_status, "Contaminated");
         assert!(rep_broad.vector_hits_summary.contains("EGFP"));
+
+        // 3. Default MicrobialAccum::default() auto-grows cleanly without OOB panic,
+        //    and metadata-only panel (`kmers: &[]`) summarizes without rebuilding Bloom!
+        let mut acc_default = MicrobialAccum::default();
+        screen.screen_unmapped_pair(&myco_genome[100..220], &egfp_seq[0..80], &mut acc_default);
+        assert!(acc_default.taxon_reads[0] >= 1);
+        assert!(acc_default.vector_reads[4] >= 1);
+
+        let meta_panel = MicrobialPanelView {
+            k: 25,
+            stride_shift: 2,
+            taxa: vec![MicrobialTaxonInfo {
+                name: "Mycoplasma_hyorhinis".to_owned(),
+                accession: "NC_014448".to_owned(),
+                category: MicrobialCategory::Mycoplasma,
+                indexed_kmers: indexed_n,
+            }],
+            kmers: &[],
+        };
+        let meta_screen = MicrobialScreenIndex::new(Some(meta_panel), default_classify_spikein);
+        assert_eq!(meta_screen.num_taxa(), 1);
+        let rep_meta =
+            summarize_microbial(&meta_screen, &acc_broad, 100_000, SpikeInSpecies::None, 500);
+        assert_eq!(rep_meta.mycoplasma_status, "Contaminated");
+
+        // 4. Exposed Bloom & exact lookup_kmer
+        let probe_km = unpack_microbial_kmer(kmers[0]);
+        assert!(screen.contains_bloom(probe_km));
+        assert_eq!(screen.lookup_kmer(probe_km).map(|(_, t)| t), Some(0));
     }
 }

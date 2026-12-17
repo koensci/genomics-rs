@@ -50,8 +50,11 @@ pub fn compress_bgzf_block(raw: &[u8], level: Compression) -> std::io::Result<Ve
 
 /// Streaming RFC 1952 BGZF writer supporting both sequential [`Write`] and deterministic
 /// parallel 64 KiB block compression via [`BgzfWriter::write_all_parallel`].
+///
+/// Includes a [`Drop`] guard that flushes any remaining buffered bytes and emits the 28-byte
+/// SAMv1 BGZF EOF marker if dropped without calling [`BgzfWriter::finish`].
 pub struct BgzfWriter<W: Write> {
-    inner: W,
+    inner: Option<W>,
     buf: Vec<u8>,
     comp_buf: Vec<u8>,
     comp: Compress,
@@ -62,13 +65,19 @@ pub struct BgzfWriter<W: Write> {
 impl<W: Write> BgzfWriter<W> {
     pub fn new(inner: W, level: Compression) -> Self {
         Self {
-            inner,
+            inner: Some(inner),
             buf: Vec::with_capacity(BGZF_MAX_BLOCK_SIZE),
             comp_buf: Vec::with_capacity(BGZF_MAX_BLOCK_SIZE + 1024),
             comp: Compress::new(level, false),
             level,
             finished: false,
         }
+    }
+
+    fn inner_mut(&mut self) -> std::io::Result<&mut W> {
+        self.inner
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("BgzfWriter already finished"))
     }
 
     fn flush_block(&mut self) -> std::io::Result<()> {
@@ -104,10 +113,14 @@ impl<W: Write> BgzfWriter<W> {
         hdr[14..16].copy_from_slice(&2u16.to_le_bytes());
         hdr[16..18].copy_from_slice(&bsize.to_le_bytes());
 
-        self.inner.write_all(&hdr)?;
-        self.inner.write_all(&self.comp_buf[..cdata_len])?;
-        self.inner.write_all(&crc.to_le_bytes())?;
-        self.inner.write_all(&isize_val.to_le_bytes())?;
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("BgzfWriter already finished"))?;
+        inner.write_all(&hdr)?;
+        inner.write_all(&self.comp_buf[..cdata_len])?;
+        inner.write_all(&crc.to_le_bytes())?;
+        inner.write_all(&isize_val.to_le_bytes())?;
         self.buf.clear();
         Ok(())
     }
@@ -138,8 +151,10 @@ impl<W: Write> BgzfWriter<W> {
                 .par_chunks(BGZF_MAX_BLOCK_SIZE)
                 .map(|ch| compress_bgzf_block(ch, level))
                 .collect();
-            for blk in blocks? {
-                self.inner.write_all(&blk)?;
+            let blocks = blocks?;
+            let inner = self.inner_mut()?;
+            for blk in blocks {
+                inner.write_all(&blk)?;
             }
         }
         if full_bytes < rem.len() {
@@ -148,15 +163,29 @@ impl<W: Write> BgzfWriter<W> {
         Ok(())
     }
 
-    /// Flush the final partial block, emit the 28-byte SAMv1 BGZF EOF marker, and return the inner writer.
-    pub fn finish(mut self) -> Result<W> {
+    fn finish_inner(&mut self) -> std::io::Result<()> {
         if !self.finished {
             self.flush_block()?;
-            self.inner.write_all(&BGZF_EOF_BLOCK)?;
-            self.inner.flush()?;
+            let inner = self.inner_mut()?;
+            inner.write_all(&BGZF_EOF_BLOCK)?;
+            inner.flush()?;
             self.finished = true;
         }
-        Ok(self.inner)
+        Ok(())
+    }
+
+    /// Flush the final partial block, emit the 28-byte SAMv1 BGZF EOF marker, and return the inner writer.
+    pub fn finish(mut self) -> Result<W> {
+        self.finish_inner()?;
+        Ok(self.inner.take().expect("BgzfWriter inner missing"))
+    }
+}
+
+impl<W: Write> Drop for BgzfWriter<W> {
+    fn drop(&mut self) {
+        if !self.finished && self.inner.is_some() {
+            let _ = self.finish_inner();
+        }
     }
 }
 
@@ -177,7 +206,7 @@ impl<W: Write> Write for BgzfWriter<W> {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.flush_block()?;
-        self.inner.flush()
+        self.inner_mut()?.flush()
     }
 }
 
@@ -215,5 +244,17 @@ mod tests {
         let mut decoded = Vec::new();
         dec.read_to_end(&mut decoded).unwrap();
         assert_eq!(decoded, payload);
+
+        // Drop guard: dropping without calling `.finish()` must still emit valid BGZF + EOF!
+        let mut drop_out = Vec::new();
+        {
+            let mut w = BgzfWriter::new(&mut drop_out, Compression::fast());
+            w.write_all(b"chr1\t10\t20\n").unwrap();
+        }
+        assert_eq!(&drop_out[drop_out.len() - 28..], &BGZF_EOF_BLOCK);
+        let mut dec2 = MultiGzDecoder::new(&drop_out[..]);
+        let mut decoded2 = Vec::new();
+        dec2.read_to_end(&mut decoded2).unwrap();
+        assert_eq!(decoded2, b"chr1\t10\t20\n");
     }
 }

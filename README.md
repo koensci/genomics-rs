@@ -1,52 +1,66 @@
 # genomics-rs
 
-Shared pure-Rust genomics primitives, sample QC, and annotation engines powering **Spurfowl** (WES / DNA panel), **Loris** (bulk RNA-seq genomic profiling), **Drongo** (ATAC / CUT&RUN / CUT&Tag / ChIP / Hi-C), and **Langur** (RNA splicing / APA / expression).
+[![CI](https://github.com/koensci/genomics-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/koensci/genomics-rs/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/genomics-core.svg)](https://crates.io/crates/genomics-core)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-## Design Principles
+Shared Rust libraries for our short-read genomics tools: [Spurfowl](https://github.com/koensci/spurfowl) (WES and DNA panels), [Loris](https://github.com/koensci/loris) (bulk RNA-seq variant/fusion/CNV profiling), Drongo (ATAC, CUT&RUN, CUT&Tag, ChIP, Hi-C), and [Langur](https://github.com/koensci/langur) (RNA splicing, APA, and expression).
 
-- **Pure formats & stateless kernels:** Shares binary data formats and deterministic math/SIMD/I/O primitives without forcing assay-specific alignment or calling control flow into shared abstractions.
-- **Minimal unsafe surface:** `#![deny(unsafe_code)]` across `genomics-core` with a single `#[allow(unsafe_code)]` scoped exclusively to read-only `memmap2::Mmap::map` inside `genomics_core::container::ReadOnlyMmap`. Both `genomics-qc` and `genomics-anno` enforce `#![forbid(unsafe_code)]`.
-- **Lean, acyclic workspace:** `genomics-qc` and `genomics-anno` depend **only** on `genomics-core` and never on each other.
-- **Determinism & MSRV:** Strict bitwise determinism, Rust `edition = "2021"`, MSRV `1.87`, MIT licensed.
+## Layout
 
-```text
-           ┌───────────────┐
-           │ genomics-core │  (used by Spurfowl, Loris, Drongo, Langur)
-           └──────┬─┬──────┘
-                  │ │
-      ┌───────────┘ └───────────┐
-      ▼                         ▼
-┌─────────────┐           ┌───────────────┐
-│ genomics-qc │           │ genomics-anno │  (used by Spurfowl, Loris, Drongo)
-└─────────────┘           └───────────────┘
+The workspace has three crates. `genomics-qc` and `genomics-anno` both depend on `genomics-core`, and neither depends on the other.
+
+- **`genomics-core`** — low-level sequence, alignment, I/O, container, and stats primitives (used by all four tools)
+- **`genomics-qc`** — sample authentication, cross-contamination, microbial/vector screening, and sex QC (used by Spurfowl, Loris, Drongo)
+- **`genomics-anno`** — companion `.lann`/`.sann` annotation DBs and GTF2.2 ORF/HGVS/NMD annotation (used by Spurfowl, Loris, Drongo)
+
+### Usage
+
+```toml
+[dependencies]
+genomics-core = "0.1"
+genomics-qc = "0.1"    # optional
+genomics-anno = "0.1"  # optional
 ```
 
-## Crates
+Requires Rust 1.87 or newer (`edition = "2021"`). Building from source needs `cmake` and a C compiler for `flate2`'s `zlib-ng` backend.
+
+## What's in each crate
 
 ### `genomics-core`
-Minimal-dependency low-level primitives shared across all four tools:
-- `container`: Zero-copy 64-byte-aligned `mmap` section reader/writer with header & per-section CRC32 verification and `bytemuck::Pod` slice casting.
-- `seq`: 2-bit DNA encoding/packing, XOR mismatch bounds, `mix64`, unified chromosome canonicalization (`canonical_chrom`, `canonical_chrom_bare`), and const-specialized 8-wide SWAR rolling minimizers.
-- `bloom`: Single-cache-line 3-probe and 5-probe `BlockedBloom`.
-- `umi`: `UmiMode` header extraction (`None`, `ColonSuffix`, `UnderscoreSuffix`, `HeaderTag`, `Auto`) and 256-way sharded `ShardedKeySet` / `ShardedKeyMap`.
-- `adapter`: Stateless Wave-0 primitives (known 3' adapters, 12-mer dovetail consensus learner, paired-end dovetail overlap, 2-color poly-G detector) plus configurable eager trimmer.
-- `gotoh`: Kogge-Stone NEON-friendly `i16` stack-banded affine-gap Gotoh DP (`BAND=8` constant-width interior fast-path, `BAND=24`, `HAS_N`, `SCORE_ONLY`), `i32` wide fallback, `CigarOp`, `LinearHit`, and `compute_mapq`.
-- `io`: RFC 1952 `tabix`-compatible `BgzfWriter` (`bgzf`) and multi-lane / `.gz` / stdin / interleaved streaming FASTQ reader with a persistent background R2 decompression thread plus zero-quality-allocation `SeqChunk` mode (`fastq`).
-- `stats`: Pure-Rust Lanczos `ln_gamma`, `erfc`, `ln_choose`, `log_beta_binomial_pmf`, `fisher_exact_2x2`, and `benjamini_hochberg` (no `statrs`).
-- `types`: Unified `#[repr]` `CellLineGenotype` and `MicrobialCategory` enums shared without conversion glue across `genomics-qc` and `genomics-anno`.
+
+- **`container`** — 64-byte-aligned memory-mapped section containers with header and per-section CRC32 checks and `bytemuck::Pod` slice casting.
+- **`seq`** — 2-bit base encoding and packing, XOR mismatch counting, `mix64`, UCSC and Ensembl chromosome canonicalization, and 8-wide SWAR rolling minimizers.
+- **`bloom`** — single-cache-line 3-probe and 5-probe blocked Bloom filters.
+- **`umi`** — UMI extraction from FASTQ headers (`:UMI`, `_UMI`, `RX:Z:`/`UMI:Z:`, or auto-detect) and 256-way sharded 64-bit dedup sets/maps.
+- **`adapter`** — 3'-adapter detection, 12-mer paired-end dovetail consensus learning, dovetail overlap trimming, and 2-color poly-G tail trimming.
+- **`gotoh`** — stack-banded `i16` Kogge-Stone affine-gap Gotoh DP (`BAND=8` and `BAND=24`, optional `N`-base handling and score-only mode), `i32` fallback for long alignments, `CigarOp`, `LinearHit`, and `compute_mapq` / `compute_mapq_uncapped`.
+- **`io::bgzf`** — pure-Rust RFC 1952 `tabix`-compatible BGZF writer (sequential and parallel).
+- **`io::fastq`** — streaming FASTQ reader for plain, `.gz`, comma-separated lanes, interleaved streams, and stdin (`-`). Paired-end reading uses a single persistent background thread for R2 decompression, and a sequence-only `SeqChunk` mode avoids allocating quality buffers when you don't need them.
+- **`stats`** — Lanczos `ln_gamma`, `erfc`, `ln_choose`, Beta-Binomial PMF, 2×2 Fisher's exact test, and Benjamini-Hochberg FDR (written directly so downstream crates don't have to pull in `statrs`).
+- **`types`** — shared `CellLineGenotype` and `MicrobialCategory` enums re-exported by `genomics-qc` and `genomics-anno`.
 
 ### `genomics-qc`
-Assay-agnostic sample authentication, contamination screening, and sex QC (`#![forbid(unsafe_code)]`):
-- `fingerprint`: DepMap/CCLE Beta-Binomial cell-line authentication (`AssayProfile::DnaWes`, `RnaSeq`, `Chromatin`), HWE population-null check, 2-line BIC-penalized cross-contamination mixture deconvolution, truncation-conditioned VerifyBamID `Contam_Alpha` MLE, cross-assay `.fp_sites.tsv.gz` / `.kinship.tsv` sample-swap detection, and standalone zero-copy **`.fpdb v1`** binary database format.
-- `vector_cassettes`: Canonical 17 PerturbAtlas engineering/selection cassettes and GRCh38-colliding 21-mer filter.
-- `microbial`: L1/L2 5-probe blocked Bloom 21-mer vector & microbial screening, genome-breadth Mycoplasma guard, and extensible chromatin spike-in classification hooks.
-- `sex`: Canonical GRCh38 non-PAR `chrX` / MSY X-degenerate `chrY` tables, DNA sex dosage + `chrX` het-SNP rescue classifier, and optional `XIST` RNA-seq hook.
+
+- **`fingerprint`** — DepMap/CCLE cell-line authentication from per-site REF/ALT counts with presets for WES, RNA-seq, and chromatin assays. Includes HWE population-null filtering, 2-line BIC-penalized cross-contamination deconvolution, truncation-conditioned VerifyBamID `Contam_Alpha` estimation, cross-assay pairwise sample-swap kinship (`.fp_sites.tsv.gz` / `.kinship.tsv`), and a standalone `.fpdb` v1 binary format (~1–2 MB for ~4,000 SNPs × ~2,000 lines).
+- **`vector_cassettes`** — the 17 PerturbAtlas engineering/selection cassettes plus a list of 21-mers that collide with GRCh38.
+- **`microbial`** — 5-probe blocked Bloom 21-mer screening for unmapped reads, a genome-breadth guard to avoid false Mycoplasma calls from conserved rRNA bursts, and hooks for chromatin spike-in species.
+- **`sex`** — GRCh38 non-PAR `chrX` and MSY X-degenerate `chrY` intervals, DNA sex dosage classification with `chrX` het-SNP rescue, and RNA-seq `XIST` classification.
 
 ### `genomics-anno`
-Zero-copy companion annotation DB and zero-FASTA ORF/HGVS/NMD engine (`#![forbid(unsafe_code)]`):
-- `ann`: Unified zero-copy `MmapAnn` reader and atomic builders (`write_lann`, `write_sann`) with 100% backwards-compatible support for both Loris `.lann v1` (`LORISAN1`, 10-section legacy & 12-section full) and Spurfowl `.sann v1` (`SPURAN01`, 11-section), reconciling header CRC32 scope, header bitflag drift, section tags, `CellLineRecord` tail layout, and `MaskedRegionKind` discriminants.
-- `orf`: Pipelined multi-threaded `.gtf.gz` / `.gtf` slab parser (with automatic non-contiguous fallback), `MANE_Select` canonical transcript selector, nuclear (Table 1) + mitochondrial (`chrM`, Table 2) codon translation, 3'-shifted HGVS `c.` & `p.`, canonical `±1-2 bp` / extended `±3-20 bp` splice sites, and 50-nt EJC NMD + Lindeboom `NMD_Escape` behind the 1-method `ExonSeqProvider` trait.
+
+- **`ann`** — zero-copy reader and writers for both Loris `.lann` v1 (`LORISAN1`) and Spurfowl `.sann` v1 (`SPURAN01`) companion databases. Handles the historical format differences between the two (header CRC32 scope, swapped header flags, section tags, `CellLineRecord` tail layout, and `MaskedRegionKind` codes) behind one `MmapAnn` interface.
+- **`orf`** — multi-threaded streaming GENCODE GTF2.2 parser (plain and `.gtf.gz`, with fallback for unsorted/interleaved GTFs), `MANE_Select` canonical transcript selection, nuclear and mitochondrial (`chrM`) translation, 3'-shifted HGVS `c.` and `p.`, canonical (`±1–2 bp`) and extended (`±3–20 bp`) splice-site annotation, and 50-nt EJC NMD / Lindeboom escape classification. Exon sequences are supplied through a small `ExonSeqProvider` trait so tools can read directly from their own binary indexes without a separate genome FASTA.
+
+## Safety and testing
+
+The entire workspace has a single `unsafe` block: the read-only `memmap2::Mmap::map` call inside `genomics_core::container::ReadOnlyMmap`. Everything else in `genomics-core` is `#![deny(unsafe_code)]`, and both `genomics-qc` and `genomics-anno` are `#![forbid(unsafe_code)]`.
+
+```bash
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --release
+```
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

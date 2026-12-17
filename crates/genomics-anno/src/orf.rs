@@ -58,6 +58,27 @@ pub trait ExonSeqProvider: Sync {
     fn tx_overlaps(&self, _chrom_id: u32, _exons: &[(u32, u32)]) -> bool {
         true
     }
+
+    /// Optional metadata-only exon coverage check invoked for non-coding transcripts where
+    /// nucleotide sequence is not needed.
+    ///
+    /// Defaults to delegating to [`ExonSeqProvider::extract_exon_seq`] so existing implementors
+    /// keep exact coverage semantics, while index providers can override it to avoid unpacking
+    /// bases for non-coding exons.
+    fn exon_covered(&self, chrom_id: u32, start_1based: u32, end_1based: u32) -> bool {
+        let Some(len) = end_1based
+            .checked_sub(start_1based)
+            .and_then(|d| d.checked_add(1))
+        else {
+            return false;
+        };
+        if start_1based == 0 {
+            return false;
+        }
+        let mut scratch = Vec::new();
+        self.extract_exon_seq(chrom_id, start_1based, end_1based, &mut scratch)
+            && scratch.len() == len as usize
+    }
 }
 
 /// Simple slice-backed [`ExonSeqProvider`] for in-memory reference chromosomes (1-based coords).
@@ -85,6 +106,13 @@ impl ExonSeqProvider for ChromSlicesProvider<'_> {
         out.clear();
         out.extend(seq[s..e].iter().map(|b| b.to_ascii_uppercase()));
         true
+    }
+
+    fn exon_covered(&self, chrom_id: u32, start_1based: u32, end_1based: u32) -> bool {
+        let Some(seq) = self.0.get(chrom_id as usize) else {
+            return false;
+        };
+        start_1based > 0 && start_1based <= end_1based && (end_1based as usize) <= seq.len()
     }
 }
 
@@ -299,6 +327,15 @@ impl OrfLocusFilter {
         self.is_empty
     }
 
+    /// True iff `chrom_id` has at least one candidate locus or retained gene in this filter.
+    #[inline]
+    pub fn chrom_is_active(&self, chrom_id: u32) -> bool {
+        self.chrom_active
+            .get(chrom_id as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
     #[inline]
     fn matches_retained_gene(&self, chrom_id: u32, gene_name: &str) -> bool {
         let Some(set) = self.retain_genes_by_chrom.get(chrom_id as usize) else {
@@ -414,7 +451,9 @@ impl OrfAnnotator {
             if bare == "MT" {
                 is_mito_chrom[i] = true;
             }
-            canon_to_cid.entry(bare).or_insert(i as u32);
+            if locus_filter.is_none_or(|flt| flt.chrom_is_active(i as u32)) {
+                canon_to_cid.entry(bare).or_insert(i as u32);
+            }
         }
 
         let mut f = File::open(gtf_path).map_err(|e| AnnoError::io_path(gtf_path, e))?;
@@ -422,17 +461,27 @@ impl OrfAnnotator {
         let (magic, n_magic) = read_magic_bytes(&mut f).map_err(|e| AnnoError::io_path(gtf_path, e))?;
         let is_gz = n_magic >= 2 && magic == [0x1f, 0x8b];
         let seekable = f.seek(SeekFrom::Start(0)).is_ok();
+        let prefix = if seekable {
+            Vec::new()
+        } else {
+            magic[..n_magic].to_vec()
+        };
         let finders = GtfFinders::new();
         let n_threads = n_threads.max(1);
+        let in_rayon_pool = rayon::current_thread_index().is_some();
 
         let mut by_chrom: Vec<Vec<CanonicalTx>> = vec![Vec::new(); num_chroms];
         let mut num_coding = 0usize;
         let mut num_total = 0usize;
 
         let streamed_tail: Option<Vec<(u32, CanonicalTx, bool)>> = if is_gz {
-            let gz_file = File::open(gtf_path).map_err(|e| AnnoError::io_path(gtf_path, e))?;
-            let gz = MultiGzDecoder::new(BufReader::with_capacity(GTF_GZ_READ_BUF_LEN, gz_file));
-            if n_threads > 1 && file_len >= GTF_GZ_PIPELINE_MIN_BYTES {
+            let chained = Cursor::new(prefix).chain(f);
+            let gz = MultiGzDecoder::new(BufReader::with_capacity(GTF_GZ_READ_BUF_LEN, chained));
+            // Only spawn the blocking-channel Rayon slab pipeline when called from outside a
+            // Rayon worker pool (avoiding nested-Rayon deadlock) and on seekable files large
+            // enough to amortize slab threading.
+            if n_threads > 1 && seekable && file_len >= GTF_GZ_PIPELINE_MIN_BYTES && !in_rayon_pool
+            {
                 let outcomes = parse_gtf_gz_pipelined_streaming(
                     gz,
                     file_len,
@@ -514,9 +563,9 @@ impl OrfAnnotator {
                 locus_filter,
             )
         } else {
-            let f2 = File::open(gtf_path).map_err(|e| AnnoError::io_path(gtf_path, e))?;
+            let chained = Cursor::new(prefix).chain(f);
             let outcome = parse_gtf_stream_streaming(
-                f2,
+                chained,
                 true,
                 false,
                 false,
@@ -541,6 +590,12 @@ impl OrfAnnotator {
         let tail_built = if let Some(b) = streamed_tail {
             b
         } else {
+            if !seekable {
+                return Err(AnnoError::InvalidGtf(format!(
+                    "non-contiguous GTF cannot be re-read from non-seekable stream '{}'",
+                    gtf_path.display()
+                )));
+            }
             // Non-contiguous GTF fallback: reset and perform full two-pass parse.
             for list in &mut by_chrom {
                 list.clear();
@@ -2023,11 +2078,7 @@ fn build_canonical_tx<P: ExonSeqProvider>(
         seq
     } else {
         for &(es, ee) in &raw.exons {
-            let expected = (ee - es + 1) as usize;
-            genomic_buf.clear();
-            if !provider.extract_exon_seq(chrom_id, es, ee, genomic_buf)
-                || genomic_buf.len() != expected
-            {
+            if !provider.exon_covered(chrom_id, es, ee) {
                 return None;
             }
         }
@@ -2620,7 +2671,14 @@ fn classify_nmd_50nt(
     if ptc_tx_pos + 50 >= last_ejc {
         return (false, NmdEscape::LastExonOr50nt);
     }
-    let start_proximal = ptc_tx_pos.saturating_sub(cds_start) < 150;
+    let has_canonical_start = tx.cds_start_phase == 0
+        && tx.cds_start_tx.is_some_and(|s| {
+            tx.tx_seq.get(s..s + 3).is_some_and(|cod| {
+                cod.eq_ignore_ascii_case(b"ATG")
+                    || (tx.is_mito && translate_codon(cod[0], cod[1], cod[2], true) == b'M')
+            })
+        });
+    let start_proximal = has_canonical_start && ptc_tx_pos.saturating_sub(cds_start) < 150;
     let mut in_long_exon = false;
     for i in 0..n_exons {
         let ex_s = shift_off(tx.exon_tx_offsets[i]);
@@ -3289,5 +3347,125 @@ chr1\tGENCODE\tstop_codon\t207\t209\t.\t+\t0\tgene_id \"G_OFF\"; gene_name \"OFF
         assert_eq!(orf.canonical_txs(0)[0].gene_name, "ON_TGT");
         // Only the 1 on-target exon was extracted; off-target gene never called extract_exon_seq!
         assert_eq!(prov.extract_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn nested_rayon_gtf_gz_does_not_deadlock_and_prunes_inactive_chroms() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingProvider<'a> {
+            slices: &'a [&'a [u8]],
+            extract_calls: AtomicUsize,
+        }
+        impl ExonSeqProvider for CountingProvider<'_> {
+            fn extract_exon_seq(
+                &self,
+                chrom_id: u32,
+                start_1based: u32,
+                end_1based: u32,
+                out: &mut Vec<u8>,
+            ) -> bool {
+                self.extract_calls.fetch_add(1, Ordering::Relaxed);
+                ChromSlicesProvider(self.slices).extract_exon_seq(
+                    chrom_id,
+                    start_1based,
+                    end_1based,
+                    out,
+                )
+            }
+            fn exon_covered(&self, chrom_id: u32, start_1based: u32, end_1based: u32) -> bool {
+                ChromSlicesProvider(self.slices).exon_covered(chrom_id, start_1based, end_1based)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let gz_path = dir.path().join("nested_rayon.gtf.gz");
+        let mut chrom1 = vec![b'A'; 80_000];
+        let mut chrom2 = vec![b'A'; 80_000];
+        let mut gtf = String::new();
+        for g in 0..350u32 {
+            let s = g * 120 + 1;
+            chrom1[(s - 1) as usize..(s + 8) as usize].copy_from_slice(b"ATGCAGTAA");
+            chrom2[(s - 1) as usize..(s + 8) as usize].copy_from_slice(b"ATGCAGTAA");
+            // Coding gene on chr1 + non-coding gene on chr1 + coding gene on chr2
+            gtf.push_str(&format!(
+                "chr1\tGENCODE\texon\t{s}\t{}\t.\t+\t.\tgene_id \"G1_{g}\"; gene_name \"G1_{g}\"; transcript_id \"T1_{g}\"; transcript_type \"protein_coding\";\n\
+                 chr1\tGENCODE\tCDS\t{s}\t{}\t.\t+\t0\tgene_id \"G1_{g}\"; gene_name \"G1_{g}\"; transcript_id \"T1_{g}\"; transcript_type \"protein_coding\";\n\
+                 chr1\tGENCODE\tstop_codon\t{}\t{}\t.\t+\t0\tgene_id \"G1_{g}\"; gene_name \"G1_{g}\"; transcript_id \"T1_{g}\"; transcript_type \"protein_coding\";\n\
+                 chr1\tGENCODE\texon\t{}\t{}\t.\t+\t.\tgene_id \"NC1_{g}\"; gene_name \"NC1_{g}\"; transcript_id \"TN1_{g}\"; transcript_type \"lncRNA\";\n\
+                 chr2\tGENCODE\texon\t{s}\t{}\t.\t+\t.\tgene_id \"G2_{g}\"; gene_name \"G2_{g}\"; transcript_id \"T2_{g}\"; transcript_type \"protein_coding\";\n\
+                 chr2\tGENCODE\tCDS\t{s}\t{}\t.\t+\t0\tgene_id \"G2_{g}\"; gene_name \"G2_{g}\"; transcript_id \"T2_{g}\"; transcript_type \"protein_coding\";\n\
+                 chr2\tGENCODE\tstop_codon\t{}\t{}\t.\t+\t0\tgene_id \"G2_{g}\"; gene_name \"G2_{g}\"; transcript_id \"T2_{g}\"; transcript_type \"protein_coding\";\n",
+                s + 8,
+                s + 5,
+                s + 6,
+                s + 8,
+                s + 20,
+                s + 40,
+                s + 8,
+                s + 5,
+                s + 6,
+                s + 8,
+            ));
+        }
+        {
+            let mut enc = GzEncoder::new(File::create(&gz_path).unwrap(), Compression::fast());
+            enc.write_all(gtf.as_bytes()).unwrap();
+            enc.finish().unwrap();
+        }
+        let slices: [&[u8]; 2] = [&chrom1, &chrom2];
+        let prov = CountingProvider {
+            slices: &slices,
+            extract_calls: AtomicUsize::new(0),
+        };
+        // Only locus on chr1 (around G1_0 + NC1_0), chr2 is completely inactive.
+        let flt = OrfLocusFilter::from_loci(2, [(0u32, 4u32, 1u32), (0u32, 25u32, 1u32)], std::iter::empty::<(u32, &str)>());
+        assert!(flt.chrom_is_active(0));
+        assert!(!flt.chrom_is_active(1));
+
+        // Build inside a 1-thread Rayon pool — previously deadlocked in parse_gtf_gz_pipelined_streaming!
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let orf = pool.install(|| {
+            OrfAnnotator::from_gtf(&gz_path, &["chr1", "chr2"], &prov, 4, Some(&flt)).unwrap()
+        });
+        assert_eq!(orf.canonical_txs(1).len(), 0);
+        assert_eq!(orf.num_coding_txs, 1);
+        assert!(orf.num_total_txs >= 2);
+        // Only the single coding exon of G1_0 called extract_exon_seq (NC1_0 used exon_covered!).
+        assert_eq!(prov.extract_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(orf.annotate(0, 4, b"C", b"T").hgvsp, "p.Q2*");
+    }
+
+    #[test]
+    fn start_proximal_nmd_escape_requires_canonical_phase0_atg() {
+        // Two-exon transcript with incomplete 5' CDS (phase = 1, starts with non-ATG) and a PTC
+        // within 150 nt of the partial CDS start, >50 nt before the EJC.
+        let mut chrom = vec![b'C'; 400];
+        // Exon 1: 1..=200 (len 200), phase=1 -> frame starts at offset 1 (1-based pos 2):
+        // pos 2..=4 = CAG (Q), pos 5..=7 = CAG (Q), ..., pos 11..=13 = CAG (Q -> TAG stop at pos 11)
+        chrom[1..4].copy_from_slice(b"CAG");
+        chrom[4..7].copy_from_slice(b"CAG");
+        chrom[7..10].copy_from_slice(b"CAG");
+        chrom[10..13].copy_from_slice(b"CAG");
+        // Exon 2: 301..=360 (len 60), ending with TAA stop at 358..=360
+        chrom[357..360].copy_from_slice(b"TAA");
+        let gtf = "\
+chr1\tGENCODE\texon\t1\t200\t.\t+\t.\tgene_id \"GI\"; gene_name \"INC\"; transcript_id \"TI\"; transcript_type \"protein_coding\";
+chr1\tGENCODE\tCDS\t1\t200\t.\t+\t1\tgene_id \"GI\"; gene_name \"INC\"; transcript_id \"TI\"; transcript_type \"protein_coding\";
+chr1\tGENCODE\texon\t301\t360\t.\t+\t.\tgene_id \"GI\"; gene_name \"INC\"; transcript_id \"TI\"; transcript_type \"protein_coding\";
+chr1\tGENCODE\tCDS\t301\t357\t.\t+\t0\tgene_id \"GI\"; gene_name \"INC\"; transcript_id \"TI\"; transcript_type \"protein_coding\";
+chr1\tGENCODE\tstop_codon\t358\t360\t.\t+\t0\tgene_id \"GI\"; gene_name \"INC\"; transcript_id \"TI\"; transcript_type \"protein_coding\";
+";
+        let slices: [&[u8]; 1] = [&chrom];
+        let orf =
+            OrfAnnotator::from_gtf_bytes(gtf.as_bytes(), &["chr1"], &ChromSlicesProvider(&slices))
+                .unwrap();
+        let ann = orf.annotate(0, 11, b"C", b"T");
+        assert_eq!(ann.consequence, CodingConsequence::NonsensePtc);
+        assert!(ann.is_nmd_sensitive);
+        assert_eq!(ann.nmd_escape, NmdEscape::None);
     }
 }

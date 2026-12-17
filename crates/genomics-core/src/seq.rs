@@ -139,17 +139,57 @@ pub fn complement_base(b: u8) -> u8 {
     ASCII_RC_NORM[b as usize]
 }
 
+/// Auto-vectorizable 16-byte SIMD check: returns `true` iff every byte is clean uppercase `A/C/G/T`.
 #[inline]
 pub fn is_clean_upper_acgt(seq: &[u8]) -> bool {
+    let mut chunks = seq.chunks_exact(16);
+    for ch in &mut chunks {
+        let mut ok = true;
+        for &b in ch {
+            ok &= (b == b'A') | (b == b'C') | (b == b'G') | (b == b'T');
+        }
+        if !ok {
+            return false;
+        }
+    }
     let mut bad = 0u8;
-    for &b in seq {
+    for &b in chunks.remainder() {
         bad |= NOT_CLEAN_UPPER_ACGT[b as usize];
     }
     bad == 0
 }
 
+/// Fast 16-byte SIMD-friendly reverse-complement of a clean uppercase `A/C/G/T` slice into `out`
+/// (`out.len() == seq.len()`). Uses branchless arithmetic (`A(65)<->T(84)` xor `0x15`, `C(67)<->G(71)` xor `0x04`).
+#[inline]
+pub fn revcomp_clean_upper_acgt_into(seq: &[u8], out: &mut [u8]) {
+    debug_assert_eq!(seq.len(), out.len());
+    let n = seq.len();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let src = &seq[n - i - 16..n - i];
+        let dst = &mut out[i..i + 16];
+        for j in 0..16 {
+            let b = src[15 - j];
+            // A(0x41) <-> T(0x54): xor 0x15; C(0x43) <-> G(0x47): xor 0x04
+            // Note (b & 0x02) != 0 iff b is C(0x43) or G(0x47)!
+            let mask = if (b & 0x02) != 0 { 0x04 } else { 0x15 };
+            dst[j] = b ^ mask;
+        }
+        i += 16;
+    }
+    while i < n {
+        out[i] = ASCII_RC_NORM[seq[n - 1 - i] as usize];
+        i += 1;
+    }
+}
+
 /// Append uppercase-normalized sequence (`A/C/G/T/N`) to `dst`. Returns `true` if any `N` was seen.
 pub fn append_normalized(seq: &[u8], dst: &mut Vec<u8>) -> bool {
+    if is_clean_upper_acgt(seq) {
+        dst.extend_from_slice(seq);
+        return false;
+    }
     let start = dst.len();
     dst.resize(start + seq.len(), 0);
     let out = &mut dst[start..];
@@ -167,6 +207,10 @@ pub fn append_revcomp_normalized(seq: &[u8], dst: &mut Vec<u8>) -> bool {
     let start = dst.len();
     dst.resize(start + seq.len(), 0);
     let out = &mut dst[start..];
+    if is_clean_upper_acgt(seq) {
+        revcomp_clean_upper_acgt_into(seq, out);
+        return false;
+    }
     let mut ambig = 0u8;
     for (slot, &b) in out.iter_mut().zip(seq.iter().rev()) {
         let cb = ASCII_RC_NORM[b as usize];
@@ -426,6 +470,48 @@ pub fn get_2bit_byte_ascii(packed: &[u8], base_offset: u64) -> u8 {
     TWOBIT_TO_ASCII[get_2bit_byte_val(packed, base_offset) as usize]
 }
 
+/// Unpack `dst.len()` bases starting at `base_offset` from a byte-packed 2-bit slice directly
+/// into `dst` (32-base unrolled fast path).
+pub fn unpack_2bit_into(packed: &[u8], base_offset: u64, dst: &mut [u8]) {
+    let len = dst.len();
+    if len == 0 {
+        return;
+    }
+    let mut pos = base_offset;
+    let mut wi = 0usize;
+    while wi < len && (pos & 3) != 0 {
+        dst[wi] = get_2bit_byte_ascii(packed, pos);
+        pos += 1;
+        wi += 1;
+    }
+    let mut byte_idx = (pos >> 2) as usize;
+    while wi + 32 <= len {
+        let p = &packed[byte_idx..byte_idx + 8];
+        let o = &mut dst[wi..wi + 32];
+        o[0..4].copy_from_slice(&BYTE_TO_4ASCII[p[0] as usize]);
+        o[4..8].copy_from_slice(&BYTE_TO_4ASCII[p[1] as usize]);
+        o[8..12].copy_from_slice(&BYTE_TO_4ASCII[p[2] as usize]);
+        o[12..16].copy_from_slice(&BYTE_TO_4ASCII[p[3] as usize]);
+        o[16..20].copy_from_slice(&BYTE_TO_4ASCII[p[4] as usize]);
+        o[20..24].copy_from_slice(&BYTE_TO_4ASCII[p[5] as usize]);
+        o[24..28].copy_from_slice(&BYTE_TO_4ASCII[p[6] as usize]);
+        o[28..32].copy_from_slice(&BYTE_TO_4ASCII[p[7] as usize]);
+        byte_idx += 8;
+        wi += 32;
+    }
+    while wi + 4 <= len {
+        let quad = BYTE_TO_4ASCII[packed[byte_idx] as usize];
+        dst[wi..wi + 4].copy_from_slice(&quad);
+        byte_idx += 1;
+        wi += 4;
+    }
+    if wi < len {
+        let quad = BYTE_TO_4ASCII[packed[byte_idx] as usize];
+        let rem = len - wi;
+        dst[wi..len].copy_from_slice(&quad[..rem]);
+    }
+}
+
 /// Unpack `len` bases starting at `base_offset` from a byte-packed 2-bit slice into `dst`.
 pub fn unpack_2bit_bytes_into(packed: &[u8], base_offset: u64, len: usize, dst: &mut Vec<u8>) {
     dst.clear();
@@ -433,26 +519,7 @@ pub fn unpack_2bit_bytes_into(packed: &[u8], base_offset: u64, len: usize, dst: 
         return;
     }
     dst.resize(len, 0);
-    let out = dst.as_mut_slice();
-    let mut pos = base_offset;
-    let mut wi = 0usize;
-    while wi < len && (pos & 3) != 0 {
-        out[wi] = get_2bit_byte_ascii(packed, pos);
-        pos += 1;
-        wi += 1;
-    }
-    let mut byte_idx = (pos >> 2) as usize;
-    while wi + 4 <= len {
-        let quad = BYTE_TO_4ASCII[packed[byte_idx] as usize];
-        out[wi..wi + 4].copy_from_slice(&quad);
-        byte_idx += 1;
-        wi += 4;
-    }
-    if wi < len {
-        let quad = BYTE_TO_4ASCII[packed[byte_idx] as usize];
-        let rem = len - wi;
-        out[wi..len].copy_from_slice(&quad[..rem]);
-    }
+    unpack_2bit_into(packed, base_offset, dst.as_mut_slice());
 }
 
 /// Deterministic SplitMix64 finalizer for uniform bit diffusion.
@@ -1201,6 +1268,104 @@ pub fn homopolymer_run_at(seq: &[u8], pos: usize) -> u32 {
     best
 }
 
+/// Stream canonical minimizers directly from a 2-bit packed `u64` contig slice (skipping `n_runs`
+/// `[start, end)` intervals in 0-based contig coordinates) without unpacking to ASCII.
+#[allow(clippy::too_many_arguments)]
+pub fn for_each_minimizer_2bit(
+    words: &[u64],
+    chrom_global_off: u32,
+    chrom_len: u32,
+    n_runs: &[(u32, u32)],
+    k: usize,
+    w: usize,
+    hash_bits: u32,
+    mut f: impl FnMut(Minimizer),
+) {
+    if (chrom_len as usize) < k || k == 0 || k > 31 || w == 0 {
+        return;
+    }
+    let mut deque: VecDeque<(u64, u32, bool)> = VecDeque::with_capacity(w + 2);
+    let kmer_mask = (1u64 << (2 * k)) - 1;
+    let rc_shift = 2 * (k - 1);
+
+    let mut seg_start = 0u32;
+    let mut run_idx = 0usize;
+    while seg_start < chrom_len {
+        let seg_end = if run_idx < n_runs.len() {
+            let (ns, ne) = n_runs[run_idx];
+            if ns <= seg_start {
+                seg_start = ne.max(seg_start);
+                run_idx += 1;
+                continue;
+            }
+            ns.min(chrom_len)
+        } else {
+            chrom_len
+        };
+
+        if seg_end >= seg_start + (k as u32) {
+            deque.clear();
+            let mut fwd = 0u64;
+            let mut rc = 0u64;
+            let mut last_emitted_pos = u32::MAX;
+            let seg_len = (seg_end - seg_start) as usize;
+            let abs_base = (chrom_global_off + seg_start) as usize;
+
+            for i in 0..seg_len {
+                let c = get_2bit_word_val(words, abs_base + i) as u64;
+                fwd = ((fwd << 2) | c) & kmer_mask;
+                rc = (rc >> 2) | ((3 ^ c) << rc_shift);
+                if i + 1 < k {
+                    continue;
+                }
+                let kpos = (i + 1 - k) as u32;
+                let is_rc = rc < fwd;
+                let canon = if is_rc { rc } else { fwd };
+                let h = hash_kmer(canon, hash_bits);
+
+                while let Some(&(bh, _, _)) = deque.back() {
+                    if bh >= h {
+                        deque.pop_back();
+                    } else {
+                        break;
+                    }
+                }
+                deque.push_back((h, kpos, is_rc));
+
+                let min_valid_pos = kpos.saturating_sub((w - 1) as u32);
+                while let Some(&(_, fp, _)) = deque.front() {
+                    if fp < min_valid_pos {
+                        deque.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+
+                if (kpos as usize) + 1 >= w || (i + 1 == seg_len) {
+                    if let Some(&(mh, mp, mrc)) = deque.front() {
+                        let local_pos = seg_start + mp;
+                        if local_pos != last_emitted_pos {
+                            last_emitted_pos = local_pos;
+                            f(Minimizer {
+                                hash: mh,
+                                pos: local_pos,
+                                is_rc: mrc,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        seg_start = if run_idx < n_runs.len() {
+            let ne = n_runs[run_idx].1;
+            run_idx += 1;
+            ne
+        } else {
+            chrom_len
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1280,5 +1445,36 @@ mod tests {
             );
             assert!(!swar.is_empty());
         }
+
+        // Verify `for_each_minimizer_2bit` exact parity with ASCII SWAR (with N runs!)
+        let mut seq_n = synth_dna(600, 0x1122_3344_5566_7788);
+        seq_n[120..125].fill(b'N');
+        seq_n[410..420].fill(b'N');
+        let mut words = Vec::new();
+        assert!(pack_2bit_words(&seq_n, &mut words));
+        let n_runs = [(120u32, 125u32), (410u32, 420u32)];
+        for &(k, w, hbits) in &[(17, 8, 34), (17, 10, 34), (19, 8, 38)] {
+            let mut m_ascii = Vec::new();
+            for_each_minimizer(&seq_n, k, w, hbits, |m| m_ascii.push(m));
+            let mut m_2bit = Vec::new();
+            for_each_minimizer_2bit(&words, 0, seq_n.len() as u32, &n_runs, k, w, hbits, |m| {
+                m_2bit.push(m)
+            });
+            assert_eq!(m_ascii, m_2bit);
+        }
+
+        // Verify SIMD `is_clean_upper_acgt`, `revcomp_clean_upper_acgt_into`, and 32-base `unpack_2bit_into`
+        let clean = synth_dna(113, 0x9988_7766_5544_3322);
+        assert!(is_clean_upper_acgt(&clean));
+        let mut rc_fast = vec![0u8; clean.len()];
+        revcomp_clean_upper_acgt_into(&clean, &mut rc_fast);
+        let rc_ref: Vec<u8> = clean.iter().rev().map(|&b| complement_base(b)).collect();
+        assert_eq!(rc_fast, rc_ref);
+
+        let mut packed_bytes = Vec::new();
+        pack_2bit_bytes_append(&clean, &mut packed_bytes);
+        let mut out_slice = vec![0u8; 95];
+        unpack_2bit_into(&packed_bytes, 7, &mut out_slice);
+        assert_eq!(&out_slice[..], &clean[7..102]);
     }
 }

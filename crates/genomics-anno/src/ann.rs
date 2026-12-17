@@ -31,6 +31,7 @@ use bytemuck::{Pod, Zeroable};
 pub use genomics_core::container::{StrRef, SECTION_ALIGN};
 use genomics_core::container::{align_up, ReadOnlyMmap};
 use genomics_core::seq::{base_to_2bit, canonical_chrom_bare, decode_base_2bit};
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -1134,21 +1135,21 @@ impl MmapAnn {
         self.mmap.len()
     }
 
-    /// Verify per-section CRC32 checksums across all sections in the file.
+    /// Verify per-section CRC32 checksums across all sections in the file (in parallel).
     pub fn verify_section_crcs(&self) -> Result<()> {
         if !self.has_section_crc32() {
             return Ok(());
         }
-        for e in &self.sections_all {
-            let actual = crc32fast::hash(self.bytes_of(*e));
+        self.sections_all.par_iter().try_for_each(|&e| {
+            let actual = crc32fast::hash(self.bytes_of(e));
             if actual != e.crc32 {
                 return Err(AnnoError::InvalidAnn(format!(
                     "section tag {} CRC32 mismatch: expected {:#010x}, got {:#010x}",
                     e.tag, e.crc32, actual
                 )));
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Resolve a [`StrRef`] into the UTF-8 string pool.

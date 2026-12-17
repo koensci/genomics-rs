@@ -8,6 +8,7 @@
 use crate::error::{CoreError, Result};
 use bytemuck::{Pod, Zeroable};
 use memmap2::Mmap;
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -174,7 +175,7 @@ pub fn validate_section_entry(
             entry.tag, entry.byte_offset
         )));
     }
-    if entry.byte_len > 0 && entry.byte_offset < min_offset {
+    if entry.byte_offset < min_offset {
         return Err(CoreError::InvalidContainer(format!(
             "section {} offset {} overlaps header/section table (< {min_offset})",
             entry.tag, entry.byte_offset
@@ -340,6 +341,12 @@ impl<H: Pod> ContainerReader<H> {
         self.mmap.len()
     }
 
+    /// Return the full raw memory-mapped container bytes.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.mmap.as_bytes()
+    }
+
     #[inline]
     pub fn entries(&self) -> &[SectionEntry] {
         &self.entries
@@ -366,10 +373,19 @@ impl<H: Pod> ContainerReader<H> {
         cast_aligned_slice(self.section_bytes(tag), label)
     }
 
-    /// Re-verify CRC32 checksums of all sections in the container.
-    pub fn verify_all_section_crcs(&self) -> Result<()> {
+    /// Re-verify CRC32 checksums of selected sections in parallel via Rayon.
+    ///
+    /// Pass a predicate returning `false` for cold sections (e.g. skipped decoys) to avoid
+    /// paging them in from disk.
+    pub fn verify_sections_parallel_where<F>(&self, include_tag: F) -> Result<()>
+    where
+        F: Fn(u32) -> bool + Sync,
+    {
         let raw = self.mmap.as_bytes();
-        for e in &self.entries {
+        self.entries.par_iter().try_for_each(|e| {
+            if !include_tag(e.tag) {
+                return Ok(());
+            }
             let start = e.byte_offset as usize;
             let end = start + e.byte_len as usize;
             let got = crc32fast::hash(&raw[start..end]);
@@ -379,8 +395,13 @@ impl<H: Pod> ContainerReader<H> {
                     e.tag, e.crc32, got
                 )));
             }
-        }
-        Ok(())
+            Ok(())
+        })
+    }
+
+    /// Re-verify CRC32 checksums of all sections in the container (in parallel).
+    pub fn verify_all_section_crcs(&self) -> Result<()> {
+        self.verify_sections_parallel_where(|_| true)
     }
 }
 
@@ -562,5 +583,82 @@ mod tests {
             |_, _| Ok(()),
         );
         assert!(bad.is_err());
+
+        // Selective parallel CRC verification skips section 2 (corrupted) while passing section 1
+        let reader_unchecked = ContainerReader::<DummyHeader>::open_with_sections(
+            &path,
+            |h| Ok((h.section_count as usize, false)),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        reader_unchecked
+            .verify_sections_parallel_where(|tag| tag == 1)
+            .unwrap();
+        assert!(reader_unchecked
+            .verify_sections_parallel_where(|tag| tag == 2)
+            .is_err());
+
+        // Zero-length section pointing inside header/table (< min_offset) must be rejected!
+        let bad_zero = SectionEntry {
+            tag: 9,
+            crc32: 0,
+            byte_offset: 0,
+            byte_len: 0,
+            elem_count: 0,
+        };
+        assert!(validate_section_entry(&bytes, &bad_zero, 128, true, false).is_err());
+    }
+
+    #[test]
+    fn test_container_as_bytes_matches_file_and_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("as_bytes.bin");
+
+        let sec1 = b"hello genomics-rs";
+        let sec2: Vec<u64> = vec![1, 2, 3, 4, 5];
+        let hdr = DummyHeader {
+            magic: *b"GENTEST1",
+            version: 1,
+            section_count: 2,
+            header_crc32: 0,
+            _pad: 0,
+        };
+        let total = write_section_container(
+            &path,
+            hdr,
+            &[
+                SectionPayload {
+                    tag: 10,
+                    bytes: sec1,
+                    elem_count: sec1.len() as u64,
+                },
+                SectionPayload {
+                    tag: 20,
+                    bytes: bytemuck::cast_slice(&sec2),
+                    elem_count: sec2.len() as u64,
+                },
+            ],
+            |_, _| {},
+        )
+        .unwrap();
+
+        let reader = ContainerReader::<DummyHeader>::open_with_sections(
+            &path,
+            |h| Ok((h.section_count as usize, true)),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+
+        let raw = reader.as_bytes();
+        let on_disk = std::fs::read(&path).unwrap();
+        assert_eq!(raw.len(), reader.file_size_bytes());
+        assert_eq!(raw.len(), total as usize);
+        assert_eq!(raw, on_disk.as_slice());
+
+        for entry in reader.entries() {
+            let start = entry.byte_offset as usize;
+            let end = start + entry.byte_len as usize;
+            assert_eq!(&raw[start..end], reader.section_bytes(entry.tag));
+        }
     }
 }

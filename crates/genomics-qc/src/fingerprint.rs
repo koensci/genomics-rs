@@ -10,8 +10,8 @@ use crate::error::{QcError, Result};
 use crate::sex::DnaSexQcReport;
 use bytemuck::{Pod, Zeroable};
 use flate2::read::MultiGzDecoder;
-use flate2::write::GzEncoder;
 use flate2::Compression;
+use genomics_core::io::bgzf::BgzfWriter;
 use genomics_core::container::{
     align_up, check_str_ref, resolve_str, write_section_container, ContainerReader, SectionEntry,
     SectionPayload, StrRef, StringPoolBuilder,
@@ -561,19 +561,45 @@ pub fn authenticate_sample<P: FingerprintPanel>(
     cfg: &FingerprintConfig,
     sex_qc: Option<DnaSexQcReport>,
 ) -> SampleFingerprintReport {
+    authenticate_sample_with_contam_sites(panel, site_counts, None, cfg, sex_qc)
+}
+
+/// Assay-agnostic cell-line authentication with an optional broader autosomal common-BAF site
+/// slice `(maf, SiteCounts)` for VerifyBamID `ref_free_contam` estimation (useful on sparse
+/// ATAC/CUT&RUN libraries paired with compact fingerprint panels).
+pub fn authenticate_sample_with_contam_sites<P: FingerprintPanel>(
+    panel: &P,
+    site_counts: &[SiteCounts],
+    contam_sites: Option<&[(f32, SiteCounts)]>,
+    cfg: &FingerprintConfig,
+    sex_qc: Option<DnaSexQcReport>,
+) -> SampleFingerprintReport {
     let total_fp_snps = panel.num_snps();
     let n_lines = panel.num_cell_lines();
     let n_avail = total_fp_snps.min(site_counts.len());
 
-    let mafs: Vec<f32> = (0..n_avail).map(|i| panel.snp_maf(i)).collect();
-    let is_x: Vec<bool> = (0..n_avail).map(|i| panel.snp_is_chrx(i)).collect();
-    let ref_free_contam = estimate_verifybamid_contam(
-        &site_counts[..n_avail],
-        &mafs,
-        &is_x,
-        cfg.min_hom_dp.max(10),
-        cfg.seq_err,
-    );
+    let ref_free_contam = if let Some(extra) = contam_sites.filter(|s| !s.is_empty()) {
+        let extra_counts: Vec<SiteCounts> = extra.iter().map(|&(_, c)| c).collect();
+        let extra_mafs: Vec<f32> = extra.iter().map(|&(m, _)| m).collect();
+        let extra_is_x = vec![false; extra.len()];
+        estimate_verifybamid_contam(
+            &extra_counts,
+            &extra_mafs,
+            &extra_is_x,
+            cfg.min_hom_dp.max(10),
+            cfg.seq_err,
+        )
+    } else {
+        let mafs: Vec<f32> = (0..n_avail).map(|i| panel.snp_maf(i)).collect();
+        let is_x: Vec<bool> = (0..n_avail).map(|i| panel.snp_is_chrx(i)).collect();
+        estimate_verifybamid_contam(
+            &site_counts[..n_avail],
+            &mafs,
+            &is_x,
+            cfg.min_hom_dp.max(10),
+            cfg.seq_err,
+        )
+    };
 
     let count_at_dp = |min_dp: u32| -> usize {
         site_counts[..n_avail]
@@ -1049,7 +1075,7 @@ pub fn write_fingerprint_tsv(
     Ok(())
 }
 
-/// Emit Loris/Drongo-compatible `<prefix>.fp_sites.tsv.gz` (`Chrom\tPos\tGT\tVAF\tDP`).
+/// Emit Loris/Drongo-compatible SAMv1 BGZF `<prefix>.fp_sites.tsv.gz` (`Chrom\tPos\tGT\tVAF\tDP`).
 pub fn write_fp_sites_tsv_gz<P: FingerprintPanel>(
     path: &Path,
     panel: &P,
@@ -1057,7 +1083,7 @@ pub fn write_fp_sites_tsv_gz<P: FingerprintPanel>(
     min_dp: u32,
 ) -> Result<usize> {
     let f = File::create(path).map_err(|e| QcError::io_path(path, e))?;
-    let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+    let mut w = BgzfWriter::new(BufWriter::new(f), Compression::fast());
     writeln!(w, "Chrom\tPos\tGT\tVAF\tDP")?;
     let n = panel.num_snps().min(site_counts.len());
     let mut written = 0usize;
@@ -1080,7 +1106,7 @@ pub fn write_fp_sites_tsv_gz<P: FingerprintPanel>(
         writeln!(w, "{chrom}\t{pos}\t{gt_code}\t{vaf:.4}\t{dp}")?;
         written += 1;
     }
-    w.flush()?;
+    w.finish()?;
     Ok(written)
 }
 
@@ -1882,6 +1908,37 @@ mod tests {
         let s2_fp = dir.path().join("S2_SWAP.fp_sites.tsv.gz");
         write_fp_sites_tsv_gz(&s1_fp, &fpdb, &pure_counts, 5).unwrap();
         write_fp_sites_tsv_gz(&s2_fp, &fpdb, &novel_counts, 5).unwrap();
+
+        // Verify .fp_sites.tsv.gz is valid SAMv1 BGZF (BC subfield + 28-byte EOF block)
+        let fp_raw = std::fs::read(&s1_fp).unwrap();
+        assert_eq!(&fp_raw[0..4], &[0x1f, 0x8b, 0x08, 0x04]);
+        assert_eq!(&fp_raw[12..14], b"BC");
+        assert_eq!(
+            &fp_raw[fp_raw.len() - 28..],
+            &genomics_core::io::bgzf::BGZF_EOF_BLOCK
+        );
+
+        // Verify broader common-BAF contam_sites override on sparse fp_snps
+        let shallow_fp = vec![SiteCounts::from_ref_alt(2, 0); 200];
+        let extra_contam: Vec<(f32, SiteCounts)> = (0..100)
+            .map(|i| {
+                let c = if i % 2 == 0 {
+                    SiteCounts::from_ref_alt(94, 6)
+                } else {
+                    SiteCounts::from_ref_alt(6, 94)
+                };
+                (0.45f32, c)
+            })
+            .collect();
+        let rep_sparse = authenticate_sample_with_contam_sites(
+            &fpdb,
+            &shallow_fp,
+            Some(&extra_contam),
+            &cfg,
+            None,
+        );
+        assert!(rep_sparse.ref_free_contam.hom_sites_tested >= 80);
+        assert!(rep_sparse.ref_free_contam.estimated_alpha >= 0.05);
 
         let mut intern = FxHashMap::default();
         let v1 = read_fp_sites_tsv_gz(&s1_fp, "S1_DNA", "WES", &mut intern, 5).unwrap();
