@@ -24,7 +24,8 @@ pub fn recommended_pool_capacity(n_threads: usize) -> usize {
 }
 
 /// Fast 64-bit FNV-1a hash of a stripped FASTQ/FASTA read name (drops leading `@` or `>`,
-/// anything after ASCII whitespace, and trailing `/1` or `/2` mate suffix).
+/// anything after ASCII whitespace, trailing `/1` or `/2` mate suffix, and SRA spot-mate
+/// `.1`/`.2` suffix when an earlier `.` is present such as `SRR12345.100.1`).
 #[inline]
 fn hash_read_name(header_line: &[u8]) -> u64 {
     let mut s = header_line
@@ -34,8 +35,13 @@ fn hash_read_name(header_line: &[u8]) -> u64 {
     if let Some(ws) = memchr::memchr2(b' ', b'\t', s) {
         s = &s[..ws];
     }
-    if s.len() >= 2 && s[s.len() - 2] == b'/' && (s[s.len() - 1] == b'1' || s[s.len() - 1] == b'2')
-    {
+    let has_slash_mate =
+        s.len() >= 2 && s[s.len() - 2] == b'/' && (s[s.len() - 1] == b'1' || s[s.len() - 1] == b'2');
+    let has_dot_mate = s.len() >= 4
+        && s[s.len() - 2] == b'.'
+        && (s[s.len() - 1] == b'1' || s[s.len() - 1] == b'2')
+        && memchr::memchr(b'.', &s[..s.len() - 2]).is_some();
+    if has_slash_mate || has_dot_mate {
         s = &s[..s.len() - 2];
     }
     let mut h: u64 = 0xcbf29ce484222325;
@@ -1554,6 +1560,126 @@ impl PairedFastqReader {
     }
 }
 
+/// Resync-capable interleaved paired-end FASTQ/FASTA reader that gracefully emits stray unpaired
+/// singletons (common in `PAIRED`-labeled SRA archives streamed via `sracha fastq --split interleaved`)
+/// without aborting synchronization on subsequent valid pairs.
+///
+/// Paired mates (matching normalized read names) are emitted as `(r1, r2)` in [`PairedQualChunk`];
+/// unpaired singletons are emitted with an empty `r2` slice (`r2.seq(i).is_empty()`) while buffering
+/// at most 1 lookahead record to re-sync on the very next pair.
+pub struct InterleavedResyncReader {
+    stream: FastqReader,
+    pending: QualFastqChunk,
+    singletons_resynced: u64,
+}
+
+impl InterleavedResyncReader {
+    /// Open an interleaved FASTQ/FASTA stream with singleton re-sync support.
+    pub fn open(path: &Path, umi_mode: UmiMode) -> Result<Self> {
+        Self::open_with_force_gz(path, umi_mode, false)
+    }
+
+    /// Open an interleaved FASTQ/FASTA stream with singleton re-sync and an explicit `force_gz` override.
+    pub fn open_with_force_gz(path: &Path, umi_mode: UmiMode, force_gz: bool) -> Result<Self> {
+        let store_umis = umi_mode != UmiMode::None;
+        Ok(Self {
+            stream: FastqReader::open_with_force_gz(path, umi_mode, force_gz)?,
+            pending: QualFastqChunk::with_capacity(2, store_umis),
+            singletons_resynced: 0,
+        })
+    }
+
+    /// Total number of unpaired singleton records gracefully emitted & re-synced so far.
+    #[inline]
+    pub fn singletons_resynced(&self) -> u64 {
+        self.singletons_resynced
+    }
+
+    /// Fill `pair_chunk` with up to `max_frags` fragments (each paired read OR unpaired singleton
+    /// counts as 1 fragment; singletons have an empty `r2` slice). Returns `Ok(false)` at EOF.
+    pub fn fill_chunk(
+        &mut self,
+        pair_chunk: &mut PairedQualChunk,
+        chunk_id: u64,
+        max_frags: usize,
+    ) -> Result<bool> {
+        pair_chunk.clear_for_reuse();
+        pair_chunk.chunk_id = chunk_id;
+        let rec_umi = self.stream.umi_mode != UmiMode::None;
+
+        for _ in 0..max_frags {
+            // 1. Obtain first record (rec_a) into pair_chunk.r1
+            if !self.pending.is_empty() {
+                pair_chunk.r1.seqs.extend_from_slice(self.pending.seq(0));
+                pair_chunk.r1.quals.extend_from_slice(self.pending.qual(0));
+                let new_off = u32::try_from(pair_chunk.r1.seqs.len()).map_err(|_| {
+                    CoreError::Parse("FASTQ chunk exceeds 4 GiB offset limit".into())
+                })?;
+                pair_chunk.r1.offsets.push(new_off);
+                pair_chunk.r1.name_hashes.push(self.pending.name_hashes[0]);
+                if rec_umi {
+                    pair_chunk.r1.umi_hashes.push(self.pending.umi(0));
+                }
+                self.pending.clear_for_reuse();
+            } else if !self
+                .stream
+                .read_into_qual_opt(&mut pair_chunk.r1, true, rec_umi, true)?
+            {
+                break;
+            }
+
+            let a_hash = *pair_chunk.r1.name_hashes.last().unwrap();
+
+            // 2. Read next record directly into pair_chunk.r2 (zero-copy fast path for clean pairs)
+            if !self
+                .stream
+                .read_into_qual_opt(&mut pair_chunk.r2, true, rec_umi, true)?
+            {
+                // Trailing singleton at EOF
+                let cur_off = pair_chunk.r2.seqs.len() as u32;
+                pair_chunk.r2.offsets.push(cur_off);
+                pair_chunk.r2.name_hashes.push(0);
+                self.singletons_resynced += 1;
+                break;
+            }
+
+            let b_hash = *pair_chunk.r2.name_hashes.last().unwrap();
+            if b_hash == a_hash {
+                // Cleanly paired: discard any temporary UMI recorded on R2
+                if rec_umi {
+                    pair_chunk.r2.umi_hashes.pop();
+                }
+            } else {
+                // Mismatched read names: emit rec_a as a singleton (empty R2 slice) and keep rec_b
+                // in 1-record lookahead `self.pending` so the very next pair re-syncs cleanly.
+                let n_offs = pair_chunk.r2.offsets.len();
+                let prev_len = pair_chunk.r2.offsets[n_offs - 2] as usize;
+                self.pending.clear_for_reuse();
+                self.pending
+                    .seqs
+                    .extend_from_slice(&pair_chunk.r2.seqs[prev_len..]);
+                self.pending
+                    .quals
+                    .extend_from_slice(&pair_chunk.r2.quals[prev_len..]);
+                self.pending.offsets.push(self.pending.seqs.len() as u32);
+                self.pending.name_hashes.push(b_hash);
+                if rec_umi {
+                    if let Some(u) = pair_chunk.r2.umi_hashes.pop() {
+                        self.pending.umi_hashes.push(u);
+                    }
+                }
+                pair_chunk.r2.seqs.truncate(prev_len);
+                pair_chunk.r2.quals.truncate(prev_len);
+                pair_chunk.r2.offsets[n_offs - 1] = prev_len as u32;
+                *pair_chunk.r2.name_hashes.last_mut().unwrap() = 0;
+                self.singletons_resynced += 1;
+            }
+        }
+
+        Ok(!pair_chunk.is_empty())
+    }
+}
+
 fn verify_pair_sync(
     chunk_id: u64,
     len1: usize,
@@ -1738,5 +1864,60 @@ mod tests {
         assert_eq!(fa_ch.r2.seq(0), b"TGCATGCA");
         assert_eq!(fa_ch.r1.seq(1), b"GGGGCCCC");
         assert_eq!(fa_ch.r2.seq(1), b"AAAATTTT");
+    }
+
+    #[test]
+    fn test_interleaved_resync_reader_handles_singletons_and_dot_suffixes() {
+        // Verify two-dot SRA mate suffix stripping vs single-dot spot numbering
+        assert_eq!(
+            hash_read_name(b"@SRR12345.100.1 length=100"),
+            hash_read_name(b"@SRR12345.100.2 length=100")
+        );
+        assert_ne!(
+            hash_read_name(b"@SRR12345.1 length=100"),
+            hash_read_name(b"@SRR12345.2 length=100")
+        );
+        assert_eq!(
+            hash_read_name(b"@SRR12345.1 1 length=100"),
+            hash_read_name(b"@SRR12345.1 2 length=100")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let fq_path = dir.path().join("messy_interleaved.fq");
+        // Pair 1 (SRA .1/.2), stray singleton S2, Pair 3 (/1 /2), stray trailing singleton S4
+        std::fs::write(
+            &fq_path,
+            concat!(
+                "@SRR999.1.1\nAAAAAAAA\n+\nIIIIIIII\n",
+                "@SRR999.1.2\nCCCCCCCC\n+\nIIIIIIII\n",
+                "@SRR999.2.1\nGGGGGGGG\n+\nIIIIIIII\n",
+                "@SRR999.3/1\nTTTTTTTT\n+\nIIIIIIII\n",
+                "@SRR999.3/2\nACGTACGT\n+\nIIIIIIII\n",
+                "@SRR999.4\nTGCATGCA\n+\nIIIIIIII\n",
+            ),
+        )
+        .unwrap();
+
+        let mut rdr = InterleavedResyncReader::open(&fq_path, UmiMode::None).unwrap();
+        let mut ch = PairedQualChunk::with_capacity(2, false);
+        let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut cid = 0u64;
+        // Use small max_frags = 2 to verify lookahead pending persists cleanly across chunk boundaries!
+        while rdr.fill_chunk(&mut ch, cid, 2).unwrap() {
+            for i in 0..ch.len() {
+                out.push((ch.r1.seq(i).to_vec(), ch.r2.seq(i).to_vec()));
+            }
+            cid += 1;
+        }
+        assert_eq!(rdr.singletons_resynced(), 2);
+        assert_eq!(
+            out,
+            vec![
+                (b"AAAAAAAA".to_vec(), b"CCCCCCCC".to_vec()),
+                (b"GGGGGGGG".to_vec(), Vec::new()),
+                (b"TTTTTTTT".to_vec(), b"ACGTACGT".to_vec()),
+                (b"TGCATGCA".to_vec(), Vec::new()),
+            ]
+        );
     }
 }

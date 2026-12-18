@@ -765,8 +765,79 @@ pub fn authenticate_sample_with_contam_sites<P: FingerprintPanel + ?Sized>(
             .then_with(|| a.model_id.cmp(&b.model_id))
     });
 
-    let mixture = solve_mixture_top2(panel, &scored, &sites, &ref_free_contam, cfg);
+    // Build patient_id -> canonical readable CellLineName map across the panel, and resolve
+    // opaque `ACH-*` names (both same-Patient_ID siblings and genetically identical unannotated
+    // DepMap sublines whose Patient_ID fell back to `ACH-*`).
+    let pid_to_readable = build_patient_readable_name_map(panel);
+
+    // Within-Patient_ID (and genetically identical sibling) tie-breaking for slot 0:
+    // if `scored[0]` has an opaque `ACH-*` name or ties within 0.5 LOD with a same-patient
+    // readable candidate, promote the readable candidate ahead of the opaque one.
+    if scored.len() >= 2 {
+        let top_lod = scored[0].lod_score;
+        let top_opaque = is_opaque_ach_name(&scored[0].name);
+        let top_pid = scored[0].patient_id.clone();
+        let top_ci = scored[0].cell_line_idx;
+        let mut promote_idx: Option<usize> = None;
+
+        for (idx, cand) in scored.iter().enumerate().skip(1) {
+            if (top_lod - cand.lod_score) > 0.5 {
+                break;
+            }
+            if is_opaque_ach_name(&cand.name) {
+                continue;
+            }
+            let same_pid = !top_pid.is_empty() && cand.patient_id == top_pid;
+            let same_donor = same_pid
+                || (top_opaque && panel_lines_same_donor(panel, top_ci, cand.cell_line_idx));
+            if same_donor && (top_opaque || cand.name.len() < scored[0].name.len()) {
+                promote_idx = Some(idx);
+                break;
+            }
+        }
+        if let Some(pidx) = promote_idx {
+            let promoted = scored.remove(pidx);
+            scored.insert(0, promoted);
+        }
+    }
+
+    let mut mixture = solve_mixture_top2(panel, &scored, &sites, &ref_free_contam, cfg);
     scored.truncate(cfg.top_k.max(1));
+
+    // Resolve any remaining opaque `ACH-*` display names in `top_matches` and `mixture` to
+    // their canonical human-readable CellLineName (preserving exact `model_id` for provenance).
+    for m in &mut scored {
+        if is_opaque_ach_name(&m.name) {
+            if let Some((readable, canonical_pid)) =
+                resolve_opaque_line_name(panel, m.cell_line_idx, &pid_to_readable)
+            {
+                m.name = readable.to_owned();
+                if is_opaque_ach_name(&m.patient_id) && !canonical_pid.is_empty() {
+                    m.patient_id = canonical_pid.to_owned();
+                }
+            }
+        }
+    }
+    if let Some(ref mut mix) = mixture {
+        if is_opaque_ach_name(&mix.primary_name) {
+            if let Some(ci) = (0..n_lines)
+                .find(|&i| panel.cell_line_info(i).model_id == mix.primary_model_id)
+            {
+                if let Some((readable, _)) = resolve_opaque_line_name(panel, ci, &pid_to_readable) {
+                    mix.primary_name = readable.to_owned();
+                }
+            }
+        }
+        if is_opaque_ach_name(&mix.contaminant_name) {
+            if let Some(ci) = (0..n_lines)
+                .find(|&i| panel.cell_line_info(i).model_id == mix.contaminant_model_id)
+            {
+                if let Some((readable, _)) = resolve_opaque_line_name(panel, ci, &pid_to_readable) {
+                    mix.contaminant_name = readable.to_owned();
+                }
+            }
+        }
+    }
 
     let min_lod_confirm = if sites_covered >= 30 {
         cfg.min_confirm_lod
@@ -805,6 +876,150 @@ pub fn authenticate_sample_with_contam_sites<P: FingerprintPanel + ?Sized>(
         ref_free_contam,
         sex_qc,
     }
+}
+
+/// Returns `true` if `name` is empty or an opaque DepMap `ACH-<digits>` identifier rather than
+/// a human-readable `CellLineName` (e.g. `ACH-004417` instead of `MCF7`).
+#[inline]
+pub fn is_opaque_ach_name(name: &str) -> bool {
+    let t = name.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let rest = if let Some(r) = t.strip_prefix("ACH-") {
+        r
+    } else if let Some(r) = t.strip_prefix("ach-") {
+        r
+    } else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn build_patient_readable_name_map<P: FingerprintPanel + ?Sized>(
+    panel: &P,
+) -> FxHashMap<String, String> {
+    let mut map: FxHashMap<String, String> = FxHashMap::default();
+    for ci in 0..panel.num_cell_lines() {
+        let info = panel.cell_line_info(ci);
+        if info.patient_id.is_empty()
+            || is_opaque_ach_name(info.patient_id)
+            || is_opaque_ach_name(info.name)
+        {
+            continue;
+        }
+        let nm = info.name.trim();
+        map.entry(info.patient_id.to_owned())
+            .and_modify(|cur| {
+                // Prefer shortest canonical non-suffixed name deterministically (e.g. "A549" over "A549_CRAF_KD").
+                if (nm.len(), nm) < (cur.len(), cur.as_str()) {
+                    *cur = nm.to_owned();
+                }
+            })
+            .or_insert_with(|| nm.to_owned());
+    }
+    map
+}
+
+fn panel_lines_same_donor<P: FingerprintPanel + ?Sized>(
+    panel: &P,
+    ci_a: usize,
+    ci_b: usize,
+) -> bool {
+    let n_snps = panel.num_snps();
+    let mut shared = 0usize;
+    let mut equal = 0usize;
+    let mut opp_hom = 0usize;
+    for si in 0..n_snps {
+        let ga = panel.cell_line_genotype(ci_a, si);
+        let gb = panel.cell_line_genotype(ci_b, si);
+        if ga == CellLineGenotype::Missing || gb == CellLineGenotype::Missing {
+            continue;
+        }
+        shared += 1;
+        if ga == gb {
+            equal += 1;
+        } else if matches!(ga, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
+            && matches!(gb, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
+        {
+            opp_hom += 1;
+        }
+    }
+    shared >= 30 && opp_hom <= 1 && (equal as f64) / (shared as f64) >= 0.90
+}
+
+fn resolve_opaque_line_name<'a, P: FingerprintPanel + ?Sized>(
+    panel: &'a P,
+    cl_idx: usize,
+    pid_to_readable: &'a FxHashMap<String, String>,
+) -> Option<(&'a str, &'a str)> {
+    let info = panel.cell_line_info(cl_idx);
+    if !is_opaque_ach_name(info.name) {
+        return None;
+    }
+    // 1. Direct Patient_ID match
+    if !info.patient_id.is_empty() {
+        if let Some(readable) = pid_to_readable.get(info.patient_id) {
+            return Some((readable.as_str(), info.patient_id));
+        }
+    }
+    // 2. Genetically identical named sibling in the panel (resolves unannotated DepMap sublines
+    //    missing from Model.csv whose Patient_ID defaulted to `ACH-*`).
+    let n_snps = panel.num_snps();
+    let mut best: Option<(f64, usize, usize)> = None;
+    for ni in 0..panel.num_cell_lines() {
+        if ni == cl_idx {
+            continue;
+        }
+        let ninfo = panel.cell_line_info(ni);
+        if is_opaque_ach_name(ninfo.name) {
+            continue;
+        }
+        let mut shared = 0usize;
+        let mut equal = 0usize;
+        let mut opp_hom = 0usize;
+        for si in 0..n_snps {
+            let ga = panel.cell_line_genotype(cl_idx, si);
+            let gb = panel.cell_line_genotype(ni, si);
+            if ga == CellLineGenotype::Missing || gb == CellLineGenotype::Missing {
+                continue;
+            }
+            shared += 1;
+            if ga == gb {
+                equal += 1;
+            } else if matches!(ga, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
+                && matches!(gb, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
+            {
+                opp_hom += 1;
+            }
+        }
+        if shared >= 30 && opp_hom <= 1 {
+            let conc = (equal as f64) / (shared as f64);
+            if conc >= 0.90
+                && best.is_none_or(|(bc, bs, bni)| {
+                    conc > bc + 1e-9
+                        || ((conc - bc).abs() <= 1e-9
+                            && (shared > bs
+                                || (shared == bs
+                                    && panel.cell_line_info(ni).model_id
+                                        < panel.cell_line_info(bni).model_id)))
+                })
+            {
+                best = Some((conc, shared, ni));
+            }
+        }
+    }
+    let (_, _, best_ni) = best?;
+    let binfo = panel.cell_line_info(best_ni);
+    let readable = if !binfo.patient_id.is_empty() {
+        pid_to_readable
+            .get(binfo.patient_id)
+            .map(String::as_str)
+            .unwrap_or(binfo.name)
+    } else {
+        binfo.name
+    };
+    Some((readable, binfo.patient_id))
 }
 
 #[inline]
@@ -1330,6 +1545,92 @@ pub fn read_fp_sites_tsv_gz(
         assay_hint: assay_hint.into(),
         calls,
     })
+}
+
+/// Build a reusable `(canonical_chrom_bare, pos_1based) -> snp_idx` lookup map for fast parallel
+/// offline re-scoring of `.fp_sites.tsv.gz` files via [`read_fp_sites_counts_with_index`].
+pub fn build_panel_snp_pos_index<P: FingerprintPanel + ?Sized>(
+    panel: &P,
+) -> FxHashMap<(String, u32), usize> {
+    let n = panel.num_snps();
+    let mut map = FxHashMap::with_capacity_and_hasher(n, Default::default());
+    for si in 0..n {
+        let (chrom, pos) = panel.snp_chrom_pos(si);
+        map.entry((canonical_chrom_bare(chrom), pos)).or_insert(si);
+    }
+    map
+}
+
+/// Reconstruct panel-aligned [`SiteCounts`] from an existing `.fp_sites.tsv.gz` (or plain TSV)
+/// file using a prebuilt [`build_panel_snp_pos_index`] table.
+///
+/// Reconstructs `alt = (vaf * dp).round()` and `ref = dp - alt` split evenly across strands so
+/// offline re-scoring reproduces live authentication and contamination estimates.
+pub fn read_fp_sites_counts_with_index(
+    path: &Path,
+    pos_index: &FxHashMap<(String, u32), usize>,
+    num_snps: usize,
+    min_dp: u32,
+) -> Result<Vec<SiteCounts>> {
+    let f = File::open(path).map_err(|e| QcError::io_path(path, e))?;
+    let mut rdr = BufReader::with_capacity(64 * 1024, f);
+    let buf = rdr.fill_buf().map_err(|e| QcError::io_path(path, e))?;
+    let is_gz = buf.len() >= 2 && buf[0] == 0x1F && buf[1] == 0x8B;
+    let mut br: Box<dyn BufRead> = if is_gz {
+        Box::new(BufReader::new(MultiGzDecoder::new(rdr)))
+    } else {
+        Box::new(rdr)
+    };
+
+    let mut counts = vec![SiteCounts::default(); num_snps];
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if br.read_line(&mut line)? == 0 {
+            break;
+        }
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') || s.starts_with("Chrom\t") {
+            continue;
+        }
+        let mut it = s.split('\t');
+        let (Some(chrom), Some(pos_s), Some(_gt_s), Some(vaf_s), Some(dp_s)) =
+            (it.next(), it.next(), it.next(), it.next(), it.next())
+        else {
+            continue;
+        };
+        let (Ok(pos), Ok(dp)) = (pos_s.parse::<u32>(), dp_s.parse::<u32>()) else {
+            continue;
+        };
+        if dp < min_dp || dp == 0 {
+            continue;
+        }
+        let vaf = vaf_s.parse::<f64>().unwrap_or(0.0).clamp(0.0, 1.0);
+        let canon = canonical_chrom_bare(chrom);
+        let Some(&si) = pos_index.get(&(canon, pos)) else {
+            continue;
+        };
+        let alt = (vaf * (dp as f64)).round().clamp(0.0, dp as f64) as u32;
+        let ref_c = dp.saturating_sub(alt);
+        counts[si].merge_from(SiteCounts {
+            ref_fwd: ref_c.div_ceil(2),
+            ref_rev: ref_c / 2,
+            alt_fwd: alt.div_ceil(2),
+            alt_rev: alt / 2,
+        });
+    }
+    Ok(counts)
+}
+
+/// Convenience wrapper around [`build_panel_snp_pos_index`] and
+/// [`read_fp_sites_counts_with_index`] for single-file offline `.fp_sites.tsv.gz` re-scoring.
+pub fn read_fp_sites_counts_tsv_gz<P: FingerprintPanel + ?Sized>(
+    path: &Path,
+    panel: &P,
+    min_dp: u32,
+) -> Result<Vec<SiteCounts>> {
+    let idx = build_panel_snp_pos_index(panel);
+    read_fp_sites_counts_with_index(path, &idx, panel.num_snps(), min_dp)
 }
 
 /// Compute all pairwise sample-swap kinship rows deterministically in parallel
@@ -2382,8 +2683,9 @@ impl FingerprintPanel for OwnedFpPanel {
 
 static BUILTIN_DEPMAP_FPDB_GZ: &[u8] = include_bytes!("../data/builtin_depmap_grch38.fpdb.gz");
 
-/// Lazy-loaded (`OnceLock`) built-in GRCh38 DepMap/CCLE cell-line authentication panel
-/// (`180` GRCh38 fingerprinting SNPs × `1,042` DepMap/CCLE cell lines, ~64 KiB compressed).
+/// Lazy-loaded (`OnceLock`) built-in GRCh38 DepMap/CCLE + workhorse cell-line authentication panel
+/// (`180` GRCh38 fingerprinting SNPs × `1,057` cell lines: 1,042 DepMap/CCLE + 15 canonical
+/// non-DepMap workhorse lines, ~65 KiB compressed).
 ///
 /// Zero external files required; pass directly to [`authenticate_sample`],
 /// [`authenticate_sample_with_contam_sites`], and [`write_fp_sites_tsv_gz`].
@@ -2734,7 +3036,7 @@ mod tests {
         let panel = builtin_depmap_panel();
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(panel.num_fp_sites(), 180);
-        assert_eq!(panel.num_cell_lines(), 1042);
+        assert_eq!(panel.num_cell_lines(), 1057);
         assert!(elapsed_ms < 500.0, "unexpectedly slow fpdb init: {elapsed_ms:.2} ms");
 
         // Verify iconic DepMap cell lines exist and authenticate to exact #1 match with high LOD
@@ -3113,5 +3415,359 @@ mod tests {
         eprintln!(
             "[low-depth kinship calibration] same-donor TPR=100/100 (100.0%, min_llr={min_same_llr:.2}); unrelated FPR=0/{total_unrel} (0.00%, max_llr={max_unrel_llr:.2})"
         );
+    }
+
+    #[test]
+    fn test_opaque_ach_name_prefers_human_readable_cell_line() {
+        assert!(is_opaque_ach_name(""));
+        assert!(is_opaque_ach_name("ACH-004417"));
+        assert!(is_opaque_ach_name("ach-000019"));
+        assert!(!is_opaque_ach_name("MCF7"));
+        assert!(!is_opaque_ach_name("ACH-1P")); // real named cell line, not opaque ACH-digits
+
+        // 1. Synthetic panel: sibling ACH-004417 shares patient_id with MCF7
+        let n_snps = 60usize;
+        let mut snps = Vec::with_capacity(n_snps);
+        let mut g_mcf7 = Vec::with_capacity(n_snps);
+        let mut g_other = Vec::with_capacity(n_snps);
+        for i in 0..n_snps {
+            snps.push(FpSnpMeta {
+                chrom: "chr1".to_owned(),
+                pos: 10_000 + (i as u32) * 1_000,
+                ref_base: b'A',
+                alt_base: b'G',
+                maf: 0.45,
+                is_chrx: false,
+            });
+            g_mcf7.push(match i % 3 {
+                0 => CellLineGenotype::HomRef,
+                1 => CellLineGenotype::Het,
+                _ => CellLineGenotype::HomAlt,
+            });
+            g_other.push(match (i + 1) % 3 {
+                0 => CellLineGenotype::HomRef,
+                1 => CellLineGenotype::Het,
+                _ => CellLineGenotype::HomAlt,
+            });
+        }
+        // Make ACH-004417 differ by 1 SNP from MCF7 so a query matching ACH-004417 gets
+        // slightly higher LOD on ACH-004417 than on MCF7, yet still resolves to "MCF7".
+        let mut g_ach = g_mcf7.clone();
+        g_ach[0] = CellLineGenotype::Het;
+
+        let mut genotypes = Vec::with_capacity(n_snps * 3);
+        genotypes.extend_from_slice(&g_ach);
+        genotypes.extend_from_slice(&g_mcf7);
+        genotypes.extend_from_slice(&g_other);
+
+        let panel = InMemoryFingerprintPanel {
+            snps,
+            cell_lines: vec![
+                OwnedCellLine {
+                    model_id: "ACH-004417".to_owned(),
+                    name: "ACH-004417".to_owned(),
+                    patient_id: "PT-MCF7".to_owned(),
+                    lineage: "Breast".to_owned(),
+                    synonyms: String::new(),
+                    flags: 0,
+                },
+                OwnedCellLine {
+                    model_id: "ACH-000019".to_owned(),
+                    name: "MCF7".to_owned(),
+                    patient_id: "PT-MCF7".to_owned(),
+                    lineage: "Breast".to_owned(),
+                    synonyms: String::new(),
+                    flags: 0,
+                },
+                OwnedCellLine {
+                    model_id: "ACH-999999".to_owned(),
+                    name: "OTHER_LINE".to_owned(),
+                    patient_id: "PT-OTHER".to_owned(),
+                    lineage: "Lung".to_owned(),
+                    synonyms: String::new(),
+                    flags: 0,
+                },
+            ],
+            genotypes,
+        };
+
+        // Query exact match to MCF7 (equal LOD tie with ACH-004417 within 0.5 or MCF7 wins):
+        let counts_mcf7: Vec<SiteCounts> = g_mcf7
+            .iter()
+            .map(|&g| match g {
+                CellLineGenotype::HomRef => SiteCounts {
+                    ref_fwd: 15,
+                    ref_rev: 15,
+                    alt_fwd: 0,
+                    alt_rev: 0,
+                },
+                CellLineGenotype::Het => SiteCounts {
+                    ref_fwd: 8,
+                    ref_rev: 7,
+                    alt_fwd: 8,
+                    alt_rev: 7,
+                },
+                CellLineGenotype::HomAlt => SiteCounts {
+                    ref_fwd: 0,
+                    ref_rev: 0,
+                    alt_fwd: 15,
+                    alt_rev: 15,
+                },
+                CellLineGenotype::Missing => SiteCounts::default(),
+            })
+            .collect();
+        let rep1 = authenticate_sample(&panel, &counts_mcf7, &FingerprintConfig::default(), None);
+        assert_eq!(rep1.top_matches[0].name, "MCF7");
+
+        // Query exact match to ACH-004417 (slightly higher LOD on ACH-004417):
+        let counts_ach: Vec<SiteCounts> = g_ach
+            .iter()
+            .map(|&g| match g {
+                CellLineGenotype::HomRef => SiteCounts {
+                    ref_fwd: 15,
+                    ref_rev: 15,
+                    alt_fwd: 0,
+                    alt_rev: 0,
+                },
+                CellLineGenotype::Het => SiteCounts {
+                    ref_fwd: 8,
+                    ref_rev: 7,
+                    alt_fwd: 8,
+                    alt_rev: 7,
+                },
+                CellLineGenotype::HomAlt => SiteCounts {
+                    ref_fwd: 0,
+                    ref_rev: 0,
+                    alt_fwd: 15,
+                    alt_rev: 15,
+                },
+                CellLineGenotype::Missing => SiteCounts::default(),
+            })
+            .collect();
+        let rep2 = authenticate_sample(&panel, &counts_ach, &FingerprintConfig::default(), None);
+        assert_eq!(
+            rep2.top_matches[0].name, "MCF7",
+            "opaque sibling ACH-004417 must resolve to readable MCF7"
+        );
+        assert_eq!(rep2.top_matches[0].patient_id, "PT-MCF7");
+
+        // 2. Real built-in DepMap panel: querying the exact 5 opaque ACH-* sublines seen in the
+        // 14k SRA audit must resolve cleanly to human-readable CellLineNames!
+        let builtin = builtin_depmap_panel();
+        for &(opaque_id, expected_name) in &[
+            ("ACH-004417", "MCF7"),
+            ("ACH-003665", "U-937"),
+            ("ACH-003985", "T-47D"),
+            ("ACH-004004", "T-47D"),
+            ("ACH-003595", "U-87 MG"),
+        ] {
+            let ci = (0..builtin.num_cell_lines())
+                .find(|&i| builtin.cell_line_info(i).model_id == opaque_id)
+                .unwrap_or_else(|| panic!("{opaque_id} missing from built-in panel"));
+            let counts: Vec<SiteCounts> = (0..builtin.num_snps())
+                .map(|si| match builtin.cell_line_genotype(ci, si) {
+                    CellLineGenotype::HomRef => SiteCounts {
+                        ref_fwd: 15,
+                        ref_rev: 15,
+                        alt_fwd: 0,
+                        alt_rev: 0,
+                    },
+                    CellLineGenotype::Het => SiteCounts {
+                        ref_fwd: 8,
+                        ref_rev: 7,
+                        alt_fwd: 8,
+                        alt_rev: 7,
+                    },
+                    CellLineGenotype::HomAlt => SiteCounts {
+                        ref_fwd: 0,
+                        ref_rev: 0,
+                        alt_fwd: 15,
+                        alt_rev: 15,
+                    },
+                    CellLineGenotype::Missing => SiteCounts::default(),
+                })
+                .collect();
+            let rep = authenticate_sample(builtin, &counts, &FingerprintConfig::default(), None);
+            assert_eq!(
+                rep.top_matches[0].name, expected_name,
+                "{opaque_id} should resolve to {expected_name}, got {} (model_id={})",
+                rep.top_matches[0].name, rep.top_matches[0].model_id
+            );
+            assert!(
+                !is_opaque_ach_name(&rep.top_matches[0].name),
+                "{opaque_id} must not return opaque ACH-* display name"
+            );
+        }
+    }
+
+    #[test]
+    fn test_read_fp_sites_counts_tsv_gz_roundtrip() {
+        let panel = builtin_depmap_panel();
+        let ci = (0..panel.num_cell_lines())
+            .find(|&i| panel.cell_line_info(i).name == "K-562")
+            .expect("K-562 in built-in panel");
+        let counts: Vec<SiteCounts> = (0..panel.num_snps())
+            .map(|si| match panel.cell_line_genotype(ci, si) {
+                CellLineGenotype::HomRef => SiteCounts {
+                    ref_fwd: 12,
+                    ref_rev: 12,
+                    alt_fwd: 0,
+                    alt_rev: 0,
+                },
+                CellLineGenotype::Het => SiteCounts {
+                    ref_fwd: 6,
+                    ref_rev: 6,
+                    alt_fwd: 6,
+                    alt_rev: 6,
+                },
+                CellLineGenotype::HomAlt => SiteCounts {
+                    ref_fwd: 0,
+                    ref_rev: 0,
+                    alt_fwd: 12,
+                    alt_rev: 12,
+                },
+                CellLineGenotype::Missing => SiteCounts::default(),
+            })
+            .collect();
+        let cfg = FingerprintConfig::for_profile(AssayProfile::RnaSeq);
+        let live = authenticate_sample(panel, &counts, &cfg, None);
+
+        let dir = std::env::temp_dir().join(format!(
+            "genomics_qc_fp_counts_rt_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gz_path = dir.join("k562.fp_sites.tsv.gz");
+        write_fp_sites_tsv_gz(&gz_path, panel, &counts, 1).unwrap();
+
+        let reloaded = read_fp_sites_counts_tsv_gz(&gz_path, panel, 1).unwrap();
+        let rescored = authenticate_sample(panel, &reloaded, &cfg, None);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(rescored.status, live.status);
+        assert_eq!(rescored.top_matches[0].name, live.top_matches[0].name);
+        assert_eq!(
+            rescored.top_matches[0].model_id,
+            live.top_matches[0].model_id
+        );
+        assert!((rescored.top_matches[0].lod_score - live.top_matches[0].lod_score).abs() < 1e-6);
+        assert!(
+            (rescored.ref_free_contam.estimated_alpha - live.ref_free_contam.estimated_alpha).abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
+    fn test_builtin_workhorse_15_lines_present_zero_collisions_and_auth() {
+        let panel = builtin_depmap_panel();
+        assert_eq!(panel.num_fp_sites(), 180);
+        assert_eq!(panel.num_cell_lines(), 1057);
+
+        let expected_workhorse: [(&str, &str); 15] = [
+            ("CVCL_0063", "HEK293T"),
+            ("CVCL_0030", "HeLa"),
+            ("CVCL_9773", "H9"),
+            ("CVCL_0598", "MCF10A"),
+            ("CVCL_4388", "hTERT-RPE1"),
+            ("CVCL_9771", "H1"),
+            ("CVCL_Y019", "HAP1"),
+            ("CVCL_0347", "IMR-90"),
+            ("CVCL_7526", "GM12878"),
+            ("CVCL_0168", "BEAS-2B"),
+            ("CVCL_VI06", "HUDEP-2"),
+            ("CVCL_0038", "HaCaT"),
+            ("CVCL_0440", "MRC-5"),
+            ("CVCL_5423", "SUM159PT"),
+            ("CVCL_0579", "WI-38"),
+        ];
+
+        let mut wh_indices = Vec::with_capacity(15);
+        for &(model_id, name) in &expected_workhorse {
+            let ci = (0..panel.num_cell_lines())
+                .find(|&i| panel.cell_line_info(i).model_id == model_id)
+                .unwrap_or_else(|| panic!("workhorse {model_id} ({name}) missing from built-in panel"));
+            let info = panel.cell_line_info(ci);
+            assert_eq!(info.name, name, "name mismatch for {model_id}");
+            wh_indices.push(ci);
+        }
+
+        // Verify zero collisions among the 15 workhorse lines (105 pairs) and against all 1,042
+        // existing DepMap lines (15,630 pairs).
+        let is_collision = |a: usize, b: usize| -> bool {
+            let mut shared = 0usize;
+            let mut conc = 0usize;
+            let mut opp_hom = 0usize;
+            for si in 0..panel.num_snps() {
+                let ga = panel.cell_line_genotype(a, si);
+                let gb = panel.cell_line_genotype(b, si);
+                if ga == CellLineGenotype::Missing || gb == CellLineGenotype::Missing {
+                    continue;
+                }
+                shared += 1;
+                if ga == gb {
+                    conc += 1;
+                }
+                if (ga == CellLineGenotype::HomRef && gb == CellLineGenotype::HomAlt)
+                    || (ga == CellLineGenotype::HomAlt && gb == CellLineGenotype::HomRef)
+                {
+                    opp_hom += 1;
+                }
+            }
+            shared >= 30 && opp_hom <= 1 && (conc as f64) / (shared as f64) >= 0.85
+        };
+
+        for (i, &wi) in wh_indices.iter().enumerate() {
+            for &wj in &wh_indices[i + 1..] {
+                assert!(
+                    !is_collision(wi, wj),
+                    "self-collision between {} and {}",
+                    panel.cell_line_info(wi).name,
+                    panel.cell_line_info(wj).name
+                );
+            }
+            for di in 0..1042 {
+                assert!(
+                    !is_collision(wi, di),
+                    "collision between workhorse {} and DepMap {} ({})",
+                    panel.cell_line_info(wi).name,
+                    panel.cell_line_info(di).name,
+                    panel.cell_line_info(di).model_id
+                );
+            }
+        }
+
+        // Verify GM12878 and HeLa queries authenticate cleanly as ConfirmedMatch
+        for &(model_id, expected_name) in &[("CVCL_7526", "GM12878"), ("CVCL_0030", "HeLa")] {
+            let ci = (0..panel.num_cell_lines())
+                .find(|&i| panel.cell_line_info(i).model_id == model_id)
+                .unwrap();
+            let counts: Vec<SiteCounts> = (0..panel.num_snps())
+                .map(|si| match panel.cell_line_genotype(ci, si) {
+                    CellLineGenotype::HomRef => SiteCounts {
+                        ref_fwd: 12,
+                        ref_rev: 12,
+                        alt_fwd: 0,
+                        alt_rev: 0,
+                    },
+                    CellLineGenotype::Het => SiteCounts {
+                        ref_fwd: 6,
+                        ref_rev: 6,
+                        alt_fwd: 6,
+                        alt_rev: 6,
+                    },
+                    CellLineGenotype::HomAlt => SiteCounts {
+                        ref_fwd: 0,
+                        ref_rev: 0,
+                        alt_fwd: 12,
+                        alt_rev: 12,
+                    },
+                    CellLineGenotype::Missing => SiteCounts::default(),
+                })
+                .collect();
+            let rep = authenticate_sample(panel, &counts, &FingerprintConfig::default(), None);
+            assert_eq!(rep.status, FingerprintStatus::ConfirmedMatch);
+            assert_eq!(rep.top_matches[0].name, expected_name);
+            assert_eq!(rep.top_matches[0].model_id, model_id);
+        }
     }
 }

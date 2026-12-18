@@ -80,6 +80,17 @@ pub fn default_classify_spikein(name: &str, accession: &str) -> Option<SpikeInSp
     }
 }
 
+/// Heuristic identifying immortalization / T-antigen / plasmid viral vectors (such as SV40)
+/// that should be separated from pathogenic/oncogenic `#Viral_Hits` (EBV, HPV16, HPV18, HBV, Sendai).
+pub fn is_immortalization_vector_taxon(name: &str) -> bool {
+    let ln = name.trim().to_ascii_lowercase();
+    ln == "sv40"
+        || ln.starts_with("sv40_")
+        || ln.starts_with("sv40-")
+        || ln.contains("simian_virus_40")
+        || ln.contains("simian virus 40")
+}
+
 /// Heuristic identifying engineering/selection vector taxa inside a companion DB.
 pub fn is_vector_taxon(name: &str, accession: &str) -> bool {
     let ln = name.to_ascii_lowercase();
@@ -896,6 +907,7 @@ pub struct MicrobialQcReport {
     pub mycoplasma_unique_kmers: usize,
     pub top_mycoplasma_species: String,
     pub viral_hits_summary: String,
+    pub immortalization_vector_hits_summary: String,
     pub cross_species_hits_summary: String,
     pub vector_hits_summary: String,
     pub spikein_species: String,
@@ -922,6 +934,7 @@ pub fn summarize_microbial(
     let mut has_broad_myco_trace = false;
 
     let mut viral_hits: Vec<(String, u64, f64)> = Vec::new();
+    let mut immort_vec_hits: Vec<(String, u64, f64)> = Vec::new();
     let mut xsp_hits: Vec<(String, u64, f64, &'static str)> = Vec::new();
     let mut vec_hits: Vec<(String, u64, f64)> = Vec::new();
     let mut spike_candidates: Vec<(SpikeInSpecies, String, u64, usize, f64)> = Vec::new();
@@ -999,15 +1012,24 @@ pub fn summarize_microbial(
                     ("Contaminant", st)
                 }
                 MicrobialCategory::Virus => {
+                    let is_immort = is_immortalization_vector_taxon(&t.name);
                     let st = if (reads >= 10 && uk >= 10 && rpm >= 0.5)
                         || (rpm >= 5.0 && uk >= 10)
                     {
-                        viral_hits.push((t.name.clone(), reads, rpm));
+                        if is_immort {
+                            immort_vec_hits.push((t.name.clone(), reads, rpm));
+                        } else {
+                            viral_hits.push((t.name.clone(), reads, rpm));
+                        }
                         "Detected"
                     } else {
                         "Trace"
                     };
-                    ("Virus", st)
+                    if is_immort {
+                        ("Immortalization_Vector", st)
+                    } else {
+                        ("Virus", st)
+                    }
                 }
                 MicrobialCategory::CrossSpecies => {
                     // Genome-breadth & unique-k-mer tiers calibrated against 13,732 multi-assay
@@ -1099,6 +1121,7 @@ pub fn summarize_microbial(
 
     all_detected.sort_unstable_by(|a, b| b.reads.cmp(&a.reads).then_with(|| a.name.cmp(&b.name)));
     viral_hits.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    immort_vec_hits.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     xsp_hits.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     vec_hits.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
@@ -1168,6 +1191,7 @@ pub fn summarize_microbial(
             .map(|(n, _, _)| n)
             .unwrap_or_else(|| "None".to_owned()),
         viral_hits_summary: fmt_list(&viral_hits),
+        immortalization_vector_hits_summary: fmt_list(&immort_vec_hits),
         cross_species_hits_summary: xsp_summary,
         vector_hits_summary: fmt_list(&vec_hits),
         spikein_species,
@@ -1193,6 +1217,11 @@ pub fn write_microbial_tsv(path: &Path, rep: &MicrobialQcReport) -> Result<()> {
     writeln!(w, "#Viral_Hits\t{}", rep.viral_hits_summary)?;
     writeln!(w, "#Cross_Species_Hits\t{}", rep.cross_species_hits_summary)?;
     writeln!(w, "#Vector_Cassette_Hits\t{}", rep.vector_hits_summary)?;
+    writeln!(
+        w,
+        "#Immortalization_Vector_Hits\t{}",
+        rep.immortalization_vector_hits_summary
+    )?;
     if let Some(sf) = rep.spikein_scale_factor {
         writeln!(
             w,
@@ -1454,5 +1483,83 @@ mod tests {
         let rep_narrow_hi =
             summarize_microbial(&screen, &acc_narrow_hi, 10_000_000, SpikeInSpecies::None, 500);
         assert_eq!(rep_narrow_hi.all_detected[0].status, "Low_Trace");
+    }
+
+    #[test]
+    fn test_sv40_separated_from_pathogenic_viral_hits() {
+        assert!(is_immortalization_vector_taxon("SV40"));
+        assert!(is_immortalization_vector_taxon("sv40_T_antigen"));
+        assert!(!is_immortalization_vector_taxon("EBV"));
+        assert!(!is_immortalization_vector_taxon("HPV18"));
+
+        let panel = MicrobialPanelView {
+            k: 25,
+            stride_shift: 5,
+            taxa: vec![
+                MicrobialTaxonInfo {
+                    name: "SV40".to_owned(),
+                    accession: "NC_001669.1".to_owned(),
+                    category: MicrobialCategory::Virus,
+                    indexed_kmers: 160,
+                },
+                MicrobialTaxonInfo {
+                    name: "EBV".to_owned(),
+                    accession: "NC_007605.1".to_owned(),
+                    category: MicrobialCategory::Virus,
+                    indexed_kmers: 5_000,
+                },
+                MicrobialTaxonInfo {
+                    name: "HPV18".to_owned(),
+                    accession: "NC_001357.1".to_owned(),
+                    category: MicrobialCategory::Virus,
+                    indexed_kmers: 240,
+                },
+            ],
+            kmers: &[],
+        };
+        let screen = MicrobialScreenIndex::new(Some(panel), |_, _| None);
+
+        // 1. SV40 alone: must NOT appear in #Viral_Hits, MUST appear in #Immortalization_Vector_Hits
+        let mut acc_sv40 = MicrobialAccum::new(3);
+        acc_sv40.taxon_reads[0] = 250;
+        for k in 0..40u32 {
+            acc_sv40.taxon_unique_kmers[0].insert(k);
+        }
+        let rep_sv40 =
+            summarize_microbial(&screen, &acc_sv40, 1_000_000, SpikeInSpecies::None, 500);
+        assert_eq!(rep_sv40.viral_hits_summary, "None");
+        assert!(rep_sv40
+            .immortalization_vector_hits_summary
+            .starts_with("SV40(250,250.0RPM)"));
+        assert_eq!(rep_sv40.all_detected[0].role, "Immortalization_Vector");
+        assert_eq!(rep_sv40.all_detected[0].category, "Virus");
+        assert_eq!(rep_sv40.all_detected[0].status, "Detected");
+
+        let tsv_path = std::env::temp_dir().join(format!(
+            "genomics_qc_sv40_test_{}.microbial.tsv",
+            std::process::id()
+        ));
+        write_microbial_tsv(&tsv_path, &rep_sv40).unwrap();
+        let tsv = std::fs::read_to_string(&tsv_path).unwrap();
+        let _ = std::fs::remove_file(&tsv_path);
+        assert!(tsv.contains("#Viral_Hits\tNone\n"));
+        assert!(tsv.contains("#Immortalization_Vector_Hits\tSV40(250,250.0RPM)\n"));
+
+        // 2. SV40 + EBV + HPV18: EBV & HPV18 appear in #Viral_Hits, SV40 stays in #Immortalization_Vector_Hits
+        let mut acc_both = acc_sv40;
+        acc_both.taxon_reads[1] = 80;
+        acc_both.taxon_reads[2] = 60;
+        for k in 0..30u32 {
+            acc_both.taxon_unique_kmers[1].insert(k);
+            acc_both.taxon_unique_kmers[2].insert(k);
+        }
+        let rep_both =
+            summarize_microbial(&screen, &acc_both, 1_000_000, SpikeInSpecies::None, 500);
+        assert!(rep_both.viral_hits_summary.contains("EBV(80,80.0RPM)"));
+        assert!(rep_both.viral_hits_summary.contains("HPV18(60,60.0RPM)"));
+        assert!(!rep_both.viral_hits_summary.contains("SV40"));
+        assert!(rep_both
+            .immortalization_vector_hits_summary
+            .contains("SV40(250,250.0RPM)"));
     }
 }

@@ -22,3 +22,7 @@ clap.workspace = true
 genomics-anno.workspace = true
 genomics-core.workspace = true
 genomics-qc.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

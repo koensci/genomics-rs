@@ -35,7 +35,7 @@ use crate::sex::{classify_dna_sex, DnaSexInput};
 use flate2::read::MultiGzDecoder;
 use genomics_core::bloom::BlockedBloom5;
 use genomics_core::io::fastq::{
-    FastqReader, PairedFastqReader, PairedQualChunk, QualFastqChunk,
+    FastqReader, InterleavedResyncReader, PairedFastqReader, PairedQualChunk, QualFastqChunk,
 };
 use genomics_core::umi::UmiMode;
 use genomics_core::seq::{
@@ -450,6 +450,8 @@ pub struct FastqQcReport {
     pub sample_name: String,
     pub reads_scanned: u64,
     pub is_paired: bool,
+    /// Number of stray unpaired singleton reads gracefully re-synced in `--interleaved` mode.
+    pub singletons_resynced: u64,
     pub assay_inferred: InferredAssay,
     pub fp_covered_snps: usize,
     pub fp_mean_dp: f64,
@@ -960,7 +962,7 @@ impl<'a> FastqQcScanner<'a> {
             if t.status != "Trace" && (lname.contains("mus_musculus") || lname.contains("mouse")) {
                 mouse_reads = mouse_reads.saturating_add(t.reads);
             }
-            if t.role == "Vector" {
+            if t.role == "Vector" || t.role == "Immortalization_Vector" {
                 if t.status == "Detected" && top_vec.is_none() {
                     top_vec = Some((t.name.as_str(), t.rpm));
                 }
@@ -988,6 +990,7 @@ impl<'a> FastqQcScanner<'a> {
             sample_name: cfg.sample_name.clone(),
             reads_scanned: acc.reads_scanned,
             is_paired,
+            singletons_resynced: 0,
             assay_inferred,
             fp_covered_snps,
             fp_mean_dp,
@@ -1256,6 +1259,7 @@ pub fn scan_fastq_qc(
 
     let mut total_acc = scanner.new_accum();
     let is_paired = !matches!(input, FastqQcInput::SingleEnd(_));
+    let mut singletons_resynced = 0u64;
 
     match input {
         FastqQcInput::SingleEnd(path) => {
@@ -1297,8 +1301,8 @@ pub fn scan_fastq_qc(
             )?;
         }
         FastqQcInput::Interleaved(path) => {
-            let mut reader = PairedFastqReader::open_interleaved(path, UmiMode::None)?;
-            scan_paired_reader(
+            let mut reader = InterleavedResyncReader::open(path, UmiMode::None)?;
+            scan_interleaved_resync_reader(
                 &scanner,
                 &mut reader,
                 wave_chunks,
@@ -1307,10 +1311,13 @@ pub fn scan_fastq_qc(
                 pool.as_ref(),
                 &mut total_acc,
             )?;
+            singletons_resynced = reader.singletons_resynced();
         }
     }
 
-    Ok(scanner.finalize(total_acc, cfg, is_paired))
+    let mut report = scanner.finalize(total_acc, cfg, is_paired);
+    report.singletons_resynced = singletons_resynced;
+    Ok(report)
 }
 
 fn process_se_wave(
@@ -1446,6 +1453,44 @@ fn scan_paired_reader(
         }
         let wave_pairs: usize = chunks[..filled].iter().map(PairedQualChunk::len).sum();
         remaining = remaining.saturating_sub(wave_pairs);
+        process_pe_wave(scanner, &chunks[..filled], pool, total_acc);
+    }
+
+    Ok(())
+}
+
+fn scan_interleaved_resync_reader(
+    scanner: &FastqQcScanner<'_>,
+    reader: &mut InterleavedResyncReader,
+    wave_chunks: usize,
+    sub_chunk_size: usize,
+    max_reads: usize,
+    pool: Option<&rayon::ThreadPool>,
+    total_acc: &mut FastqQcAccum,
+) -> Result<()> {
+    let mut chunks: Vec<PairedQualChunk> = (0..wave_chunks)
+        .map(|_| PairedQualChunk::with_capacity(sub_chunk_size, false))
+        .collect();
+    let mut chunk_id = 0u64;
+    let mut remaining = max_reads;
+
+    while remaining > 0 {
+        let mut filled = 0usize;
+        for slot in &mut chunks {
+            if remaining == 0 {
+                break;
+            }
+            let take = remaining.min(sub_chunk_size);
+            if !reader.fill_chunk(slot, chunk_id, take)? {
+                break;
+            }
+            chunk_id += 1;
+            remaining = remaining.saturating_sub(slot.len());
+            filled += 1;
+        }
+        if filled == 0 {
+            break;
+        }
         process_pe_wave(scanner, &chunks[..filled], pool, total_acc);
     }
 
@@ -2346,5 +2391,128 @@ mod tests {
         assert_eq!(stats.num_samples, 2);
         assert_eq!(stats.num_fp_samples, 2);
         assert_eq!(stats.num_same_donor_pairs, 1);
+    }
+
+    #[test]
+    fn test_interleaved_singleton_resync_determinism_and_counts() {
+        let probes = builtin_kmer_qc_probes();
+        let panel = builtin_depmap_panel();
+        let micro_panel = crate::microbial::builtin_microbial_panel();
+
+        // Pick 2 distinct SNP probes (REF) and 1 Mycoplasma_hyorhinis k-mer read
+        let p0 = probes.snp_probes.iter().find(|p| !p.is_alt).unwrap();
+        let p1 = probes
+            .snp_probes
+            .iter()
+            .find(|p| !p.is_alt && p.snp_idx != p0.snp_idx)
+            .unwrap();
+        let seq0 = decode_25mer(p0.canon_kmer);
+        let seq1 = decode_25mer(p1.canon_kmer);
+        let q25 = vec![b'I'; 25];
+
+        let myco_tid = micro_panel
+            .taxa
+            .iter()
+            .position(|t| t.name == "Mycoplasma_hyorhinis")
+            .unwrap() as u16;
+        let myco_kms: Vec<u64> = micro_panel
+            .kmers
+            .iter()
+            .filter(|&&e| crate::microbial::unpack_microbial_taxon(e) == myco_tid)
+            .take(2)
+            .map(|&e| crate::microbial::unpack_microbial_kmer(e))
+            .collect();
+        let mut myco_seq = decode_25mer(myco_kms[0]);
+        myco_seq.push(b'N');
+        myco_seq.extend_from_slice(&decode_25mer(myco_kms[1]));
+        let myco_q = vec![b'I'; myco_seq.len()];
+
+        let dir = tempfile::tempdir().unwrap();
+        let clean_path = dir.path().join("clean_interleaved.fq");
+        let messy_path = dir.path().join("messy_interleaved.fq");
+
+        // Build clean stream (10 pairs of p0 + 10 pairs of p1) and messy stream (same pairs PLUS
+        // an unpaired singleton carrying a Mycoplasma read right in the middle!)
+        let mut clean_f = BufWriter::new(File::create(&clean_path).unwrap());
+        let mut messy_f = BufWriter::new(File::create(&messy_path).unwrap());
+        for i in 0..10 {
+            let n1 = format!("SRR12345.{}.1", i + 1);
+            let n2 = format!("SRR12345.{}.2", i + 1);
+            write_fq_record(&mut clean_f, &n1, &seq0, &q25);
+            write_fq_record(&mut clean_f, &n2, &seq0, &q25);
+            write_fq_record(&mut messy_f, &n1, &seq0, &q25);
+            write_fq_record(&mut messy_f, &n2, &seq0, &q25);
+        }
+        // Inject unpaired singleton mid-stream!
+        write_fq_record(&mut messy_f, "SRR12345.999.1", &myco_seq, &myco_q);
+        for i in 10..20 {
+            let n1 = format!("SRR12345.{}/1", i + 1);
+            let n2 = format!("SRR12345.{}/2", i + 1);
+            write_fq_record(&mut clean_f, &n1, &seq1, &q25);
+            write_fq_record(&mut clean_f, &n2, &seq1, &q25);
+            write_fq_record(&mut messy_f, &n1, &seq1, &q25);
+            write_fq_record(&mut messy_f, &n2, &seq1, &q25);
+        }
+        clean_f.flush().unwrap();
+        messy_f.flush().unwrap();
+
+        let cfg1 = FastqQcConfig {
+            sample_name: "RESYNC".to_owned(),
+            max_reads: 0,
+            threads: 1,
+            min_bq: 20,
+            assay: QcAssayMode::Dna,
+            wave_size: 64,
+        };
+        let cfg4 = FastqQcConfig {
+            threads: 4,
+            ..cfg1.clone()
+        };
+
+        let rep_clean = scan_fastq_qc(
+            &FastqQcInput::Interleaved(clean_path),
+            &cfg1,
+            FastqQcExternalPanels::default(),
+        )
+        .unwrap();
+        let rep_messy_t1 = scan_fastq_qc(
+            &FastqQcInput::Interleaved(messy_path.clone()),
+            &cfg1,
+            FastqQcExternalPanels::default(),
+        )
+        .unwrap();
+        let rep_messy_t4 = scan_fastq_qc(
+            &FastqQcInput::Interleaved(messy_path),
+            &cfg4,
+            FastqQcExternalPanels::default(),
+        )
+        .unwrap();
+
+        assert_eq!(rep_clean.singletons_resynced, 0);
+        assert_eq!(rep_clean.reads_scanned, 20);
+        assert_eq!(rep_messy_t1.singletons_resynced, 1);
+        assert_eq!(rep_messy_t4.singletons_resynced, 1);
+        assert_eq!(rep_messy_t1.reads_scanned, 21);
+        // Every paired SNP count matches clean stream identically (re-synced immediately on pair 10!)
+        assert_eq!(rep_messy_t1.site_counts, rep_clean.site_counts);
+        assert_eq!(rep_messy_t1.site_counts, rep_messy_t4.site_counts);
+        assert_eq!(rep_messy_t1.site_counts[p0.snp_idx as usize].depth(), 10);
+        assert_eq!(rep_messy_t1.site_counts[p1.snp_idx as usize].depth(), 10);
+        // Singleton's Mycoplasma read was still scanned!
+        assert_eq!(rep_messy_t1.microbial.mycoplasma_reads, 1);
+        assert_eq!(rep_messy_t4.microbial.mycoplasma_reads, 1);
+        let _ = panel;
+
+        // Bit-identical outputs at -t 1 vs -t 4
+        let p_t1 = write_fastq_qc_outputs(&dir.path().join("t1/s"), &rep_messy_t1, None).unwrap();
+        let p_t4 = write_fastq_qc_outputs(&dir.path().join("t4/s"), &rep_messy_t4, None).unwrap();
+        assert_eq!(
+            std::fs::read(&p_t1.qc_tsv).unwrap(),
+            std::fs::read(&p_t4.qc_tsv).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(&p_t1.fp_sites_tsv_gz).unwrap(),
+            std::fs::read(&p_t4.fp_sites_tsv_gz).unwrap()
+        );
     }
 }

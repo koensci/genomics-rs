@@ -7,20 +7,27 @@ All Rust source code in `genomics-qc` is licensed under the MIT License.
 See `../../LICENSE` in the repository root for the full license text.
 
 2. Embedded Built-In Cell-Line Fingerprinting Panel
-   (`data/builtin_depmap_grch38.fpdb.gz`) — CC BY 4.0
------------------------------------------------------
+   (`data/builtin_depmap_grch38.fpdb.gz`) — CC BY 4.0 / Public Domain
+---------------------------------------------------------------------
 `data/builtin_depmap_grch38.fpdb.gz` contains a compact GRCh38 cell-line
-authentication panel (180 fingerprinting SNPs across 1,042 human cancer cell
-lines) derived from:
+authentication panel (180 fingerprinting SNPs across 1,057 human cell lines:
+1,042 DepMap/CCLE cancer cell lines plus 15 canonical non-DepMap workhorse
+cell lines) derived from:
 
 - Broad Institute DepMap Public (`Model.csv` and public cell-line genotypes),
   licensed under Creative Commons Attribution 4.0 International (CC BY 4.0):
   https://depmap.org/portal/
   https://creativecommons.org/licenses/by/4.0/
 
-- SIB Swiss Institute of Bioinformatics Cellosaurus (cell-line synonyms and
-  donor/patient clustering metadata), licensed under Creative Commons
-  Attribution 4.0 International (CC BY 4.0):
+- 15 canonical non-DepMap workhorse cell lines (`HEK293T`, `HeLa`, `H9`,
+  `MCF10A`, `hTERT-RPE1`, `H1`, `HAP1`, `IMR-90`, `GM12878`, `BEAS-2B`,
+  `HUDEP-2`, `HaCaT`, `MRC-5`, `SUM159PT`, `WI-38`), genotyped from public
+  NCBI SRA / ENA sequencing data (Public Domain):
+  https://www.ncbi.nlm.nih.gov/sra
+
+- SIB Swiss Institute of Bioinformatics Cellosaurus (`CVCL_*` identifiers,
+  cell-line synonyms, and donor/patient clustering metadata), licensed under
+  Creative Commons Attribution 4.0 International (CC BY 4.0):
   https://www.cellosaurus.org/
   https://creativecommons.org/licenses/by/4.0/
 
