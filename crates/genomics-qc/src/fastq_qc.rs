@@ -2099,25 +2099,38 @@ mod tests {
             },
             20,
         );
-        // Narrow Trace bleed: 2,353 reads / 307 unique k-mers (0.07% breadth) out of 8.288M reads
+        // (a) 420 RPM / 0.67% breadth (2,930 / 437,440 unique k-mers) RNA bleed -> Trace, mouse_pct == 0.0
         let mut acc_trace = mouse_scanner.new_accum();
-        acc_trace.reads_scanned = 8_288_000;
-        acc_trace.microbial.taxon_reads[0] = 2_353;
-        for k in 0..307u32 {
+        acc_trace.reads_scanned = 10_000_000;
+        acc_trace.microbial.taxon_reads[0] = 4_200;
+        for k in 0..2_930u32 {
             acc_trace.microbial.taxon_unique_kmers[0].insert(k);
         }
         let rep_trace = mouse_scanner.finalize(acc_trace, &cfg, true);
         assert_eq!(rep_trace.mouse_pct, 0.0);
+        assert_eq!(rep_trace.microbial.cross_species_hits_summary, "None");
 
-        // Broad Contaminated mouse spike-in: 20,000 reads / 8,437 unique k-mers (1.93% breadth) out of 2M reads = 1.000%
+        // (b) 1,611 RPM / 22.7% breadth (99,300 unique k-mers) NovaSeq index-hop -> Low_Trace
+        let mut acc_hop = mouse_scanner.new_accum();
+        acc_hop.reads_scanned = 10_000_000;
+        acc_hop.microbial.taxon_reads[0] = 16_110;
+        for k in 0..99_300u32 {
+            acc_hop.microbial.taxon_unique_kmers[0].insert(k);
+        }
+        let rep_hop = mouse_scanner.finalize(acc_hop, &cfg, true);
+        assert_eq!(rep_hop.microbial.all_detected[0].status, "Low_Trace");
+        assert!((rep_hop.mouse_pct - 0.1611).abs() < 1e-6);
+
+        // (c) 5,500 RPM / 5.4% breadth (23,600 unique k-mers) real mouse ChIP-Rx / PDX -> Contaminated
         let mut acc_broad = mouse_scanner.new_accum();
-        acc_broad.reads_scanned = 2_000_000;
-        acc_broad.microbial.taxon_reads[0] = 20_000;
-        for k in 0..8_437u32 {
+        acc_broad.reads_scanned = 10_000_000;
+        acc_broad.microbial.taxon_reads[0] = 55_000;
+        for k in 0..23_600u32 {
             acc_broad.microbial.taxon_unique_kmers[0].insert(k);
         }
         let rep_broad = mouse_scanner.finalize(acc_broad, &cfg, true);
-        assert!((rep_broad.mouse_pct - 1.0).abs() < 1e-6);
+        assert_eq!(rep_broad.microbial.all_detected[0].status, "Contaminated");
+        assert!((rep_broad.mouse_pct - 0.55).abs() < 1e-6);
     }
 
     #[test]

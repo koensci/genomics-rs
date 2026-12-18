@@ -1194,8 +1194,9 @@ pub fn for_each_sampled_canonical_kmer(
     }
 }
 
-/// Complexity filter for canonical 2-bit k-mers (`15..=25`) rejecting poly-A/T tails,
-/// homopolymers (`>= 8 bp`), and low-complexity repeats while retaining AT-rich microbial CDS.
+/// Complexity filter for canonical 2-bit k-mers (`15..=25`) rejecting poly-A/T/G/C tails,
+/// homopolymers (`>= 7 bp`), low-diversity (`<= 2` bases), and pure/near-pure dinucleotide
+/// repeats while retaining AT-rich microbial CDS.
 #[inline]
 pub fn is_informative_kmer(kmer: u64, k: usize) -> bool {
     if !(15..=25).contains(&k) {
@@ -1205,6 +1206,8 @@ pub fn is_informative_kmer(kmer: u64, k: usize) -> bool {
     let mut max_run = 0u32;
     let mut cur_run = 0u32;
     let mut prev_b = 4u8;
+    let mut prev2_b = 4u8;
+    let mut period2_matches = 0u32;
     let mut trimer_mask = 0u64;
     for i in 0..k {
         let b = ((kmer >> (2 * i)) & 0x03) as u8;
@@ -1212,9 +1215,13 @@ pub fn is_informative_kmer(kmer: u64, k: usize) -> bool {
         if b == prev_b {
             cur_run += 1;
         } else {
-            prev_b = b;
             cur_run = 1;
         }
+        if i >= 2 && b == prev2_b {
+            period2_matches += 1;
+        }
+        prev2_b = prev_b;
+        prev_b = b;
         if cur_run > max_run {
             max_run = cur_run;
         }
@@ -1222,7 +1229,7 @@ pub fn is_informative_kmer(kmer: u64, k: usize) -> bool {
             trimer_mask |= 1u64 << (((kmer >> (2 * i)) & 0x3F) as u32);
         }
     }
-    if max_run >= 8 {
+    if max_run >= 7 || period2_matches >= ((k * 3) / 4) as u32 {
         return false;
     }
     let max_single = ((k * 3) / 5) as u32;
@@ -1476,5 +1483,26 @@ mod tests {
         let mut out_slice = vec![0u8; 95];
         unpack_2bit_into(&packed_bytes, 7, &mut out_slice);
         assert_eq!(&out_slice[..], &clean[7..102]);
+    }
+
+    #[test]
+    fn test_is_informative_kmer_homopolymer_and_dinuc_guards() {
+        let enc = |s: &[u8]| -> u64 {
+            let mut v = 0u64;
+            for &b in s {
+                v = (v << 2) | (ASCII_TO_2BIT[b as usize] as u64);
+            }
+            v
+        };
+        // 7-bp homopolymer runs (A/T/G/C) MUST be rejected
+        assert!(!is_informative_kmer(enc(b"CGTACGTAAAAAAACGTTAGCTAAC"), 25));
+        assert!(!is_informative_kmer(enc(b"CGTACGTGGGGGGGCGTTAGCTAAC"), 25));
+        // 6-bp run inside complex sequence is allowed (needed for poly(A) junction test too)
+        assert!(is_informative_kmer(enc(b"CGTACGTCAAAAAACGTTAGCTAAC"), 25));
+        // 2-base and pure/near-pure dinucleotide repeats MUST be rejected
+        assert!(!is_informative_kmer(enc(b"ACACACACACACACACACACACACA"), 25));
+        assert!(!is_informative_kmer(enc(b"ACACACACACACACACACACGCTAG"), 25));
+        // Genuine complex / AT-rich CDS 25-mer MUST be retained
+        assert!(is_informative_kmer(enc(b"ATGAATCGTTAGGCTACCTGAAATC"), 25));
     }
 }

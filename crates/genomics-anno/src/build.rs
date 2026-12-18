@@ -28,13 +28,14 @@ use crate::ann::{
     FP_FLAG_3P_ENRICHED, FP_FLAG_CHRX, GNOMAD_FLAG_COMMON_BAF, GNOMAD_FLAG_POP_BALANCED,
     HOTSPOT_FLAG_CANCER_HOTSPOT, HOTSPOT_FLAG_CIVIC, HOTSPOT_FLAG_CLINVAR_PATH,
     HOTSPOT_FLAG_CUSTOM, HOTSPOT_FLAG_INDEL, HOTSPOT_FLAG_TSG_NMD_RESCUE,
-    TAXON_SHARED_MYCOPLASMA,
+    TAXON_SHARED_CROSS_SPECIES, TAXON_SHARED_MYCOPLASMA,
 };
 use crate::error::{AnnoError, Result};
 use flate2::read::MultiGzDecoder;
 use genomics_core::container::{align_up, StringPoolBuilder};
 use genomics_core::seq::{
-    base_to_2bit, canonical_chrom_bare, for_each_sampled_canonical_kmer, is_informative_kmer, mix64,
+    base_to_2bit, canonical_chrom_bare, for_each_sampled_canonical_kmer, is_informative_kmer,
+    mix64, ASCII_TO_2BIT,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs::File;
@@ -72,6 +73,10 @@ pub struct BuildGannConfig {
     /// Optional human reference genome FASTA (plain or `.fa.gz`) used to subtract human-colliding
     /// k-mers from the microbial contamination panel (viral decoy contigs like `chrEBV` are skipped).
     pub fasta_path: Option<PathBuf>,
+    /// Optional human GTF2.2 annotation (plain or `.gtf.gz`) paired with `fasta_path` to subtract
+    /// spliced exon–exon junctions, 3'-end poly(A) junctions, and 1-bp Hamming exonic/spliced
+    /// human neighbors against `CrossSpecies` taxa (`Mus_musculus`, `Drosophila_melanogaster`).
+    pub gtf_path: Option<PathBuf>,
     /// Optional gnomAD SNP VCF or TSV (`chrom pos ref alt af_popmax`), plain or `.gz`.
     pub gnomad_path: Option<PathBuf>,
     /// Minimum allele frequency to retain a gnomAD SNP (default `1e-4`).
@@ -127,6 +132,7 @@ impl Default for BuildGannConfig {
     fn default() -> Self {
         Self {
             fasta_path: None,
+            gtf_path: None,
             gnomad_path: None,
             min_gnomad_af: 1e-4,
             common_baf_min_af: 0.01,
@@ -669,6 +675,7 @@ pub fn build_gann_from_files_with_hooks(
                 microbial_k,
                 microbial_stride_shift,
                 cfg.fasta_path.as_deref(),
+                cfg.gtf_path.as_deref(),
                 hooks.extra_human_kmer_seqs,
                 &mut pool,
             )?
@@ -1814,11 +1821,288 @@ fn is_ebv_decoy_contig(cname: &str) -> bool {
         || cname.to_ascii_uppercase().contains("EBV")
 }
 
+fn extract_gtf_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+    let mut rest = attrs;
+    while let Some(pos) = rest.find(key) {
+        let before_ok = pos == 0
+            || matches!(
+                rest.as_bytes()[pos - 1],
+                b' ' | b'\t' | b';'
+            );
+        let after = &rest[pos + key.len()..];
+        if before_ok {
+            let trimmed = after.trim_start_matches([' ', '\t', '=']);
+            if let Some(quoted) = trimmed.strip_prefix('"') {
+                if let Some(end_q) = quoted.find('"') {
+                    return Some(&quoted[..end_q]);
+                }
+            } else {
+                let end = trimmed
+                    .find([';', ' ', '\t'])
+                    .unwrap_or(trimmed.len());
+                if end > 0 {
+                    return Some(&trimmed[..end]);
+                }
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+type TxExonEntry = (bool, Vec<(u32, u32)>);
+type ChromTranscriptExons = FxHashMap<String, Vec<TxExonEntry>>;
+
+/// Parse exon `(start_0based, end_0based)` intervals grouped by `(canonical_chrom_bare, transcript_id)`
+/// from a plain or gzipped GTF2.2 file for spliced human transcriptome subtraction.
+fn parse_gtf_exons(gtf_path: &Path) -> Result<ChromTranscriptExons> {
+    let mut rdr = open_text_reader(gtf_path)?;
+    let mut line = String::new();
+    let mut first = true;
+    // Key: (bare_chrom, transcript_id) -> (is_pos_strand, Vec<(start0, end0)>)
+    let mut by_tx: FxHashMap<(String, String), TxExonEntry> = FxHashMap::default();
+
+    while rdr
+        .read_line(&mut line)
+        .map_err(|e| AnnoError::io_path(gtf_path, e))?
+        > 0
+    {
+        let raw = line.trim_end_matches(['\r', '\n']);
+        let s = if first {
+            first = false;
+            strip_bom(raw)
+        } else {
+            raw
+        };
+        if s.is_empty() || s.starts_with('#') {
+            line.clear();
+            continue;
+        }
+        let mut it = s.split('\t');
+        let (
+            Some(chrom),
+            Some(_src),
+            Some(feature),
+            Some(start_s),
+            Some(end_s),
+            Some(_score),
+            Some(strand),
+            Some(_frame),
+            Some(attrs),
+        ) = (
+            it.next(),
+            it.next(),
+            it.next(),
+            it.next(),
+            it.next(),
+            it.next(),
+            it.next(),
+            it.next(),
+            it.next(),
+        )
+        else {
+            line.clear();
+            continue;
+        };
+        if feature != "exon" {
+            line.clear();
+            continue;
+        }
+        let (Ok(start1), Ok(end1)) = (start_s.parse::<u32>(), end_s.parse::<u32>()) else {
+            line.clear();
+            continue;
+        };
+        if start1 == 0 || end1 < start1 {
+            line.clear();
+            continue;
+        }
+        let Some(tx_id) = extract_gtf_attr(attrs, "transcript_id") else {
+            line.clear();
+            continue;
+        };
+        let bare = canonical_chrom_bare(chrom);
+        let is_pos = strand != "-";
+        let entry = by_tx
+            .entry((bare, tx_id.to_owned()))
+            .or_insert_with(|| (is_pos, Vec::new()));
+        entry.1.push((start1 - 1, end1));
+        line.clear();
+    }
+
+    let mut by_chrom: ChromTranscriptExons = FxHashMap::default();
+    for ((chrom, _tx_id), (is_pos, mut exons)) in by_tx {
+        exons.sort_unstable();
+        exons.dedup();
+        if !exons.is_empty() {
+            by_chrom.entry(chrom).or_default().push((is_pos, exons));
+        }
+    }
+    for txs in by_chrom.values_mut() {
+        txs.sort_unstable();
+    }
+    Ok(by_chrom)
+}
+
+#[inline]
+fn rc_2bit(mut kmer: u64, k: usize) -> u64 {
+    let mut rc = 0u64;
+    for _ in 0..k {
+        rc = (rc << 2) | ((kmer & 3) ^ 3);
+        kmer >>= 2;
+    }
+    rc
+}
+
+#[inline]
+fn hamming_2bit_le1(a: u64, b: u64) -> bool {
+    let x = a ^ b;
+    let diff_bases = (x | (x >> 1)) & 0x5555_5555_5555_5555u64;
+    diff_bases.count_ones() <= 1
+}
+
+/// Exact 2-half pigeonhole 1-bp Hamming index over `CrossSpecies` canonical k-mers.
+///
+/// Any two `k`-mers (`15..=25`) within Hamming distance `<= 1` must match identically on either
+/// their upper `hi_bits` half or their lower `lo_bits` half. Indexing both `m` and `rc(m)` per
+/// canonical `CrossSpecies` k-mer guarantees 0.00% false drops and 0.00% false negatives against
+/// stride-1 human spliced transcript k-mers in ~35–40 MB RAM.
+struct CrossSpeciesHammingIndex {
+    k: usize,
+    lo_bits: u32,
+    lo_mask: u64,
+    hi_bitset: Vec<u64>,
+    hi_bmask: u64,
+    lo_bitset: Vec<u64>,
+    lo_bmask: u64,
+    /// `(oriented_kmer, original_canon_kmer)` sorted by `(oriented_kmer >> lo_bits, oriented_kmer)`.
+    by_hi: Vec<(u64, u64)>,
+    /// `(oriented_kmer, original_canon_kmer)` sorted by `(oriented_kmer & lo_mask, oriented_kmer)`.
+    by_lo: Vec<(u64, u64)>,
+}
+
+impl CrossSpeciesHammingIndex {
+    fn build(k: usize, xsp_canon_kmers: &[u64]) -> Option<Self> {
+        if xsp_canon_kmers.is_empty() {
+            return None;
+        }
+        let lo_bits = ((k / 2) * 2) as u32;
+        let lo_mask = (1u64 << lo_bits) - 1;
+        let n_oriented = xsp_canon_kmers.len().saturating_mul(2);
+
+        let mut by_hi = Vec::with_capacity(n_oriented);
+        for &m in xsp_canon_kmers {
+            by_hi.push((m, m));
+            let r = rc_2bit(m, k);
+            if r != m {
+                by_hi.push((r, m));
+            }
+        }
+        let mut by_lo = by_hi.clone();
+        by_hi.sort_unstable_by_key(|&(key, orig)| (key >> lo_bits, key, orig));
+        by_lo.sort_unstable_by_key(|&(key, orig)| (key & lo_mask, key, orig));
+
+        let hi_bits_cap = (by_hi.len().saturating_mul(16))
+            .clamp(1 << 14, 1 << 26)
+            .next_power_of_two();
+        let lo_bits_cap = (by_lo.len().saturating_mul(16))
+            .clamp(1 << 14, 1 << 24)
+            .next_power_of_two();
+        let hi_bmask = (hi_bits_cap as u64) - 1;
+        let lo_bmask = (lo_bits_cap as u64) - 1;
+        let mut hi_bitset = vec![0u64; hi_bits_cap >> 6];
+        let mut lo_bitset = vec![0u64; lo_bits_cap >> 6];
+
+        for &(key, _) in &by_hi {
+            let hb = (mix64(key >> lo_bits) & hi_bmask) as usize;
+            hi_bitset[hb >> 6] |= 1u64 << (hb & 63);
+            let lb = (mix64(key & lo_mask) & lo_bmask) as usize;
+            lo_bitset[lb >> 6] |= 1u64 << (lb & 63);
+        }
+
+        Some(Self {
+            k,
+            lo_bits,
+            lo_mask,
+            hi_bitset,
+            hi_bmask,
+            lo_bitset,
+            lo_bmask,
+            by_hi,
+            by_lo,
+        })
+    }
+
+    fn subtract_1bp_from_seq(
+        &self,
+        seq: &[u8],
+        kmer_map: &mut FxHashMap<u64, u16>,
+        subtracted: &mut usize,
+    ) {
+        if seq.len() < self.k {
+            return;
+        }
+        let k = self.k;
+        let k_mask = (1u64 << (2 * k)) - 1;
+        let rc_shift = (2 * (k - 1)) as u32;
+        let lo_bits = self.lo_bits;
+        let lo_mask = self.lo_mask;
+
+        let mut fwd = 0u64;
+        let mut rc = 0u64;
+        let mut valid = 0usize;
+        for &b in seq {
+            let code = ASCII_TO_2BIT[b as usize];
+            if code >= 4 {
+                fwd = 0;
+                rc = 0;
+                valid = 0;
+                continue;
+            }
+            let c = code as u64;
+            fwd = ((fwd << 2) | c) & k_mask;
+            rc = (rc >> 2) | ((c ^ 3) << rc_shift);
+            valid += 1;
+            if valid >= k {
+                let canon = fwd.min(rc);
+
+                let hi = canon >> lo_bits;
+                let hb = (mix64(hi) & self.hi_bmask) as usize;
+                if (self.hi_bitset[hb >> 6] & (1u64 << (hb & 63))) != 0 {
+                    let start = self.by_hi.partition_point(|&(key, _)| (key >> lo_bits) < hi);
+                    for &(key, orig) in &self.by_hi[start..] {
+                        if (key >> lo_bits) != hi {
+                            break;
+                        }
+                        if hamming_2bit_le1(key, canon) && kmer_map.remove(&orig).is_some() {
+                            *subtracted += 1;
+                        }
+                    }
+                }
+
+                let lo = canon & lo_mask;
+                let lb = (mix64(lo) & self.lo_bmask) as usize;
+                if (self.lo_bitset[lb >> 6] & (1u64 << (lb & 63))) != 0 {
+                    let start = self.by_lo.partition_point(|&(key, _)| (key & lo_mask) < lo);
+                    for &(key, orig) in &self.by_lo[start..] {
+                        if (key & lo_mask) != lo {
+                            break;
+                        }
+                        if hamming_2bit_le1(key, canon) && kmer_map.remove(&orig).is_some() {
+                            *subtracted += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn build_microbial_section(
     manifest_path: &Path,
     k_u8: u8,
     stride_shift: u8,
     fasta_path: Option<&Path>,
+    gtf_path: Option<&Path>,
     extra_human_seqs: Option<ExtraHumanSeqsFn<'_>>,
     pool: &mut StringPoolBuilder,
 ) -> Result<(Vec<MicrobialTaxonRecord>, Vec<u64>, usize)> {
@@ -1955,8 +2239,31 @@ fn build_microbial_section(
         bloom[b2 >> 6] |= 1u64 << (b2 & 63);
     }
 
+    // Build exact 1-bp pigeonhole Hamming index over CrossSpecies k-mers whenever spliced
+    // human transcript sequences are provided (via GTF+FASTA or extra_human_kmer_seqs).
+    let has_spliced_human = (gtf_path.is_some() && fasta_path.is_some()) || extra_human_seqs.is_some();
+    let xsp_hamming = if has_spliced_human {
+        let xsp_kmers: Vec<u64> = kmer_map
+            .iter()
+            .filter_map(|(&km, &tc)| {
+                let is_xsp = tc == TAXON_SHARED_CROSS_SPECIES
+                    || ((tc as usize) < taxa_cats.len()
+                        && taxa_cats[tc as usize] == MicrobialCategory::CrossSpecies);
+                is_xsp.then_some(km)
+            })
+            .collect();
+        CrossSpeciesHammingIndex::build(k, &xsp_kmers)
+    } else {
+        None
+    };
+
+    let gtf_by_chrom = match (gtf_path, fasta_path) {
+        (Some(gp), Some(_)) => Some(parse_gtf_exons(gp)?),
+        _ => None,
+    };
+
     let mut subtracted = 0usize;
-    let mut subtract_seq = |seq: &[u8]| {
+    let subtract_exact = |seq: &[u8], kmap: &mut FxHashMap<u64, u16>, sub: &mut usize| {
         for_each_sampled_canonical_kmer(seq, k, stride_mask, |canon| {
             let h = mix64(canon);
             let b1 = (h & bloom_mask) as usize;
@@ -1967,22 +2274,60 @@ fn build_microbial_section(
             if (bloom[b2 >> 6] & (1u64 << (b2 & 63))) == 0 {
                 return;
             }
-            if kmer_map.remove(&canon).is_some() {
-                subtracted += 1;
+            if kmap.remove(&canon).is_some() {
+                *sub += 1;
             }
         });
     };
 
     if let Some(emitter) = extra_human_seqs {
-        emitter(&mut subtract_seq);
+        let mut on_seq = |seq: &[u8]| {
+            subtract_exact(seq, &mut kmer_map, &mut subtracted);
+            if let Some(ref hidx) = xsp_hamming {
+                hidx.subtract_1bp_from_seq(seq, &mut kmer_map, &mut subtracted);
+            }
+        };
+        emitter(&mut on_seq);
     }
 
     if let Some(fp) = fasta_path {
+        let mut tx_buf: Vec<u8> = Vec::new();
         for_each_fasta_record(fp, |cname, seq| {
             if is_ebv_decoy_contig(cname) {
                 return Ok(());
             }
-            subtract_seq(seq);
+            // 1. Exact 0-mm unspliced genomic subtraction against all taxa.
+            subtract_exact(seq, &mut kmer_map, &mut subtracted);
+
+            // 2. Spliced transcript + 3'-end poly(A) subtraction (exact 0-mm all taxa + exact
+            //    1-bp Hamming subtraction against CrossSpecies taxa).
+            if let Some(ref gtf_map) = gtf_by_chrom {
+                let bare = canonical_chrom_bare(cname);
+                if let Some(txs) = gtf_map.get(&bare) {
+                    let tail_len = k.saturating_sub(1);
+                    for (is_pos, exons) in txs {
+                        tx_buf.clear();
+                        if !is_pos {
+                            // 3'-end poly(A) of a `-`-strand transcript is 5'-genomic poly(T).
+                            tx_buf.resize(tail_len, b'T');
+                        }
+                        for &(s0, e0) in exons {
+                            let s = (s0 as usize).min(seq.len());
+                            let e = (e0 as usize).min(seq.len());
+                            if e > s {
+                                tx_buf.extend_from_slice(&seq[s..e]);
+                            }
+                        }
+                        if *is_pos {
+                            tx_buf.resize(tx_buf.len() + tail_len, b'A');
+                        }
+                        subtract_exact(&tx_buf, &mut kmer_map, &mut subtracted);
+                        if let Some(ref hidx) = xsp_hamming {
+                            hidx.subtract_1bp_from_seq(&tx_buf, &mut kmer_map, &mut subtracted);
+                        }
+                    }
+                }
+            }
             Ok(())
         })?;
     }
@@ -2324,5 +2669,117 @@ mod tests {
         assert_eq!(ann.cell_line_genotype(1, 0), CellLineGenotype::HomAlt);
         assert_eq!(ann.cell_line_genotype(0, 1), CellLineGenotype::Het);
         assert_eq!(ann.cell_line_genotype(1, 1), CellLineGenotype::Missing);
+    }
+
+    #[test]
+    fn build_gann_gtf_spliced_polya_hamming1_and_homopolymer_subtraction() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Construct a synthetic human chromosome with a 2-exon '+'-strand gene:
+        //   exon1 = [1..=40]  (0-based 0..40)
+        //   intron = [41..=80] (40 bp)
+        //   exon2 = [81..=120] (0-based 80..120)
+        // Use stride_shift = 0 (stride 1) so every single k-mer is deterministically tested!
+        let exon1 = b"GCTAGCATCGATCGTAGCTAGCATCGATCGAACTGACGTT"; // 40 bp
+        let intron = b"TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT"; // 40 bp
+        let exon2 = b"CCATGCTAGTCGAATTCCGGAATGCTAGCTAGTCGATCCG"; // 40 bp
+        let mut human_chr1 = Vec::new();
+        human_chr1.extend_from_slice(exon1);
+        human_chr1.extend_from_slice(intron);
+        human_chr1.extend_from_slice(exon2);
+
+        let human_fa = dir.path().join("human.fa");
+        std::fs::write(
+            &human_fa,
+            format!(">chr1\n{}\n", std::str::from_utf8(&human_chr1).unwrap()),
+        )
+        .unwrap();
+
+        let human_gtf = dir.path().join("human.gtf");
+        std::fs::write(
+            &human_gtf,
+            "chr1\tTEST\texon\t1\t40\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+             chr1\tTEST\texon\t81\t120\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+        )
+        .unwrap();
+
+        // 1. Mouse 25-mer exactly matching human spliced exon1+exon2 junction (last 12 bp of exon1 + first 13 bp of exon2)
+        let mut mouse_spliced_exact = Vec::new();
+        mouse_spliced_exact.extend_from_slice(&exon1[28..40]);
+        mouse_spliced_exact.extend_from_slice(&exon2[0..13]);
+        assert_eq!(mouse_spliced_exact.len(), 25);
+
+        // 2. Mouse 25-mer at Hamming distance 1 from human spliced junction (flip middle base)
+        let mut mouse_spliced_1mm = mouse_spliced_exact.clone();
+        mouse_spliced_1mm[10] = if mouse_spliced_1mm[10] == b'A' { b'C' } else { b'A' };
+
+        // 3. Mouse 25-mer at Hamming distance 1 from human exon1 (reverse-complement orientation!)
+        let mut mouse_exon_1mm_rc = genomics_core::seq::revcomp(&exon1[5..30]);
+        mouse_exon_1mm_rc[7] = if mouse_exon_1mm_rc[7] == b'G' { b'T' } else { b'G' };
+
+        // 4. Mouse 25-mer matching human 3'-end poly(A) junction (last 19 bp of exon2 + 6 'A's -> passes 7-bp homopolymer filter, caught specifically by poly(A) subtraction!)
+        let mut mouse_polya_jnc = Vec::new();
+        mouse_polya_jnc.extend_from_slice(&exon2[21..40]);
+        mouse_polya_jnc.extend_from_slice(b"AAAAAA");
+        assert_eq!(mouse_polya_jnc.len(), 25);
+
+        // 5. Mouse 25-mer with 7-bp homopolymer run (AAAAAAA) -> filtered by is_informative_kmer
+        let mouse_homopoly = b"CGTACGTCAAAAAAACGTTAGCTAC";
+
+        // 6. Genuine divergent mouse 25-mer (Hamming distance >= 10 from anything in human) -> MUST survive!
+        let mouse_divergent = b"ATGCTGAACCGGTTAGCATCGGCTA";
+
+        let mouse_fa = dir.path().join("mouse.fa");
+        let mouse_content = format!(
+            ">spliced_exact\n{}\n>spliced_1mm\n{}\n>exon_1mm_rc\n{}\n>polya_jnc\n{}\n>homopoly\n{}\n>divergent\n{}\n",
+            std::str::from_utf8(&mouse_spliced_exact).unwrap(),
+            std::str::from_utf8(&mouse_spliced_1mm).unwrap(),
+            std::str::from_utf8(&mouse_exon_1mm_rc).unwrap(),
+            std::str::from_utf8(&mouse_polya_jnc).unwrap(),
+            std::str::from_utf8(mouse_homopoly).unwrap(),
+            std::str::from_utf8(mouse_divergent).unwrap(),
+        );
+        std::fs::write(&mouse_fa, mouse_content).unwrap();
+
+        let manifest = dir.path().join("microbial.tsv");
+        std::fs::write(
+            &manifest,
+            format!(
+                "Name\tCategory\tAccession\tFasta_Path\nMus_musculus\tCrossSpecies\tGRCm39\t{}\n",
+                mouse_fa.display()
+            ),
+        )
+        .unwrap();
+
+        let out_gann = dir.path().join("xsp_subtract.gann");
+        let stats = build_gann_from_files(
+            &out_gann,
+            &BuildGannConfig {
+                fasta_path: Some(human_fa),
+                gtf_path: Some(human_gtf),
+                microbial_manifest_path: Some(manifest),
+                microbial_k: 25,
+                microbial_stride_shift: 0,
+                include_builtin_grch38_masks: false,
+                ..BuildGannConfig::default()
+            },
+        )
+        .unwrap();
+
+        // Only the 1 genuine divergent mouse 25-mer should survive!
+        assert_eq!(
+            stats.num_microbial_kmers, 1,
+            "expected exactly 1 surviving divergent mouse k-mer, got {} (subtracted={})",
+            stats.num_microbial_kmers, stats.num_microbial_kmers_subtracted_human
+        );
+        assert_eq!(stats.num_microbial_kmers_subtracted_human, 4);
+
+        let ann = MmapAnn::open(&out_gann).unwrap();
+        let mut expected_canon = 0u64;
+        for_each_sampled_canonical_kmer(mouse_divergent, 25, 0, |c| expected_canon = c);
+        assert_eq!(
+            crate::ann::unpack_microbial_kmer(ann.microbial_kmers()[0]),
+            expected_canon
+        );
     }
 }

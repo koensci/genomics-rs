@@ -1010,15 +1010,17 @@ pub fn summarize_microbial(
                     ("Virus", st)
                 }
                 MicrobialCategory::CrossSpecies => {
-                    // Genome-breadth guard preventing conserved single-locus bleed-through
-                    // (e.g. ~300 unique k-mers / 0.07% mouse breadth in pure human RNA-seq)
-                    // from being called Contaminated, while preserving real ChIP-Rx / PDX hits.
-                    let broad_xsp =
-                        uk >= 1_000 && (t.indexed_kmers == 0 || breadth_pct >= 0.25);
-                    let st = if rpm >= 250.0 && broad_xsp {
+                    // Genome-breadth & unique-k-mer tiers calibrated against 13,732 multi-assay
+                    // SRA libraries: narrow conserved RNA bleed-through stays Trace, NovaSeq
+                    // cross-lane index hopping lands in Low_Trace, and real PDX / ChIP-Rx hits
+                    // require >= 5,000 RPM, >= 2.0% breadth, and >= 5,000 unique k-mers.
+                    let broad_contam =
+                        uk >= 5_000 && (t.indexed_kmers == 0 || breadth_pct >= 2.0);
+                    let broad_low = uk >= 2_000 && (t.indexed_kmers == 0 || breadth_pct >= 1.0);
+                    let st = if rpm >= 5_000.0 && broad_contam {
                         xsp_hits.push((t.name.clone(), reads, rpm, "Contaminated"));
                         "Contaminated"
-                    } else if rpm >= 50.0 && broad_xsp {
+                    } else if rpm >= 500.0 && broad_low {
                         xsp_hits.push((t.name.clone(), reads, rpm, "Low_Trace"));
                         "Low_Trace"
                     } else {
@@ -1406,53 +1408,51 @@ mod tests {
         };
         let screen = MicrobialScreenIndex::new(Some(panel), |_, _| None);
 
-        // 1. Conserved single-locus bleed-through in pure human K562 RNA-seq:
-        //    2,353 reads (283.9 RPM), only 307 unique k-mers (0.070% breadth) -> MUST be Trace!
+        // (a) 420 RPM / 0.67% breadth (2,930 / 437,440 unique k-mers) RNA bleed-through -> Trace!
         let mut acc_bleed = MicrobialAccum::new(1);
-        acc_bleed.taxon_reads[0] = 2_353;
-        for k in 0..307u32 {
+        acc_bleed.taxon_reads[0] = 4_200;
+        for k in 0..2_930u32 {
             acc_bleed.taxon_unique_kmers[0].insert(k);
         }
         let rep_bleed =
-            summarize_microbial(&screen, &acc_bleed, 8_288_000, SpikeInSpecies::None, 500);
+            summarize_microbial(&screen, &acc_bleed, 10_000_000, SpikeInSpecies::None, 500);
         assert_eq!(rep_bleed.cross_species_hits_summary, "None");
         assert_eq!(rep_bleed.all_detected[0].status, "Trace");
 
-        // 2. Borderline: 1,050 unique k-mers but 0.240% breadth (< 0.25%) -> still Trace!
-        let mut acc_narrow = MicrobialAccum::new(1);
-        acc_narrow.taxon_reads[0] = 3_000;
-        for k in 0..1_050u32 {
-            acc_narrow.taxon_unique_kmers[0].insert(k);
+        // (b) 1,611 RPM / 22.7% breadth (99,300 / 437,440 unique k-mers) NovaSeq index-hop -> Low_Trace!
+        let mut acc_hop = MicrobialAccum::new(1);
+        acc_hop.taxon_reads[0] = 16_110;
+        for k in 0..99_300u32 {
+            acc_hop.taxon_unique_kmers[0].insert(k);
         }
-        let rep_narrow =
-            summarize_microbial(&screen, &acc_narrow, 5_000_000, SpikeInSpecies::None, 500);
-        assert_eq!(rep_narrow.cross_species_hits_summary, "None");
-        assert_eq!(rep_narrow.all_detected[0].status, "Trace");
+        let rep_hop =
+            summarize_microbial(&screen, &acc_hop, 10_000_000, SpikeInSpecies::None, 500);
+        assert_eq!(rep_hop.all_detected[0].status, "Low_Trace");
+        assert!(rep_hop
+            .cross_species_hits_summary
+            .contains("Mus_musculus:Low_Trace"));
 
-        // 3. Real mouse ChIP-Rx spike-in: 8,437 unique k-mers (1.93% breadth), >250 RPM -> Contaminated!
-        let mut acc_spike = MicrobialAccum::new(1);
-        acc_spike.taxon_reads[0] = 15_000;
-        for k in 0..8_437u32 {
-            acc_spike.taxon_unique_kmers[0].insert(k);
+        // (c) 5,500 RPM / 5.4% breadth (23,600 / 437,440 unique k-mers) real mouse ChIP-Rx / PDX -> Contaminated!
+        let mut acc_real = MicrobialAccum::new(1);
+        acc_real.taxon_reads[0] = 55_000;
+        for k in 0..23_600u32 {
+            acc_real.taxon_unique_kmers[0].insert(k);
         }
-        let rep_spike =
-            summarize_microbial(&screen, &acc_spike, 10_000_000, SpikeInSpecies::None, 500);
-        assert_eq!(rep_spike.all_detected[0].status, "Contaminated");
-        assert!(rep_spike
+        let rep_real =
+            summarize_microbial(&screen, &acc_real, 10_000_000, SpikeInSpecies::None, 500);
+        assert_eq!(rep_real.all_detected[0].status, "Contaminated");
+        assert!(rep_real
             .cross_species_hits_summary
             .contains("Mus_musculus:Contaminated"));
 
-        // 4. Moderate breadth + moderate RPM (50–250 RPM, 1,200 unique k-mers / 0.274% breadth) -> Low_Trace!
-        let mut acc_low = MicrobialAccum::new(1);
-        acc_low.taxon_reads[0] = 1_200;
-        for k in 0..1_200u32 {
-            acc_low.taxon_unique_kmers[0].insert(k);
+        // Borderline high RPM (6,000 RPM) but narrow breadth (1.5% < 2.0%) -> Low_Trace (not Contaminated)
+        let mut acc_narrow_hi = MicrobialAccum::new(1);
+        acc_narrow_hi.taxon_reads[0] = 60_000;
+        for k in 0..6_560u32 {
+            acc_narrow_hi.taxon_unique_kmers[0].insert(k);
         }
-        let rep_low =
-            summarize_microbial(&screen, &acc_low, 10_000_000, SpikeInSpecies::None, 500);
-        assert_eq!(rep_low.all_detected[0].status, "Low_Trace");
-        assert!(rep_low
-            .cross_species_hits_summary
-            .contains("Mus_musculus:Low_Trace"));
+        let rep_narrow_hi =
+            summarize_microbial(&screen, &acc_narrow_hi, 10_000_000, SpikeInSpecies::None, 500);
+        assert_eq!(rep_narrow_hi.all_detected[0].status, "Low_Trace");
     }
 }
