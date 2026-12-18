@@ -1223,7 +1223,55 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
                     return None;
                 }
 
-                // Gate (b): Reference-free contamination consistency — do not override a clean
+                // Gate (b): Leave-one-out single-site outlier guard + specific-line vs generic
+                // flowcell index-hopping likelihood-ratio test (`H1(A + alpha*B)` vs
+                // `H0(A + alpha*population_MAF)`). Prevents 1–2 somatic-drift / genotyping-error
+                // sites or 1–3% generic NovaSeq flowcell index-hopping from naming a spurious
+                // DepMap contaminant line while preserving full sensitivity on true >=5% mixtures.
+                let mut ll_generic = 0.0f64;
+                let mut max_single_gain = 0.0f64;
+                let mut max_generic_gain = 0.0f64;
+                for s in sites {
+                    let Some(da) = panel.cell_line_genotype(cl_a, s.fp_idx).dosage() else {
+                        continue;
+                    };
+                    let db = panel
+                        .cell_line_genotype(cl_b, s.fp_idx)
+                        .dosage()
+                        .unwrap_or(da);
+                    let raw_mix = (1.0 - best_a) * da + best_a * db;
+                    let af_mix =
+                        (raw_mix * (1.0 - eps) + (1.0 - raw_mix) * eps).clamp(eps, 1.0 - eps);
+                    let ll_m = robust_af_ll(s.k_alt, s.dp, af_mix, rho);
+
+                    let ll_s = robust_af_ll(s.k_alt, s.dp, da.clamp(eps, 1.0 - eps), rho);
+                    let s_gain = ll_m - ll_s;
+                    if s_gain > max_single_gain {
+                        max_single_gain = s_gain;
+                    }
+
+                    let maf = (panel.snp_maf(s.fp_idx) as f64).clamp(0.05, 0.50);
+                    let raw_gen = (1.0 - best_a) * da + best_a * maf;
+                    let af_gen =
+                        (raw_gen * (1.0 - eps) + (1.0 - raw_gen) * eps).clamp(eps, 1.0 - eps);
+                    let ll_g = robust_af_ll(s.k_alt, s.dp, af_gen, rho);
+                    ll_generic += ll_g;
+                    let g_gain = ll_m - ll_g;
+                    if g_gain > max_generic_gain {
+                        max_generic_gain = g_gain;
+                    }
+                }
+                let delta_bic_loo = 2.0 * ((best_ll - max_single_gain) - ref_single_ll) - bic_pen;
+                let two_llr_vs_generic = 2.0 * (best_ll - ll_generic);
+                let two_llr_vs_generic_loo = 2.0 * ((best_ll - max_generic_gain) - ll_generic);
+                if delta_bic_loo < (cfg.min_mixture_delta_bic * 0.75)
+                    || two_llr_vs_generic < 16.0
+                    || two_llr_vs_generic_loo < 12.0
+                {
+                    return None;
+                }
+
+                // Gate (c): Reference-free contamination consistency — do not override a clean
                 // ref-free contamination call (< 2% alpha) with a sub-4% minor mixture unless
                 // overwhelming multi-site support is present.
                 if ref_free_clean && best_a < 0.04 {
@@ -3769,5 +3817,104 @@ mod tests {
             assert_eq!(rep.top_matches[0].name, expected_name);
             assert_eq!(rep.top_matches[0].model_id, model_id);
         }
+
+        // Verify GIAB-verified chr11:61398269 G>C genotype on GM12878 is Het (1)
+        let gm_ci = (0..panel.num_cell_lines())
+            .find(|&i| panel.cell_line_info(i).model_id == "CVCL_7526")
+            .unwrap();
+        let chr11_si = (0..panel.num_snps())
+            .find(|&si| {
+                let (c, p) = panel.snp_chrom_pos(si);
+                canonical_chrom_bare(c) == "11" && p == 61_398_269
+            })
+            .unwrap();
+        assert_eq!(
+            panel.cell_line_genotype(gm_ci, chr11_si),
+            CellLineGenotype::Het
+        );
+    }
+
+    #[test]
+    fn test_generic_flowcell_index_hopping_and_single_site_drift_not_cross_contaminated() {
+        let panel = builtin_depmap_panel();
+        let n_snps = panel.num_snps();
+        let gm_ci = (0..panel.num_cell_lines())
+            .find(|&i| panel.cell_line_info(i).model_id == "CVCL_7526")
+            .expect("GM12878 in built-in panel");
+        let k562_ci = (0..panel.num_cell_lines())
+            .find(|&i| panel.cell_line_info(i).name == "K-562")
+            .expect("K-562 in built-in panel");
+
+        let rna_cfg = FingerprintConfig::for_profile(AssayProfile::RnaSeq);
+        let mut rng = 0x5EED_FACE_CAFE_2026u64;
+
+        // 1. Pure GM12878 at both 40x (Langur 10M) and 133x (Loris 32M) with 2.5% generic
+        //    population-MAF flowcell index-hopping PLUS 1 single-site opposite-allele drift
+        //    outlier (13/14) MUST remain ConfirmedMatch (never spurious CrossContaminated).
+        for &(label, dp_val) in &[("GM12878_40x_hop", 40u32), ("GM12878_133x_hop", 133u32)] {
+            let mut injected_outlier = false;
+            let counts: Vec<SiteCounts> = (0..n_snps)
+                .map(|si| {
+                    let Some(da) = panel.cell_line_genotype(gm_ci, si).dosage() else {
+                        return SiteCounts::default();
+                    };
+                    if !injected_outlier && da == 0.0 {
+                        injected_outlier = true;
+                        return SiteCounts {
+                            ref_fwd: 1,
+                            ref_rev: 0,
+                            alt_fwd: 7,
+                            alt_rev: 6,
+                        };
+                    }
+                    let maf = (panel.snp_maf(si) as f64).clamp(0.05, 0.50);
+                    let hop = 0.025;
+                    let p_alt = ((1.0 - hop) * da + hop * maf) * 0.998 + 0.001;
+                    let alt = sim_binom(dp_val, p_alt, &mut rng);
+                    let r = dp_val - alt;
+                    SiteCounts {
+                        ref_fwd: r / 2,
+                        ref_rev: r - r / 2,
+                        alt_fwd: alt / 2,
+                        alt_rev: alt - alt / 2,
+                    }
+                })
+                .collect();
+            let rep = authenticate_sample(panel, &counts, &rna_cfg, None);
+            assert_eq!(
+                rep.status,
+                FingerprintStatus::ConfirmedMatch,
+                "{label}: expected ConfirmedMatch under 2.5% generic index-hopping + 1-site outlier, got {:?} (mix={:?})",
+                rep.status,
+                rep.mixture
+            );
+            assert_eq!(rep.top_matches[0].name, "GM12878");
+            assert!(rep.mixture.is_none());
+        }
+
+        // 2. Genuine GM12878 + 5% K-562 RNA mixture at 20x depth MUST still trigger CrossContaminated!
+        let mix_counts: Vec<SiteCounts> = (0..n_snps)
+            .map(|si| {
+                let Some(da) = panel.cell_line_genotype(gm_ci, si).dosage() else {
+                    return SiteCounts::default();
+                };
+                let db = panel.cell_line_genotype(k562_ci, si).dosage().unwrap_or(da);
+                let p_alt = (0.95 * da + 0.05 * db) * 0.998 + 0.001;
+                let dp = 20u32;
+                let alt = sim_binom(dp, p_alt, &mut rng);
+                let r = dp - alt;
+                SiteCounts {
+                    ref_fwd: r / 2,
+                    ref_rev: r - r / 2,
+                    alt_fwd: alt / 2,
+                    alt_rev: alt - alt / 2,
+                }
+            })
+            .collect();
+        let rep_mix = authenticate_sample(panel, &mix_counts, &rna_cfg, None);
+        assert_eq!(rep_mix.status, FingerprintStatus::CrossContaminated);
+        let mix = rep_mix.mixture.expect("expected 5% GM12878+K-562 mixture call");
+        assert_eq!(mix.primary_name, "GM12878");
+        assert_eq!(mix.contaminant_name, "K-562");
     }
 }

@@ -20,6 +20,7 @@
 //! 11. `SpliceFlanks` ([`SpliceFlankRecord`])
 //! 12. `MicrobialTaxa` ([`MicrobialTaxonRecord`])
 //! 13. `MicrobialKmers` (`u64` sorted packed `(canon_kmer << 14) | taxon_code`)
+//! 14. `GnomadIndels` ([`GnomadIndelRecord`], optional additive 14th section; absent in 13-section `.gann v1`)
 //!
 //! # Reconciled On-Disk Differences Between Legacy `.lann v1` and `.sann v1`
 //! 1. **Header size & CRC32 scope:**
@@ -80,6 +81,8 @@ pub const GANN_FLAG_HAS_MICROBIAL: u32 = 1 << 3;
 pub const GANN_FLAG_HAS_PON: u32 = 1 << 4;
 /// Canonical `.gann v1` (`GENANN01`) header flag: `RediSites` section is populated.
 pub const GANN_FLAG_HAS_REDI_SITES: u32 = 1 << 5;
+/// Canonical `.gann v1` (`GENANN01`) header flag: `GnomadIndels` section (`tag = 14`) is populated.
+pub const GANN_FLAG_HAS_GNOMAD_INDELS: u32 = 1 << 6;
 
 /// `LORISAN1`-specific header flag: `SpliceFlanks` section is populated.
 pub const LANN_FLAG_HAS_SPLICE_FLANKS: u32 = 1 << 2;
@@ -205,7 +208,7 @@ impl AnnDbKind {
     }
 }
 
-/// Section tags for canonical `.gann v1` (`GENANN01`, 13 optional sections).
+/// Section tags for canonical `.gann v1` (`GENANN01`, 13 base sections + optional 14th `GnomadIndels`).
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum GannSectionTag {
@@ -222,13 +225,16 @@ pub enum GannSectionTag {
     SpliceFlanks = 11,
     MicrobialTaxa = 12,
     MicrobialKmers = 13,
+    GnomadIndels = 14,
 }
 
 impl GannSectionTag {
-    /// Total number of sections in every `.gann v1` container.
-    pub const COUNT: usize = 13;
+    /// Section count for original 13-section `.gann v1` containers (without `GnomadIndels`).
+    pub const LEGACY_13_COUNT: usize = 13;
+    /// Maximum section count in `.gann v1` containers (including optional `GnomadIndels` tag `14`).
+    pub const COUNT: usize = 14;
 
-    /// Decode a `.gann v1` section tag (`1..=13`).
+    /// Decode a `.gann v1` section tag (`1..=14`).
     pub const fn from_u32(v: u32) -> Option<Self> {
         match v {
             1 => Some(Self::StringPool),
@@ -244,6 +250,7 @@ impl GannSectionTag {
             11 => Some(Self::SpliceFlanks),
             12 => Some(Self::MicrobialTaxa),
             13 => Some(Self::MicrobialKmers),
+            14 => Some(Self::GnomadIndels),
             _ => None,
         }
     }
@@ -525,6 +532,66 @@ impl GnomadSnpRecord {
     pub const fn is_pop_balanced(&self) -> bool {
         (self.alleles_flags & GNOMAD_FLAG_POP_BALANCED) != 0
     }
+}
+
+/// Compact 32-byte gnomAD germline indel / MNV record (`.gann v1` section `14`, sorted by
+/// `(chrom_id, pos)` in minimal normalized VCF representation).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct GnomadIndelRecord {
+    pub chrom_id: u32,
+    /// 1-based genomic coordinate (minimal normalized VCF representation).
+    pub pos: u32,
+    pub ref_seq: StrRef,
+    pub alt_seq: StrRef,
+    pub af_popmax: f32,
+    /// Bitflags (`GNOMAD_FLAG_COMMON_BAF`, `GNOMAD_FLAG_POP_BALANCED`, etc.).
+    pub flags: u32,
+}
+
+impl GnomadIndelRecord {
+    #[inline]
+    pub const fn is_common_baf(&self) -> bool {
+        (self.flags & GNOMAD_FLAG_COMMON_BAF) != 0
+    }
+
+    #[inline]
+    pub const fn is_pop_balanced(&self) -> bool {
+        (self.flags & GNOMAD_FLAG_POP_BALANCED) != 0
+    }
+}
+
+/// Trim a VCF variant `(pos_1based, ref_seq, alt_seq)` to minimal normalized representation
+/// (right-trim matching suffix down to >= 1 bp, then left-trim matching prefix down to >= 1 bp
+/// while advancing `pos`). Returns `None` if either allele is empty or they are equal.
+#[inline]
+pub fn normalize_vcf_allele<'a>(
+    mut pos: u32,
+    mut ref_seq: &'a [u8],
+    mut alt_seq: &'a [u8],
+) -> Option<(u32, &'a [u8], &'a [u8])> {
+    if ref_seq.is_empty() || alt_seq.is_empty() {
+        return None;
+    }
+    while ref_seq.len() > 1
+        && alt_seq.len() > 1
+        && ref_seq[ref_seq.len() - 1].eq_ignore_ascii_case(&alt_seq[alt_seq.len() - 1])
+    {
+        ref_seq = &ref_seq[..ref_seq.len() - 1];
+        alt_seq = &alt_seq[..alt_seq.len() - 1];
+    }
+    while ref_seq.len() > 1
+        && alt_seq.len() > 1
+        && ref_seq[0].eq_ignore_ascii_case(&alt_seq[0])
+    {
+        ref_seq = &ref_seq[1..];
+        alt_seq = &alt_seq[1..];
+        pos = pos.checked_add(1)?;
+    }
+    if ref_seq.eq_ignore_ascii_case(alt_seq) {
+        return None;
+    }
+    Some((pos, ref_seq, alt_seq))
 }
 
 /// Compact 12-byte REDIportal RNA-editing site record (`.lann v1`, sorted by `(chrom_id, pos)`).
@@ -1008,6 +1075,7 @@ const _: () = assert!(std::mem::size_of::<GannChromRecord>() == 72);
 const _: () = assert!(std::mem::size_of::<LannChromRecord>() == 64);
 const _: () = assert!(std::mem::size_of::<SannChromRecord>() == 8);
 const _: () = assert!(std::mem::size_of::<GnomadSnpRecord>() == 16);
+const _: () = assert!(std::mem::size_of::<GnomadIndelRecord>() == 32);
 const _: () = assert!(std::mem::size_of::<RediSiteRecord>() == 12);
 const _: () = assert!(std::mem::size_of::<HotspotRecord>() == 48);
 const _: () = assert!(std::mem::size_of::<PonSiteRecord>() == 32);
@@ -1053,6 +1121,7 @@ pub struct AnnSummary {
     pub raw_flags: u32,
     pub num_chroms: usize,
     pub num_gnomad_snps: usize,
+    pub num_gnomad_indels: usize,
     pub num_redi_sites: usize,
     pub num_hotspots: usize,
     pub num_pon_sites: usize,
@@ -1102,6 +1171,7 @@ pub struct MmapAnn {
     sec_string_pool: AnnSectionEntry,
     sec_chroms: AnnSectionEntry,
     sec_gnomad: AnnSectionEntry,
+    sec_gnomad_indels: AnnSectionEntry,
     sec_redi: AnnSectionEntry,
     sec_hotspots: AnnSectionEntry,
     sec_pon: AnnSectionEntry,
@@ -1168,9 +1238,12 @@ impl MmapAnn {
                     )));
                 }
                 let sec_count = hdr.section_count as usize;
-                if sec_count != GannSectionTag::COUNT {
+                if sec_count != GannSectionTag::LEGACY_13_COUNT
+                    && sec_count != GannSectionTag::COUNT
+                {
                     return Err(genomics_core::CoreError::InvalidContainer(format!(
-                        "unexpected .gann section_count {sec_count} (expected {})",
+                        "unexpected .gann section_count {sec_count} (expected {} or {})",
+                        GannSectionTag::LEGACY_13_COUNT,
                         GannSectionTag::COUNT
                     )));
                 }
@@ -1215,6 +1288,7 @@ impl MmapAnn {
         let sec_string_pool = get(GannSectionTag::StringPool);
         let sec_chroms = get(GannSectionTag::Chroms);
         let sec_gnomad = get(GannSectionTag::GnomadSnps);
+        let sec_gnomad_indels = get(GannSectionTag::GnomadIndels);
         let sec_redi = get(GannSectionTag::RediSites);
         let sec_hotspots = get(GannSectionTag::Hotspots);
         let sec_pon = get(GannSectionTag::PonSites);
@@ -1249,6 +1323,7 @@ impl MmapAnn {
             sec_string_pool,
             sec_chroms,
             sec_gnomad,
+            sec_gnomad_indels,
             sec_redi,
             sec_hotspots,
             sec_pon,
@@ -1272,6 +1347,7 @@ impl MmapAnn {
 
         check_section_layout::<GannChromRecord>(ann.sec_chroms, ".gann Chroms")?;
         check_section_layout::<GnomadSnpRecord>(ann.sec_gnomad, ".gann GnomadSnps")?;
+        check_section_layout::<GnomadIndelRecord>(ann.sec_gnomad_indels, ".gann GnomadIndels")?;
         check_section_layout::<RediSiteRecord>(ann.sec_redi, ".gann RediSites")?;
         check_section_layout::<HotspotRecord>(ann.sec_hotspots, ".gann Hotspots")?;
         check_section_layout::<PonSiteRecord>(ann.sec_pon, ".gann PonSites")?;
@@ -1378,6 +1454,7 @@ impl MmapAnn {
             sec_string_pool: get(LannSectionTag::StringPool),
             sec_chroms: get(LannSectionTag::Chroms),
             sec_gnomad: get(LannSectionTag::GnomadSnps),
+            sec_gnomad_indels: AnnSectionEntry::zeroed(),
             sec_redi: get(LannSectionTag::RediSites),
             sec_hotspots: get(LannSectionTag::Hotspots),
             sec_pon: AnnSectionEntry::zeroed(),
@@ -1488,6 +1565,7 @@ impl MmapAnn {
             sec_string_pool: get(SannSectionTag::StringPool),
             sec_chroms: get(SannSectionTag::Chroms),
             sec_gnomad: get(SannSectionTag::GnomadSnps),
+            sec_gnomad_indels: AnnSectionEntry::zeroed(),
             sec_redi: AnnSectionEntry::zeroed(),
             sec_hotspots: get(SannSectionTag::Hotspots),
             sec_pon: get(SannSectionTag::PonSites),
@@ -1657,6 +1735,12 @@ impl MmapAnn {
             AnnFormat::LannV1 => !self.redi_sites().is_empty(),
             AnnFormat::SannV1 => false,
         }
+    }
+
+    /// Format-reconciled check: whether gnomAD germline indels/MNVs (`tag = 14`) are present.
+    #[inline]
+    pub fn has_gnomad_indels(&self) -> bool {
+        !self.gnomad_indels().is_empty()
     }
 
     /// Total mapped file size in bytes.
@@ -1872,6 +1956,19 @@ impl MmapAnn {
         self.cast_section(self.sec_gnomad)
     }
 
+    /// All gnomAD germline indel / MNV records (`.gann v1` section `14`; `&[]` on 13-section
+    /// `.gann v1`, legacy `.lann v1`, and legacy `.sann v1` files).
+    #[inline]
+    pub fn gnomad_indels(&self) -> &[GnomadIndelRecord] {
+        self.cast_section(self.sec_gnomad_indels)
+    }
+
+    /// Per-chromosome gnomAD indel / MNV slice (`O(log N)` binary search on sorted `chrom_id`).
+    #[inline]
+    pub fn chrom_gnomad_indels(&self, chrom_id: u32) -> &[GnomadIndelRecord] {
+        chrom_slice_binary(self.gnomad_indels(), chrom_id, |r| r.chrom_id)
+    }
+
     #[inline]
     pub fn redi_sites(&self) -> &[RediSiteRecord] {
         self.cast_section(self.sec_redi)
@@ -2034,6 +2131,65 @@ impl MmapAnn {
             .find(|r| r.ref_base() == ref_base && r.alt_base() == alt_base)
     }
 
+    /// Binary search for all gnomAD indel / MNV records at `(chrom_id, pos_1based)`.
+    pub fn find_gnomad_indels_at(&self, chrom_id: u32, pos: u32) -> &[GnomadIndelRecord] {
+        let indels = self.gnomad_indels();
+        let lo = indels.partition_point(|r| (r.chrom_id, r.pos) < (chrom_id, pos));
+        let mut hi = lo;
+        while hi < indels.len() && indels[hi].chrom_id == chrom_id && indels[hi].pos == pos {
+            hi += 1;
+        }
+        &indels[lo..hi]
+    }
+
+    /// Binary search for a gnomAD germline indel / MNV at `(chrom_id, pos_1based, ref_seq, alt_seq)`.
+    ///
+    /// Normalizes `(pos, ref_seq, alt_seq)` to minimal VCF representation (case-insensitive) and
+    /// returns the matching record with the highest `af_popmax` if multiple entries exist.
+    pub fn find_gnomad_indel(
+        &self,
+        chrom_id: u32,
+        pos: u32,
+        ref_seq: &[u8],
+        alt_seq: &[u8],
+    ) -> Option<&GnomadIndelRecord> {
+        let (npos, nref, nalt) = normalize_vcf_allele(pos, ref_seq, alt_seq)?;
+        self.find_gnomad_indels_at(chrom_id, npos)
+            .iter()
+            .filter(|r| {
+                self.get_str(r.ref_seq).as_bytes().eq_ignore_ascii_case(nref)
+                    && self.get_str(r.alt_seq).as_bytes().eq_ignore_ascii_case(nalt)
+            })
+            .max_by(|a, b| a.af_popmax.total_cmp(&b.af_popmax))
+    }
+
+    /// Unified gnomAD population allele frequency (`af_popmax`) lookup for any variant
+    /// (SNV, indel, or MNV) at `(chrom_id, pos_1based, ref_seq, alt_seq)`.
+    ///
+    /// Normalizes `(pos, ref_seq, alt_seq)` to minimal VCF representation and dispatches to
+    /// [`Self::find_gnomad`] for 1-bp SNVs and [`Self::find_gnomad_indel`] for indels and MNVs.
+    pub fn find_gnomad_variant_af(
+        &self,
+        chrom_id: u32,
+        pos: u32,
+        ref_seq: &[u8],
+        alt_seq: &[u8],
+    ) -> Option<f32> {
+        let (npos, nref, nalt) = normalize_vcf_allele(pos, ref_seq, alt_seq)?;
+        if nref.len() == 1 && nalt.len() == 1 {
+            self.find_gnomad(
+                chrom_id,
+                npos,
+                nref[0].to_ascii_uppercase(),
+                nalt[0].to_ascii_uppercase(),
+            )
+            .map(|r| r.af_popmax)
+        } else {
+            self.find_gnomad_indel(chrom_id, npos, nref, nalt)
+                .map(|r| r.af_popmax)
+        }
+    }
+
     /// Binary search for a REDIportal RNA-editing site at `(chrom_id, pos_1based)`.
     pub fn find_redi(&self, chrom_id: u32, pos: u32) -> &[RediSiteRecord] {
         let sites = self.chrom_redi_sites(chrom_id);
@@ -2114,6 +2270,7 @@ impl MmapAnn {
             raw_flags: self.raw_flags,
             num_chroms: self.chrom_names.len(),
             num_gnomad_snps: self.gnomad_snps().len(),
+            num_gnomad_indels: self.gnomad_indels().len(),
             num_redi_sites: self.redi_sites().len(),
             num_hotspots: self.hotspots().len(),
             num_pon_sites: self.pon_sites().len(),
@@ -2216,6 +2373,8 @@ pub struct GannBuffers {
     pub string_pool: Vec<u8>,
     pub chroms: Vec<GannChromRecord>,
     pub gnomad_snps: Vec<GnomadSnpRecord>,
+    /// Optional sorted gnomAD germline indels / MNVs (emitted as `.gann v1` section `14` when non-empty).
+    pub gnomad_indels: Vec<GnomadIndelRecord>,
     pub redi_sites: Vec<RediSiteRecord>,
     pub hotspots: Vec<HotspotRecord>,
     pub pon_sites: Vec<PonSiteRecord>,
@@ -2235,10 +2394,13 @@ pub struct GannBuffers {
 ///
 /// Emits unified bitflags (`FLAG_HAS_SECTION_CRC32`, `FLAG_HAS_CELL_LINES`,
 /// `GANN_FLAG_HAS_SPLICE_FLANKS`, `GANN_FLAG_HAS_MICROBIAL`, `GANN_FLAG_HAS_PON`,
-/// `GANN_FLAG_HAS_REDI_SITES`), 128-byte [`GannHeader`] + section-table CRC32, and per-section
-/// CRC32 checksums across all 13 sections.
+/// `GANN_FLAG_HAS_REDI_SITES`, `GANN_FLAG_HAS_GNOMAD_INDELS`), 128-byte [`GannHeader`] +
+/// section-table CRC32, and per-section CRC32 checksums across 13 sections (or 14 sections when
+/// `buf.gnomad_indels` is non-empty, preserving full compatibility with 13-section readers when
+/// no indels are stored).
 pub fn write_gann(path: &Path, buf: &GannBuffers) -> Result<u64> {
-    let sections: [SectionPayload<'_>; GannSectionTag::COUNT] = [
+    let mut sections: Vec<SectionPayload<'_>> = Vec::with_capacity(GannSectionTag::COUNT);
+    sections.extend_from_slice(&[
         SectionPayload {
             tag: GannSectionTag::StringPool as u32,
             bytes: &buf.string_pool,
@@ -2304,7 +2466,14 @@ pub fn write_gann(path: &Path, buf: &GannBuffers) -> Result<u64> {
             bytes: bytemuck::cast_slice(&buf.microbial_kmers),
             elem_count: buf.microbial_kmers.len() as u64,
         },
-    ];
+    ]);
+    if !buf.gnomad_indels.is_empty() {
+        sections.push(SectionPayload {
+            tag: GannSectionTag::GnomadIndels as u32,
+            bytes: bytemuck::cast_slice(&buf.gnomad_indels),
+            elem_count: buf.gnomad_indels.len() as u64,
+        });
+    }
 
     let mut flags = buf.flags | FLAG_HAS_SECTION_CRC32;
     if !buf.cell_lines.is_empty() {
@@ -2321,6 +2490,9 @@ pub fn write_gann(path: &Path, buf: &GannBuffers) -> Result<u64> {
     }
     if !buf.redi_sites.is_empty() {
         flags |= GANN_FLAG_HAS_REDI_SITES;
+    }
+    if !buf.gnomad_indels.is_empty() {
+        flags |= GANN_FLAG_HAS_GNOMAD_INDELS;
     }
 
     let gt_stride_bytes = if buf.gt_stride_bytes > 0 {
@@ -2341,7 +2513,7 @@ pub fn write_gann(path: &Path, buf: &GannBuffers) -> Result<u64> {
         magic: GANN_MAGIC,
         format_version: ANN_VERSION,
         flags,
-        section_count: GannSectionTag::COUNT as u32,
+        section_count: sections.len() as u32,
         header_crc32: 0,
         num_chroms: buf.chroms.len() as u32,
         num_gnomad_snps: buf.gnomad_snps.len() as u32,
@@ -3078,6 +3250,10 @@ mod tests {
         assert!(ann.gann_header().is_none());
         assert!(!ann.has_microbial());
         assert!(ann.find_gnomad(0, 12345, b'A', b'G').is_some());
+        assert!(!ann.has_gnomad_indels());
+        assert!(ann.gnomad_indels().is_empty());
+        assert_eq!(ann.find_gnomad_variant_af(0, 12345, b"A", b"G"), Some(0.12));
+        assert_eq!(ann.find_gnomad_variant_af(0, 12345, b"AT", b"A"), None);
     }
 
     #[test]
@@ -3185,6 +3361,7 @@ mod tests {
                 GnomadSnpRecord::new(0, 140_753_336, 0.25, 0, 2, GNOMAD_FLAG_COMMON_BAF),
                 GnomadSnpRecord::new(1, 7_675_088, 0.0005, 1, 3, 0),
             ],
+            gnomad_indels: Vec::new(),
             redi_sites: vec![RediSiteRecord::new(
                 0,
                 140_753_400,
@@ -3319,10 +3496,16 @@ mod tests {
             assert_eq!(ann.masked_region_kind(rec), expected);
         }
 
+        // Legacy 13-section compatibility: gnomad_indels empty -> 13 sections written & read back cleanly
+        assert_eq!(ann.gann_header().unwrap().section_count, 13);
+        assert!(!ann.has_gnomad_indels());
+        assert!(ann.gnomad_indels().is_empty());
+
         // Summary sanity
         let s = ann.summary();
         assert_eq!(s.num_chroms, 2);
         assert_eq!(s.num_gnomad_snps, 2);
+        assert_eq!(s.num_gnomad_indels, 0);
         assert_eq!(s.num_redi_sites, 1);
         assert_eq!(s.num_hotspots, 1);
         assert_eq!(s.num_pon_sites, 1);
@@ -3332,6 +3515,117 @@ mod tests {
         assert_eq!(s.num_splice_flanks, 1);
         assert_eq!(s.num_microbial_taxa, 1);
         assert_eq!(s.num_microbial_kmers, 1);
+    }
+
+    #[test]
+    fn gann_v1_section14_gnomad_indels_roundtrip_and_legacy_compat() {
+        let dir = tempfile::tempdir().unwrap();
+        let path14 = dir.path().join("with_indels.gann");
+
+        let mut pool = StringPoolBuilder::new();
+        let c0 = pool.push("chr1");
+        let c0_b = pool.push("1");
+        let c1 = pool.push("chr7");
+        let c1_b = pool.push("7");
+        let r_at = pool.push("AT");
+        let a_a = pool.push("A");
+        let r_c = pool.push("C");
+        let a_cgta = pool.push("CGTA");
+        let r_ac = pool.push("AC");
+        let a_gt = pool.push("GT");
+
+        let buf = GannBuffers {
+            string_pool: pool.into_bytes(),
+            chroms: vec![
+                GannChromRecord {
+                    name: c0,
+                    canonical_name: c0_b,
+                    gnomad_offset: 0,
+                    gnomad_count: 1,
+                    ..GannChromRecord::zeroed()
+                },
+                GannChromRecord {
+                    name: c1,
+                    canonical_name: c1_b,
+                    gnomad_offset: 1,
+                    gnomad_count: 1,
+                    ..GannChromRecord::zeroed()
+                },
+            ],
+            gnomad_snps: vec![
+                GnomadSnpRecord::new(0, 1000, 0.15, 0, 2, GNOMAD_FLAG_COMMON_BAF),
+                GnomadSnpRecord::new(1, 5000, 0.02, 1, 3, GNOMAD_FLAG_COMMON_BAF),
+            ],
+            gnomad_indels: vec![
+                GnomadIndelRecord {
+                    chrom_id: 0,
+                    pos: 2000,
+                    ref_seq: r_at,
+                    alt_seq: a_a,
+                    af_popmax: 0.012,
+                    flags: GNOMAD_FLAG_COMMON_BAF,
+                },
+                // Duplicate coordinate/allele with higher AF tests max_by selection
+                GnomadIndelRecord {
+                    chrom_id: 0,
+                    pos: 2000,
+                    ref_seq: r_at,
+                    alt_seq: a_a,
+                    af_popmax: 0.045,
+                    flags: GNOMAD_FLAG_COMMON_BAF,
+                },
+                GnomadIndelRecord {
+                    chrom_id: 0,
+                    pos: 2500,
+                    ref_seq: r_c,
+                    alt_seq: a_cgta,
+                    af_popmax: 0.003,
+                    flags: 0,
+                },
+                GnomadIndelRecord {
+                    chrom_id: 1,
+                    pos: 6000,
+                    ref_seq: r_ac,
+                    alt_seq: a_gt,
+                    af_popmax: 0.08,
+                    flags: GNOMAD_FLAG_COMMON_BAF | GNOMAD_FLAG_POP_BALANCED,
+                },
+            ],
+            ..Default::default()
+        };
+
+        write_gann(&path14, &buf).unwrap();
+        let ann = MmapAnn::open(&path14).unwrap();
+        ann.verify_section_crcs().unwrap();
+        assert_eq!(ann.gann_header().unwrap().section_count, 14);
+        assert_ne!(ann.raw_flags() & GANN_FLAG_HAS_GNOMAD_INDELS, 0);
+        assert!(ann.has_gnomad_indels());
+        assert_eq!(ann.gnomad_indels().len(), 4);
+        assert_eq!(ann.chrom_gnomad_indels(0).len(), 3);
+        assert_eq!(ann.chrom_gnomad_indels(1).len(), 1);
+        assert_eq!(ann.summary().num_gnomad_indels, 4);
+
+        // Exact deletion lookup returns highest AF; un-trimmed right-padded query normalizes cleanly!
+        let del = ann.find_gnomad_indel(0, 2000, b"AT", b"A").unwrap();
+        assert!((del.af_popmax - 0.045).abs() < 1e-6);
+        let del_padded = ann.find_gnomad_indel(0, 2000, b"ATC", b"AC").unwrap();
+        assert!((del_padded.af_popmax - 0.045).abs() < 1e-6);
+
+        // Insertion & MNV lookup (case-insensitive)
+        let ins = ann.find_gnomad_indel(0, 2500, b"c", b"cgta").unwrap();
+        assert!((ins.af_popmax - 0.003).abs() < 1e-6);
+        let mnv = ann.find_gnomad_indel(1, 6000, b"ACG", b"GTG").unwrap();
+        assert!((mnv.af_popmax - 0.08).abs() < 1e-6);
+        assert!(mnv.is_common_baf());
+        assert!(mnv.is_pop_balanced());
+
+        // Unified find_gnomad_variant_af dispatches SNVs (including padded SNVs), indels, and MNVs
+        assert_eq!(ann.find_gnomad_variant_af(0, 1000, b"A", b"G"), Some(0.15));
+        assert_eq!(ann.find_gnomad_variant_af(0, 1000, b"AC", b"GC"), Some(0.15));
+        assert_eq!(ann.find_gnomad_variant_af(0, 999, b"TA", b"TG"), Some(0.15));
+        assert_eq!(ann.find_gnomad_variant_af(0, 2000, b"AT", b"A"), Some(0.045));
+        assert_eq!(ann.find_gnomad_variant_af(1, 6000, b"AC", b"GT"), Some(0.08));
+        assert_eq!(ann.find_gnomad_variant_af(1, 6000, b"AC", b"TT"), None);
     }
 
     #[test]

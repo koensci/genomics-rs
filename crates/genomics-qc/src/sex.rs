@@ -216,16 +216,37 @@ pub fn classify_dna_sex(input: &DnaSexInput) -> DnaSexQcReport {
 }
 
 /// RNA-seq genetic sex classifier combining `chrY` X-degenerate TPM sum, `XIST` TPM, and
-/// non-PAR `chrX` heterozygous SNP rate (matching Loris `infer_genetic_sex`).
+/// non-PAR `chrX` heterozygous SNP rate (matching Loris `infer_genetic_sex`, with 5x dominance
+/// guard against 1–2% flowcell index-hopping and X–Y gametolog cross-mapping).
 pub fn classify_rna_sex(
     chry_tpm_sum: f64,
     xist_tpm: f64,
     chrx_covered_snps: usize,
     chrx_het_rate: f64,
 ) -> &'static str {
-    if chry_tpm_sum >= 5.0 {
-        "XY_Male"
-    } else if xist_tpm >= 5.0 || (chrx_covered_snps >= 20 && chrx_het_rate >= 0.25) {
+    let chry_pos = chry_tpm_sum >= 5.0;
+    let xist_pos = xist_tpm >= 5.0;
+    let chrx_het_female = chrx_covered_snps >= 20 && chrx_het_rate >= 0.25;
+
+    if chry_pos && xist_pos {
+        if xist_tpm >= 5.0 * chry_tpm_sum {
+            "XX_Female"
+        } else if chry_tpm_sum >= 5.0 * xist_tpm {
+            "XY_Male"
+        } else if xist_tpm >= 10.0 && chry_tpm_sum >= 10.0 {
+            "Ambiguous_XX_XY"
+        } else if xist_tpm >= chry_tpm_sum {
+            "XX_Female"
+        } else {
+            "XY_Male"
+        }
+    } else if chry_pos {
+        if chry_tpm_sum < 15.0 && chrx_het_female {
+            "XX_Female"
+        } else {
+            "XY_Male"
+        }
+    } else if xist_pos || chrx_het_female {
         "XX_Female"
     } else if chry_tpm_sum < 1.0
         && xist_tpm < 1.0
@@ -287,5 +308,15 @@ mod tests {
         assert_eq!(classify_rna_sex(0.2, 45.0, 5, 0.0), "XX_Female");
         assert_eq!(classify_rna_sex(25.0, 0.1, 30, 0.02), "XY_Male");
         assert_eq!(classify_rna_sex(0.0, 0.0, 30, 0.05), "XO_or_LOY");
+
+        // Regression: pure XX Female GM12878 with strong XIST (70.5 TPM) and ~1-2% index-hopped /
+        // gametolog chrY bleed (7.2 TPM) MUST call XX_Female, never XY_Male!
+        assert_eq!(classify_rna_sex(7.16, 70.54, 0, 0.0), "XX_Female");
+        // Male with minor XIST bleed (120 chrY vs 8 XIST) stays XY_Male
+        assert_eq!(classify_rna_sex(120.0, 8.0, 20, 0.0), "XY_Male");
+        // True mixed-sex / XXY (40 XIST vs 35 chrY) calls Ambiguous_XX_XY
+        assert_eq!(classify_rna_sex(35.0, 40.0, 25, 0.30), "Ambiguous_XX_XY");
+        // XIST-silenced XX female with 7 TPM chrY bleed rescued by non-PAR chrX het SNPs
+        assert_eq!(classify_rna_sex(7.0, 0.0, 30, 0.35), "XX_Female");
     }
 }

@@ -21,14 +21,14 @@
 //! [`BuildGannHooks`] without coupling `genomics-anno` to any tool-specific index crate.
 
 use crate::ann::{
-    pack_microbial_entry, write_gann, CellLineGenotype, CellLineRecord, FpSnpRecord, GannBuffers,
-    GannChromRecord, GnomadSnpRecord, HotspotRecord, MaskedRegionKind, MaskedRegionRecord,
-    MicrobialCategory, MicrobialTaxonRecord, PonSiteRecord, RediSiteRecord, SpliceFlankRecord,
-    CELLLINE_FLAG_MSI_HIGH, CELLLINE_SEX_UNKNOWN, CELLLINE_SEX_XX, CELLLINE_SEX_XY,
-    FP_FLAG_3P_ENRICHED, FP_FLAG_CHRX, GNOMAD_FLAG_COMMON_BAF, GNOMAD_FLAG_POP_BALANCED,
-    HOTSPOT_FLAG_CANCER_HOTSPOT, HOTSPOT_FLAG_CIVIC, HOTSPOT_FLAG_CLINVAR_PATH,
-    HOTSPOT_FLAG_CUSTOM, HOTSPOT_FLAG_INDEL, HOTSPOT_FLAG_TSG_NMD_RESCUE,
-    TAXON_SHARED_CROSS_SPECIES, TAXON_SHARED_MYCOPLASMA,
+    normalize_vcf_allele, pack_microbial_entry, write_gann, CellLineGenotype, CellLineRecord,
+    FpSnpRecord, GannBuffers, GannChromRecord, GnomadIndelRecord, GnomadSnpRecord, HotspotRecord,
+    MaskedRegionKind, MaskedRegionRecord, MicrobialCategory, MicrobialTaxonRecord, PonSiteRecord,
+    RediSiteRecord, SpliceFlankRecord, CELLLINE_FLAG_MSI_HIGH, CELLLINE_SEX_UNKNOWN,
+    CELLLINE_SEX_XX, CELLLINE_SEX_XY, FP_FLAG_3P_ENRICHED, FP_FLAG_CHRX, GNOMAD_FLAG_COMMON_BAF,
+    GNOMAD_FLAG_POP_BALANCED, HOTSPOT_FLAG_CANCER_HOTSPOT, HOTSPOT_FLAG_CIVIC,
+    HOTSPOT_FLAG_CLINVAR_PATH, HOTSPOT_FLAG_CUSTOM, HOTSPOT_FLAG_INDEL,
+    HOTSPOT_FLAG_TSG_NMD_RESCUE, TAXON_SHARED_CROSS_SPECIES, TAXON_SHARED_MYCOPLASMA,
 };
 use crate::error::{AnnoError, Result};
 use flate2::read::MultiGzDecoder;
@@ -47,6 +47,10 @@ pub const DEFAULT_MICROBIAL_K: u8 = 25;
 
 /// Default log2 hash-subsampling stride for the microbial contamination panel (`3` => 1/8 = 12.5%).
 pub const DEFAULT_MICROBIAL_STRIDE_SHIFT: u8 = 3;
+
+/// Maximum REF or ALT allele length (bp) retained when indexing gnomAD indels / MNVs into section `14`
+/// (prevents giant structural variants from bloating the `.gann` string pool).
+pub const MAX_GNOMAD_INDEL_ALLELE_LEN: usize = 256;
 
 /// Pre-extracted `±20 bp` intronic splice-flank input passed into [`BuildGannConfig::extra_splice_flanks`].
 ///
@@ -186,6 +190,7 @@ pub struct BuildGannHooks<'a> {
 pub struct BuildGannStats {
     pub num_chroms: usize,
     pub num_gnomad_snps: usize,
+    pub num_gnomad_indels: usize,
     pub num_common_baf_snps: usize,
     pub num_redi_sites: usize,
     pub num_hotspots: usize,
@@ -357,6 +362,7 @@ pub fn build_gann_from_files_with_hooks(
     }
 
     let mut gnomad_snps: Vec<GnomadSnpRecord> = Vec::new();
+    let mut raw_gnomad_indels: Vec<RawGnomadIndel> = Vec::new();
     let mut redi_sites: Vec<RediSiteRecord> = Vec::new();
     let mut raw_hotspots: Vec<RawHotspot> = Vec::new();
     let mut raw_pon: Vec<RawPonSite> = Vec::new();
@@ -365,7 +371,14 @@ pub fn build_gann_from_files_with_hooks(
     let mut splice_flanks: Vec<SpliceFlankRecord> = Vec::new();
 
     if let Some(ref p) = cfg.gnomad_path {
-        ingest_gnomad(p, cfg, hooks.locus_filter, &mut chroms, &mut gnomad_snps)?;
+        ingest_gnomad(
+            p,
+            cfg,
+            hooks.locus_filter,
+            &mut chroms,
+            &mut gnomad_snps,
+            &mut raw_gnomad_indels,
+        )?;
     }
     if let Some(ref p) = cfg.rediportal_path {
         ingest_rediportal(p, hooks.locus_filter, &mut chroms, &mut redi_sites)?;
@@ -462,6 +475,9 @@ pub fn build_gann_from_files_with_hooks(
     for r in &mut gnomad_snps {
         r.chrom_id = old_to_new_chrom[r.chrom_id as usize];
     }
+    for r in &mut raw_gnomad_indels {
+        r.chrom_id = old_to_new_chrom[r.chrom_id as usize];
+    }
     for r in &mut redi_sites {
         r.chrom_id = old_to_new_chrom[r.chrom_id as usize];
     }
@@ -481,12 +497,28 @@ pub fn build_gann_from_files_with_hooks(
         r.chrom_id = old_to_new_chrom[r.chrom_id as usize];
     }
 
-    // Sort & deduplicate every chromosome-indexed track deterministically.
-    gnomad_snps.sort_unstable_by_key(|r| (r.chrom_id, r.pos, r.alleles_flags & 0x0F));
+    // Sort & deduplicate every chromosome-indexed track deterministically (keeping max AF on ties).
+    gnomad_snps.sort_unstable_by(|a, b| {
+        (a.chrom_id, a.pos, a.alleles_flags & 0x0F)
+            .cmp(&(b.chrom_id, b.pos, b.alleles_flags & 0x0F))
+            .then_with(|| b.af_popmax.total_cmp(&a.af_popmax))
+    });
     gnomad_snps.dedup_by(|a, b| {
         a.chrom_id == b.chrom_id
             && a.pos == b.pos
             && (a.alleles_flags & 0x0F) == (b.alleles_flags & 0x0F)
+    });
+
+    raw_gnomad_indels.sort_by(|a, b| {
+        (a.chrom_id, a.pos, &a.ref_seq, &a.alt_seq)
+            .cmp(&(b.chrom_id, b.pos, &b.ref_seq, &b.alt_seq))
+            .then_with(|| b.af_popmax.total_cmp(&a.af_popmax))
+    });
+    raw_gnomad_indels.dedup_by(|a, b| {
+        a.chrom_id == b.chrom_id
+            && a.pos == b.pos
+            && a.ref_seq == b.ref_seq
+            && a.alt_seq == b.alt_seq
     });
 
     redi_sites.sort_unstable_by_key(|r| (r.chrom_id, r.pos, r.edit_flags & 0x0F));
@@ -549,6 +581,18 @@ pub fn build_gann_from_files_with_hooks(
 
     // Materialize string pool & records.
     let mut pool = StringPoolBuilder::new();
+    let gnomad_indels: Vec<GnomadIndelRecord> = raw_gnomad_indels
+        .iter()
+        .map(|g| GnomadIndelRecord {
+            chrom_id: g.chrom_id,
+            pos: g.pos,
+            ref_seq: pool.push(&g.ref_seq),
+            alt_seq: pool.push(&g.alt_seq),
+            af_popmax: g.af_popmax,
+            flags: g.flags,
+        })
+        .collect();
+
     let hotspots: Vec<HotspotRecord> = raw_hotspots
         .iter()
         .map(|h| HotspotRecord {
@@ -695,6 +739,7 @@ pub fn build_gann_from_files_with_hooks(
         string_pool: pool.into_bytes(),
         chroms: chrom_recs,
         gnomad_snps,
+        gnomad_indels,
         redi_sites,
         hotspots,
         pon_sites,
@@ -714,6 +759,7 @@ pub fn build_gann_from_files_with_hooks(
     Ok(BuildGannStats {
         num_chroms: bufs.chroms.len(),
         num_gnomad_snps: bufs.gnomad_snps.len(),
+        num_gnomad_indels: bufs.gnomad_indels.len(),
         num_common_baf_snps: num_common_baf,
         num_redi_sites: bufs.redi_sites.len(),
         num_hotspots: bufs.hotspots.len(),
@@ -789,6 +835,16 @@ impl ChromRegistry {
 }
 
 #[derive(Clone, Debug)]
+struct RawGnomadIndel {
+    chrom_id: u32,
+    pos: u32,
+    ref_seq: String,
+    alt_seq: String,
+    af_popmax: f32,
+    flags: u32,
+}
+
+#[derive(Clone, Debug)]
 struct RawHotspot {
     chrom_id: u32,
     pos: u32,
@@ -838,12 +894,87 @@ fn parse_info_str<'a>(info: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+#[inline]
+fn is_clean_acgt_allele(seq: &[u8]) -> bool {
+    !seq.is_empty() && seq.iter().all(|&b| base_to_2bit(b) < 4)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_gnomad_allele(
+    raw_chrom: &str,
+    canon_chrom: &str,
+    pos: u32,
+    ref_s: &str,
+    alt_s: &str,
+    af: f32,
+    cfg: &BuildGannConfig,
+    locus_filter: Option<LocusFilterFn<'_>>,
+    chroms: &mut ChromRegistry,
+    out_snps: &mut Vec<GnomadSnpRecord>,
+    out_indels: &mut Vec<RawGnomadIndel>,
+) {
+    if !af.is_finite() || af < cfg.min_gnomad_af {
+        return;
+    }
+    let Some((npos, nref, nalt)) = normalize_vcf_allele(pos, ref_s.as_bytes(), alt_s.as_bytes())
+    else {
+        return;
+    };
+    if !is_clean_acgt_allele(nref) || !is_clean_acgt_allele(nalt) {
+        return;
+    }
+    if let Some(flt) = locus_filter {
+        if !flt(canon_chrom, npos) {
+            return;
+        }
+    }
+    let mut flags = 0u32;
+    if af >= cfg.common_baf_min_af && af <= (1.0 - cfg.common_baf_min_af) {
+        flags |= GNOMAD_FLAG_COMMON_BAF;
+    }
+    if (0.05..=cfg.pop_balanced_max_af).contains(&af) {
+        flags |= GNOMAD_FLAG_POP_BALANCED;
+    }
+    if nref.len() == 1 && nalt.len() == 1 {
+        let (Some(ref_2b), Some(alt_2b)) =
+            (encode_base_2bit_opt(nref[0]), encode_base_2bit_opt(nalt[0]))
+        else {
+            return;
+        };
+        if alt_2b == ref_2b {
+            return;
+        }
+        let cid = chroms.get_or_insert(raw_chrom);
+        out_snps.push(GnomadSnpRecord::new(cid, npos, af, ref_2b, alt_2b, flags));
+    } else if nref.len() <= MAX_GNOMAD_INDEL_ALLELE_LEN && nalt.len() <= MAX_GNOMAD_INDEL_ALLELE_LEN
+    {
+        let cid = chroms.get_or_insert(raw_chrom);
+        let ref_upper: String = nref
+            .iter()
+            .map(|&b| (b.to_ascii_uppercase()) as char)
+            .collect();
+        let alt_upper: String = nalt
+            .iter()
+            .map(|&b| (b.to_ascii_uppercase()) as char)
+            .collect();
+        out_indels.push(RawGnomadIndel {
+            chrom_id: cid,
+            pos: npos,
+            ref_seq: ref_upper,
+            alt_seq: alt_upper,
+            af_popmax: af,
+            flags,
+        });
+    }
+}
+
 fn ingest_gnomad(
     path: &Path,
     cfg: &BuildGannConfig,
     locus_filter: Option<LocusFilterFn<'_>>,
     chroms: &mut ChromRegistry,
-    out: &mut Vec<GnomadSnpRecord>,
+    out_snps: &mut Vec<GnomadSnpRecord>,
+    out_indels: &mut Vec<RawGnomadIndel>,
 ) -> Result<()> {
     let mut rdr = open_text_reader(path)?;
     let mut line = String::new();
@@ -881,21 +1012,7 @@ fn ingest_gnomad(
                 continue;
             };
             let canon = canonical_chrom_bare(cols[0]);
-            if let Some(flt) = locus_filter {
-                if !flt(&canon, pos) {
-                    line.clear();
-                    continue;
-                }
-            }
             let ref_s = cols[3];
-            if ref_s.len() != 1 {
-                line.clear();
-                continue;
-            }
-            let Some(ref_2b) = encode_base_2bit_opt(ref_s.as_bytes()[0]) else {
-                line.clear();
-                continue;
-            };
             let info = cols[7];
             let popmax_vals: Vec<&str> = parse_info_str(info, "AF_popmax")
                 .map(|v| v.split(',').collect())
@@ -915,31 +1032,23 @@ fn ingest_gnomad(
             };
 
             for (ai, alt_s) in cols[4].split(',').enumerate() {
-                if alt_s.len() != 1 {
-                    continue;
-                }
                 let af = parse_at(&popmax_vals, ai)
                     .or_else(|| parse_at(&grpmax_vals, ai))
                     .or_else(|| parse_at(&af_vals, ai))
                     .unwrap_or(0.0);
-                if !af.is_finite() || af < cfg.min_gnomad_af {
-                    continue;
-                }
-                let Some(alt_2b) = encode_base_2bit_opt(alt_s.as_bytes()[0]) else {
-                    continue;
-                };
-                if alt_2b == ref_2b {
-                    continue;
-                }
-                let mut flags = 0u32;
-                if af >= cfg.common_baf_min_af && af <= (1.0 - cfg.common_baf_min_af) {
-                    flags |= GNOMAD_FLAG_COMMON_BAF;
-                }
-                if (0.05..=cfg.pop_balanced_max_af).contains(&af) {
-                    flags |= GNOMAD_FLAG_POP_BALANCED;
-                }
-                let cid = chroms.get_or_insert(cols[0]);
-                out.push(GnomadSnpRecord::new(cid, pos, af, ref_2b, alt_2b, flags));
+                push_gnomad_allele(
+                    cols[0],
+                    &canon,
+                    pos,
+                    ref_s,
+                    alt_s,
+                    af,
+                    cfg,
+                    locus_filter,
+                    chroms,
+                    out_snps,
+                    out_indels,
+                );
             }
         } else if cols.len() >= 5 {
             // Lightweight TSV: chrom pos ref alt af_popmax
@@ -948,41 +1057,20 @@ fn ingest_gnomad(
                 continue;
             };
             let af = cols[4].parse::<f32>().unwrap_or(0.0);
-            if !af.is_finite() || af < cfg.min_gnomad_af {
-                line.clear();
-                continue;
-            }
             let canon = canonical_chrom_bare(cols[0]);
-            if let Some(flt) = locus_filter {
-                if !flt(&canon, pos) {
-                    line.clear();
-                    continue;
-                }
-            }
-            if cols[2].len() != 1 || cols[3].len() != 1 {
-                line.clear();
-                continue;
-            }
-            let (Some(ref_2b), Some(alt_2b)) = (
-                encode_base_2bit_opt(cols[2].as_bytes()[0]),
-                encode_base_2bit_opt(cols[3].as_bytes()[0]),
-            ) else {
-                line.clear();
-                continue;
-            };
-            if alt_2b == ref_2b {
-                line.clear();
-                continue;
-            }
-            let mut flags = 0u32;
-            if af >= cfg.common_baf_min_af && af <= (1.0 - cfg.common_baf_min_af) {
-                flags |= GNOMAD_FLAG_COMMON_BAF;
-            }
-            if (0.05..=cfg.pop_balanced_max_af).contains(&af) {
-                flags |= GNOMAD_FLAG_POP_BALANCED;
-            }
-            let cid = chroms.get_or_insert(cols[0]);
-            out.push(GnomadSnpRecord::new(cid, pos, af, ref_2b, alt_2b, flags));
+            push_gnomad_allele(
+                cols[0],
+                &canon,
+                pos,
+                cols[2],
+                cols[3],
+                af,
+                cfg,
+                locus_filter,
+                chroms,
+                out_snps,
+                out_indels,
+            );
         }
         line.clear();
     }
@@ -2781,5 +2869,92 @@ mod tests {
             crate::ann::unpack_microbial_kmer(ann.microbial_kmers()[0]),
             expected_canon
         );
+    }
+
+    #[test]
+    fn build_gann_ingests_gnomad_snvs_indels_and_mnvs_with_normalization_and_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let vcf_path = dir.path().join("gnomad_mixed.vcf");
+        let giant_ins = format!("A{}", "C".repeat(MAX_GNOMAD_INDEL_ALLELE_LEN + 10));
+        std::fs::write(
+            &vcf_path,
+            format!(
+                "##fileformat=VCFv4.2\n\
+                 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+                 chr1\t100\t.\tA\tG\t.\tPASS\tAF_popmax=0.25\n\
+                 chr1\t200\t.\tATCG\tAG,ATCGTT,GTCG,ATAG\t.\tPASS\tAF_popmax=0.04,0.02,0.10,0.05\n\
+                 chr1\t200\t.\tATC\tA\t.\tPASS\tAF_popmax=0.075\n\
+                 chr1\t300\t.\tACG\tTTG\t.\tPASS\tAF_grpmax=0.015\n\
+                 chr1\t400\t.\tA\t{giant_ins}\t.\tPASS\tAF=0.30\n\
+                 chr1\t500\t.\tAT\t<DEL>,*\t.\tPASS\tAF=0.50,0.50\n\
+                 chr1\t600\t.\tAT\tA\t.\tPASS\tAF=0.00001\n\
+                 chr1\t700\t.\tAT\tA\t.\tLowQual\tAF=0.50\n\
+                 chr2\t900\t.\tGT\tG\t.\tPASS\tAF=0.12\n"
+            ),
+        )
+        .unwrap();
+
+        let out_gann = dir.path().join("mixed.gann");
+        let filter = |canon: &str, pos: u32| canon == "1" || (canon == "2" && pos < 1000);
+        let stats = build_gann_from_files_with_hooks(
+            &out_gann,
+            &BuildGannConfig {
+                gnomad_path: Some(vcf_path),
+                min_gnomad_af: 1e-4,
+                include_builtin_grch38_masks: false,
+                ..BuildGannConfig::default()
+            },
+            BuildGannHooks {
+                locus_filter: Some(&filter),
+                extra_human_kmer_seqs: None,
+            },
+        )
+        .unwrap();
+
+        // SNVs: chr1:100 A>G, plus multiallelic normalized chr1:200 A>G (from ATCG>GTCG) & chr1:202 C>A (from ATCG>ATAG)
+        assert_eq!(stats.num_gnomad_snps, 3);
+        // Indels/MNVs: chr1:200 ATC>A (dedup max AF=0.075), chr1:203 G>GTT (from ATCG>ATCGTT),
+        // chr1:300 AC>TT (MNV from ACG>TTG), chr2:900 GT>G (giant_ins, <DEL>, *, low AF, LowQual all excluded!)
+        assert_eq!(stats.num_gnomad_indels, 4);
+
+        let ann = MmapAnn::open(&out_gann).unwrap();
+        ann.verify_section_crcs().unwrap();
+        assert_eq!(ann.gann_header().unwrap().section_count, 14);
+        assert!(ann.has_gnomad_indels());
+        assert_eq!(ann.summary().num_gnomad_indels, 4);
+
+        let cid1 = ann
+            .chrom_canonical_names()
+            .iter()
+            .position(|c| c == "1")
+            .unwrap() as u32;
+        let cid2 = ann
+            .chrom_canonical_names()
+            .iter()
+            .position(|c| c == "2")
+            .unwrap() as u32;
+
+        // SNVs (including normalized multiallelic SNVs!)
+        assert_eq!(ann.find_gnomad_variant_af(cid1, 100, b"A", b"G"), Some(0.25));
+        assert_eq!(ann.find_gnomad_variant_af(cid1, 200, b"A", b"G"), Some(0.10));
+        assert_eq!(ann.find_gnomad_variant_af(cid1, 202, b"C", b"A"), Some(0.05));
+
+        // Indels & MNVs (both raw minimal and padded queries resolve!)
+        let del = ann.find_gnomad_indel(cid1, 200, b"ATC", b"A").unwrap();
+        assert!((del.af_popmax - 0.075).abs() < 1e-6);
+        assert_eq!(ann.find_gnomad_variant_af(cid1, 200, b"ATCG", b"AG"), Some(0.075));
+        assert_eq!(ann.find_gnomad_variant_af(cid1, 203, b"G", b"GTT"), Some(0.02));
+        assert_eq!(ann.find_gnomad_variant_af(cid1, 200, b"ATCG", b"ATCGTT"), Some(0.02));
+        assert_eq!(ann.find_gnomad_variant_af(cid1, 300, b"AC", b"TT"), Some(0.015));
+        assert_eq!(ann.find_gnomad_variant_af(cid1, 300, b"ACG", b"TTG"), Some(0.015));
+        assert_eq!(ann.find_gnomad_variant_af(cid2, 900, b"GT", b"G"), Some(0.12));
+
+        // Excluded variants return None
+        assert_eq!(
+            ann.find_gnomad_variant_af(cid1, 400, b"A", giant_ins.as_bytes()),
+            None
+        );
+        assert_eq!(ann.find_gnomad_variant_af(cid1, 600, b"AT", b"A"), None);
+        assert_eq!(ann.find_gnomad_variant_af(cid1, 700, b"AT", b"A"), None);
     }
 }
