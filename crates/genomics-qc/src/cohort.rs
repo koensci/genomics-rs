@@ -1176,4 +1176,62 @@ mod tests {
         assert_eq!(find_rel("A549_HiC", "K562_WES"), "Distinct");
         assert_eq!(find_rel("A549_HiC", "K562_RNA"), "Distinct");
     }
+
+    #[test]
+    fn test_cohort_qc_backward_compat_180_vs_2k_fp_sites() {
+        use crate::fingerprint::{builtin_depmap_panel, write_fp_sites_tsv_gz, CellLineGenotype, FingerprintPanel, SiteCounts};
+
+        let dir = tempfile::tempdir().unwrap();
+        let in_dir = dir.path().join("compat");
+        std::fs::create_dir_all(&in_dir).unwrap();
+        let panel = builtin_depmap_panel();
+        assert_eq!(panel.num_snps(), 2000);
+
+        let norm = |s: &str| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_uppercase())
+                .collect::<String>()
+        };
+        let k562 = panel.cell_lines().iter().position(|c| norm(&c.name) == "K562").unwrap();
+        let a549 = panel.cell_lines().iter().position(|c| norm(&c.name) == "A549").unwrap();
+
+        let make_counts = |cl_idx: usize, max_snps: usize| -> Vec<SiteCounts> {
+            (0..panel.num_snps())
+                .map(|si| {
+                    if si >= max_snps {
+                        return SiteCounts::default();
+                    }
+                    match panel.cell_line_genotype(cl_idx, si) {
+                        CellLineGenotype::HomRef => SiteCounts::from_ref_alt(30, 0),
+                        CellLineGenotype::Het => SiteCounts::from_ref_alt(15, 15),
+                        CellLineGenotype::HomAlt => SiteCounts::from_ref_alt(0, 30),
+                        CellLineGenotype::Missing => SiteCounts::default(),
+                    }
+                })
+                .collect()
+        };
+
+        // Legacy 180-SNP file (slots 0..180 only) vs new 2,000-SNP file (slots 0..2000)
+        write_fp_sites_tsv_gz(&in_dir.join("K562_v017_180.fp_sites.tsv.gz"), panel, &make_counts(k562, 180), 1).unwrap();
+        write_fp_sites_tsv_gz(&in_dir.join("K562_v020_2k.fp_sites.tsv.gz"), panel, &make_counts(k562, 2000), 1).unwrap();
+        write_fp_sites_tsv_gz(&in_dir.join("A549_v020_2k.fp_sites.tsv.gz"), panel, &make_counts(a549, 2000), 1).unwrap();
+
+        let out = dir.path().join("out/compat");
+        let stats = run_cohort_qc(&[in_dir], &out, &CohortQcConfig::default()).unwrap();
+        assert_eq!(stats.num_fp_samples, 3);
+        let kin_txt = std::fs::read_to_string(append_path_suffix(&out, ".cohort_kinship.tsv")).unwrap();
+        let find_rel = |a: &str, b: &str| -> String {
+            for line in kin_txt.lines().skip(1) {
+                let cols: Vec<&str> = line.split('\t').collect();
+                if (cols[0] == a && cols[1] == b) || (cols[0] == b && cols[1] == a) {
+                    return cols[7].to_owned();
+                }
+            }
+            panic!("missing pair ({a}, {b}) in:\n{kin_txt}");
+        };
+        assert_eq!(find_rel("K562_v017_180", "K562_v020_2k"), "Same_Donor_or_CellLine");
+        assert_eq!(find_rel("K562_v017_180", "A549_v020_2k"), "Distinct");
+        assert_eq!(find_rel("K562_v020_2k", "A549_v020_2k"), "Distinct");
+    }
 }

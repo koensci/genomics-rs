@@ -4,9 +4,10 @@
 //! single-end, paired-end, interleaved, gzipped, or stdin (`-`) FASTQ/FASTA reads:
 //!
 //! 1. **Cell-line authentication & reference-free contamination estimation (`k = 25`)**:
-//!    Genotypes 178 genome-wide uniqueness-verified GRCh38 DepMap fingerprinting SNPs
-//!    (plus 26 GENCODE v50 spliced exon-junction SNP flanks) with exact SNP-base Phred
-//!    quality filtering and R1/R2 overlap deduplication, feeding [`authenticate_sample`].
+//!    Genotypes 1,998 genome-wide uniqueness-verified GRCh38 fingerprinting SNPs
+//!    (178/180 Broad DepMap + 1,820 stratified CCLE Birdseed exonic, promoter/TSS, and
+//!    genome-wide SNPs, plus 49 GENCODE v50 spliced exon-junction SNP flanks) with exact
+//!    SNP-base Phred quality filtering and R1/R2 overlap deduplication, feeding [`authenticate_sample`].
 //! 2. **Assay-aware genetic sex QC (`k = 25`)**:
 //!    Auto-detects RNA-seq vs DNA (WES vs WGS/ATAC/ChIP/Hi-C) via constitutive autosomal
 //!    splice-junction probes (`occ == 0` in genomic GRCh38) and classifies sex using
@@ -54,7 +55,7 @@ const GQPRB_VERSION: u32 = 1;
 const PROBE_K: usize = 25;
 const K25_MASK: u64 = (1u64 << 50) - 1;
 const K21_MASK: u64 = (1u64 << 42) - 1;
-/// 8,192 u64 words = 64 KiB L1-resident Bloom filter (~131 bits/key for 4,008 probes, FPR < 1e-11).
+/// 8,192 u64 words = 64 KiB L1-resident Bloom filter (~68 bits/key for 7,694 probes, FPR ~2e-6).
 const PROBE_BLOOM_WORDS: usize = 8_192;
 
 /// Probe category for assay-aware sex & normalization k-mers embedded in `builtin_kmer_qc_probes.bin.gz`.
@@ -105,7 +106,7 @@ impl ProbeClass {
 pub struct SnpKmerProbe {
     /// Canonical 2-bit encoded 25-mer (`fwd.min(rc)`).
     pub canon_kmer: u64,
-    /// Index into `builtin_depmap_panel().fp_snps()` (`0..180`).
+    /// Index into `builtin_depmap_panel().fp_snps()` (`0..2000`).
     pub snp_idx: u16,
     /// 0-based position of the SNP base within the genomic `+` orientation 25-mer (`0..25`).
     pub snp_offset: u8,
@@ -287,8 +288,9 @@ impl OwnedKmerQcProbes {
 static BUILTIN_KMER_QC_PROBES_GZ: &[u8] = include_bytes!("../data/builtin_kmer_qc_probes.bin.gz");
 
 /// Lazy-loaded (`OnceLock`) embedded GRCh38 uniqueness-verified `k = 25` QC probe table
-/// (~23.3 KiB compressed: 408 SNP REF/ALT probes covering 178/180 DepMap SNPs + 26 spliced
-/// exon-junction flanks, and 3,600 assay-aware sex/autosomal normalization probes).
+/// (~42.7 KiB compressed: 4,094 SNP REF/ALT probes covering 1,998/2,000 stratified GRCh38
+/// fingerprinting SNPs + 49 spliced exon-junction flanks, and 3,600 assay-aware sex/autosomal
+/// normalization probes).
 pub fn builtin_kmer_qc_probes() -> &'static OwnedKmerQcProbes {
     static CACHE: OnceLock<OwnedKmerQcProbes> = OnceLock::new();
     CACHE.get_or_init(|| {
@@ -536,7 +538,17 @@ impl<'a> FastqQcScanner<'a> {
     pub fn new(panels: FastqQcExternalPanels<'a>, min_bq: u8) -> Self {
         let probes = builtin_kmer_qc_probes();
         let builtin_fp = builtin_depmap_panel();
-        let fp_panel: &'a dyn FingerprintPanel = panels.fp_panel.unwrap_or(builtin_fp);
+        // When an external panel (e.g. a legacy 180-SNP `.gann` DB) has fewer SNPs than
+        // the built-in 2,000-SNP panel, retain the richer built-in panel for SNP genotyping
+        // and authentication while still using the external microbial/cross-species index.
+        let use_external_fp = panels
+            .fp_panel
+            .is_some_and(|ext| ext.num_snps() >= builtin_fp.num_snps());
+        let fp_panel: &'a dyn FingerprintPanel = if use_external_fp {
+            panels.fp_panel.unwrap()
+        } else {
+            builtin_fp
+        };
         let microbial: &'a MicrobialScreenIndex<'a> = match panels.microbial_index {
             Some(m) => m,
             None => builtin_microbial_screen(),
@@ -544,7 +556,7 @@ impl<'a> FastqQcScanner<'a> {
 
         // Map built-in SNP indices (0..builtin_fp.num_snps()) onto active fp_panel indices.
         let mut builtin_to_target: Vec<Option<u16>> = vec![None; builtin_fp.num_snps()];
-        if panels.fp_panel.is_none() {
+        if !use_external_fp {
             for (i, slot) in builtin_to_target.iter_mut().enumerate() {
                 *slot = Some(i as u16);
             }
@@ -893,7 +905,22 @@ impl<'a> FastqQcScanner<'a> {
             &self.probes.class_probe_counts,
         );
 
-        let fp_cfg = FingerprintConfig::for_profile(assay_inferred.fingerprint_profile());
+        let mut fp_cfg = FingerprintConfig::for_profile(assay_inferred.fingerprint_profile());
+        // Promoter-enriched chromatin libraries (ATAC-seq, H3K27ac ChIP-seq, CUT&Tag) can
+        // exceed the exonic/genomic enrichment ratio of `DnaWes` while remaining sparse at
+        // individual SNPs (`mean_dp ~ 1–3×`). Fall back to `AssayProfile::Chromatin` (which
+        // enables shallow-depth relaxation down to `min_dp = 1`) whenever a `DnaWes`-classified
+        // library has fewer than `min_sites_for_call` sites at `DP >= 5`.
+        if assay_inferred == InferredAssay::DnaWes {
+            let dp5_sites = acc
+                .site_counts
+                .iter()
+                .filter(|sc| sc.depth() >= fp_cfg.min_dp)
+                .count();
+            if dp5_sites < fp_cfg.min_sites_for_call {
+                fp_cfg = FingerprintConfig::for_profile(AssayProfile::Chromatin);
+            }
+        }
         let fingerprint = authenticate_sample(self.fp_panel, &acc.site_counts, &fp_cfg, None);
 
         // Compute covered SNP depth stats & non-PAR chrX het SNP counts
@@ -1628,7 +1655,16 @@ pub fn write_fastq_qc_outputs(
     }
 
     // 2. <out_prefix>.fp_sites.tsv.gz (SAMv1 BGZF, compatible with cohort-qc)
-    let active_fp: &dyn FingerprintPanel = fp_panel.unwrap_or_else(|| builtin_depmap_panel());
+    let builtin_fp = builtin_depmap_panel();
+    let active_fp: &dyn FingerprintPanel = match fp_panel {
+        Some(ext)
+            if ext.num_snps() >= builtin_fp.num_snps()
+                && ext.num_snps() == report.site_counts.len() =>
+        {
+            ext
+        }
+        _ => builtin_fp,
+    };
     write_fp_sites_tsv_gz(&fp_sites_tsv_gz, active_fp, &report.site_counts, 1)?;
 
     // 3. <out_prefix>.fingerprint.tsv
@@ -2514,5 +2550,76 @@ mod tests {
             std::fs::read(&p_t1.fp_sites_tsv_gz).unwrap(),
             std::fs::read(&p_t4.fp_sites_tsv_gz).unwrap()
         );
+    }
+
+    #[test]
+    fn test_external_smaller_fp_panel_retains_builtin_2k_panel() {
+        use crate::fingerprint::{CellLineGenotype, FpSnpMeta, InMemoryFingerprintPanel, OwnedCellLine};
+        use crate::microbial::{
+            pack_microbial_entry, MicrobialCategory, MicrobialPanelView, MicrobialTaxonInfo,
+        };
+
+        // Construct a smaller 180-SNP external panel (mimicking legacy 180-SNP `.gann` DBs)
+        // alongside a custom external microbial index.
+        let builtin = builtin_depmap_panel();
+        assert_eq!(builtin.num_snps(), 2000);
+        let snps: Vec<FpSnpMeta> = (0..180)
+            .map(|i| {
+                let (c, p) = builtin.snp_chrom_pos(i);
+                let (r, a) = builtin.snp_ref_alt_bases(i).unwrap();
+                FpSnpMeta {
+                    chrom: c.to_owned(),
+                    pos: p,
+                    ref_base: r,
+                    alt_base: a,
+                    maf: builtin.snp_maf(i),
+                    is_chrx: builtin.snp_is_chrx(i),
+                }
+            })
+            .collect();
+        let legacy_ext_fp = InMemoryFingerprintPanel {
+            snps,
+            cell_lines: vec![OwnedCellLine {
+                model_id: "ACH-LEGACY".to_owned(),
+                name: "LEGACY_LINE".to_owned(),
+                patient_id: "PT-LEG".to_owned(),
+                lineage: "Test".to_owned(),
+                synonyms: String::new(),
+                flags: 0,
+            }],
+            genotypes: vec![CellLineGenotype::HomRef; 180],
+        };
+
+        let custom_kmer = 0x0001_2345_6789_A000u64; // divisible by 32 (stride_shift=5)
+        let custom_kmers = [pack_microbial_entry(custom_kmer, 0)];
+        let ext_micro_view = MicrobialPanelView {
+            k: 25,
+            stride_shift: 5,
+            taxa: vec![MicrobialTaxonInfo {
+                name: "Mus_musculus".to_owned(),
+                accession: "GCF_000001635".to_owned(),
+                category: MicrobialCategory::CrossSpecies,
+                indexed_kmers: 1000,
+            }],
+            kmers: &custom_kmers,
+        };
+        let ext_micro = MicrobialScreenIndex::new(Some(ext_micro_view), |_, _| None);
+
+        let scanner = FastqQcScanner::new(
+            FastqQcExternalPanels {
+                fp_panel: Some(&legacy_ext_fp),
+                microbial_index: Some(&ext_micro),
+            },
+            20,
+        );
+        // Must retain the full built-in 2,000-SNP panel (~4,094 probes) AND use external microbial
+        assert!(
+            scanner.mapped_snp_probes() >= 3900,
+            "expected full 2k SNP probes retained, got {}",
+            scanner.mapped_snp_probes()
+        );
+        let acc = scanner.new_accum();
+        assert_eq!(acc.site_counts.len(), builtin.num_snps());
+        assert_eq!(acc.microbial.taxon_reads.len(), 1);
     }
 }

@@ -9,21 +9,35 @@ See `../../LICENSE` in the repository root for the full license text.
 2. Embedded Built-In Cell-Line Fingerprinting Panel
    (`data/builtin_depmap_grch38.fpdb.gz`) — CC BY 4.0 / Public Domain
 ---------------------------------------------------------------------
-`data/builtin_depmap_grch38.fpdb.gz` contains a compact GRCh38 cell-line
-authentication panel (180 fingerprinting SNPs across 1,057 human cell lines:
-1,042 DepMap/CCLE cancer cell lines plus 15 canonical non-DepMap workhorse
-cell lines) derived from:
+`data/builtin_depmap_grch38.fpdb.gz` contains a stratified GRCh38 cell-line
+authentication panel (2,000 fingerprinting SNPs across 1,067 human cell lines:
+1,042 DepMap/CCLE cancer cell lines, 15 canonical non-DepMap workhorse cell
+lines, and 10 net-new Ewing sarcoma cell lines, with `RH1` merged into `EW8`
+synonyms) derived from:
 
 - Broad Institute DepMap Public (`Model.csv` and public cell-line genotypes),
   licensed under Creative Commons Attribution 4.0 International (CC BY 4.0):
   https://depmap.org/portal/
   https://creativecommons.org/licenses/by/4.0/
 
+- Broad Institute Cancer Cell Line Encyclopedia (CCLE) Legacy Affymetrix
+  Genome-Wide Human SNP Array 6.0 Birdseed genotype calls
+  (`CCLE_SNP.Birdseed.Calls_2013-07-29.tar.gz`, 1,820 non-ambiguous A/G and
+  C/T transitions stratified across GENCODE v50 protein-coding exons,
+  promoter/TSS ±2.5 kb open-chromatin loci, and uniformly spaced autosomal
+  genome-wide loci), licensed under Creative Commons Attribution 4.0
+  International (CC BY 4.0):
+  https://data.broadinstitute.org/ccle_legacy_data/dna_copy_number/
+  https://creativecommons.org/licenses/by/4.0/
+
 - 15 canonical non-DepMap workhorse cell lines (`HEK293T`, `HeLa`, `H9`,
   `MCF10A`, `hTERT-RPE1`, `H1`, `HAP1`, `IMR-90`, `GM12878`, `BEAS-2B`,
-  `HUDEP-2`, `HaCaT`, `MRC-5`, `SUM159PT`, `WI-38`), genotyped from public
-  NCBI SRA / ENA sequencing data (Public Domain):
+  `HUDEP-2`, `HaCaT`, `MRC-5`, `SUM159PT`, `WI-38`) and 10 net-new Ewing
+  sarcoma cell lines (`CHLA-10`, `CHLA-25`, `TC-106`, `EW-1`, `EW-3`, `EW-7`,
+  `EW-22`, `EW-24`, `MIC`, `POE`; BioProject `PRJNA610192`), genotyped from
+  open-access public NCBI SRA / ENA sequencing data (Public Domain):
   https://www.ncbi.nlm.nih.gov/sra
+  https://www.ncbi.nlm.nih.gov/bioproject/PRJNA610192
 
 - SIB Swiss Institute of Bioinformatics Cellosaurus (`CVCL_*` identifiers,
   cell-line synonyms, and donor/patient clustering metadata), licensed under
@@ -45,13 +59,14 @@ https://www.ncbi.nlm.nih.gov/refseq/
    (`data/builtin_kmer_qc_probes.bin.gz`) — Public Domain / CC BY 4.0
 ---------------------------------------------------------------------
 `data/builtin_kmer_qc_probes.bin.gz` contains genome-wide uniqueness-verified
-canonical 25-mer probes (178/180 DepMap fingerprinting SNPs + 26 spliced
-exon-junction SNP flanks + 3,600 assay-aware sex and autosomal normalization
-probes) derived from:
+canonical 25-mer probes (4,094 SNP REF/ALT probes covering 1,998/2,000
+stratified GRCh38 fingerprinting SNPs + 49 spliced exon-junction SNP flanks +
+3,600 assay-aware sex and autosomal normalization probes) derived from:
 
 - Genome Reference Consortium Human Build 38 (GRCh38 / RefSeq, Public Domain):
   https://www.ncbi.nlm.nih.gov/grc/human
 - GENCODE Release 50 human gene annotation (EMBL-EBI, open access):
   https://www.gencodegenes.org/
-- Fingerprinting SNP loci from Broad Institute DepMap Public (CC BY 4.0):
+- Fingerprinting SNP loci from Broad Institute DepMap Public and CCLE Legacy
+  Affymetrix SNP 6.0 (CC BY 4.0):
   https://depmap.org/portal/

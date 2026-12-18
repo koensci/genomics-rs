@@ -391,7 +391,7 @@ fn robust_af_ll(k: u32, n: u32, expected_af: f64, rho: f64) -> f64 {
 ///
 /// Accepts `(minor_count, dp, pop_other_af)` observations or computes them directly from
 /// `&[SiteCounts]` + per-site population MAFs (`&[f32]`) on autosomal sites (`!is_chrx`).
-pub fn estimate_verifybamid_contam(
+pub fn estimate_ref_free_contam(
     site_counts: &[SiteCounts],
     mafs: &[f32],
     is_chrx: &[bool],
@@ -554,6 +554,18 @@ pub fn estimate_verifybamid_contam(
     }
 }
 
+/// Deprecated alias for [`estimate_ref_free_contam`].
+#[deprecated(since = "0.2.0", note = "use `estimate_ref_free_contam` instead")]
+pub fn estimate_verifybamid_contam(
+    site_counts: &[SiteCounts],
+    mafs: &[f32],
+    is_chrx: &[bool],
+    min_dp: u32,
+    seq_err: f64,
+) -> RefFreeContamReport {
+    estimate_ref_free_contam(site_counts, mafs, is_chrx, min_dp, seq_err)
+}
+
 #[derive(Copy, Clone, Debug)]
 struct FpObsSite {
     fp_idx: usize,
@@ -595,7 +607,7 @@ pub fn authenticate_sample_with_contam_sites<P: FingerprintPanel + ?Sized>(
         let extra_counts: Vec<SiteCounts> = extra.iter().map(|&(_, c)| c).collect();
         let extra_mafs: Vec<f32> = extra.iter().map(|&(m, _)| m).collect();
         let extra_is_x = vec![false; extra.len()];
-        estimate_verifybamid_contam(
+        estimate_ref_free_contam(
             &extra_counts,
             &extra_mafs,
             &extra_is_x,
@@ -605,7 +617,7 @@ pub fn authenticate_sample_with_contam_sites<P: FingerprintPanel + ?Sized>(
     } else {
         let mafs: Vec<f32> = (0..n_avail).map(|i| panel.snp_maf(i)).collect();
         let is_x: Vec<bool> = (0..n_avail).map(|i| panel.snp_is_chrx(i)).collect();
-        estimate_verifybamid_contam(
+        estimate_ref_free_contam(
             &site_counts[..n_avail],
             &mafs,
             &is_x,
@@ -947,7 +959,8 @@ fn panel_lines_same_donor<P: FingerprintPanel + ?Sized>(
             opp_hom += 1;
         }
     }
-    shared >= 30 && opp_hom <= 1 && (equal as f64) / (shared as f64) >= 0.90
+    let max_opp_hom = (shared / 200).max(1);
+    shared >= 30 && opp_hom <= max_opp_hom && (equal as f64) / (shared as f64) >= 0.90
 }
 
 fn resolve_opaque_line_name<'a, P: FingerprintPanel + ?Sized>(
@@ -995,7 +1008,8 @@ fn resolve_opaque_line_name<'a, P: FingerprintPanel + ?Sized>(
                 opp_hom += 1;
             }
         }
-        if shared >= 30 && opp_hom <= 1 {
+        let max_opp_hom = (shared / 200).max(1);
+        if shared >= 30 && opp_hom <= max_opp_hom {
             let conc = (equal as f64) / (shared as f64);
             if conc >= 0.90
                 && best.is_none_or(|(bc, bs, bni)| {
@@ -1046,9 +1060,15 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
     ref_free_contam: &RefFreeContamReport,
     cfg: &FingerprintConfig,
 ) -> Option<MixtureCall> {
-    if scored.len() < 2 || sites.len() < 20 {
+    // 2-line mixture deconvolution requires sufficient per-site read depth (`dp >= 5`) to
+    // distinguish minor-allele mixture reads from sequencing errors or allelic dropout.
+    // Ultra-shallow chromatin/Hi-C libraries relaxed to `min_dp = 1..4` must never emit
+    // spurious `Cross_Contaminated` calls from single-read sites.
+    let deep_sites: Vec<FpObsSite> = sites.iter().copied().filter(|s| s.dp >= 5).collect();
+    if scored.len() < 2 || deep_sites.len() < 20 {
         return None;
     }
+    let sites = deep_sites.as_slice();
     let eps = cfg.seq_err.clamp(0.001, 0.01);
     let rho = cfg.het_rho;
     let ln10 = std::f64::consts::LN_10;
@@ -1085,6 +1105,12 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
         (cfg.min_confirm_lod * 0.5).max(5.0)
     };
 
+    // Total Beta-Binomial HWE population null log-likelihood across all observed sites.
+    // Every candidate model evaluates ALL sites in `sites`, contributing `s.ll_null_bb` (zero
+    // log-likelihood ratio) whenever a cell line's genotype is Missing at site `s`, so models
+    // with differing missingness (e.g. 180-SNP vs 2,000-SNP lines) remain strictly comparable.
+    let ll_null_all: f64 = sites.iter().map(|s| s.ll_null_bb).sum();
+
     // Compute best single-line Beta-Binomial log-likelihood across top candidates so BIC always
     // compares any 2-line mixture against the BEST single-line explanation (preventing a poor
     // runner-up `scored[1]` from winning via an artificially inflated delta_bic!).
@@ -1094,11 +1120,12 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
         let mut ll_s = 0.0f64;
         let mut n_s = 0usize;
         for s in sites {
-            let Some(da) = panel.cell_line_genotype(cl_a, s.fp_idx).dosage() else {
-                continue;
-            };
-            ll_s += robust_af_ll(s.k_alt, s.dp, da.clamp(eps, 1.0 - eps), rho);
-            n_s += 1;
+            if let Some(da) = panel.cell_line_genotype(cl_a, s.fp_idx).dosage() {
+                ll_s += robust_af_ll(s.k_alt, s.dp, da.clamp(eps, 1.0 - eps), rho);
+                n_s += 1;
+            } else {
+                ll_s += s.ll_null_bb;
+            }
         }
         if n_s >= 20 && ll_s > best_single_ll {
             best_single_ll = ll_s;
@@ -1127,16 +1154,15 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
         }
 
         let mut ll_single_a = 0.0f64;
-        let mut ll_null_a = 0.0f64;
         let mut n_a = 0usize;
         for s in sites {
-            let Some(da) = panel.cell_line_genotype(cl_a, s.fp_idx).dosage() else {
-                continue;
-            };
-            let af0 = da.clamp(eps, 1.0 - eps);
-            ll_single_a += robust_af_ll(s.k_alt, s.dp, af0, rho);
-            ll_null_a += s.ll_null_bb;
-            n_a += 1;
+            if let Some(da) = panel.cell_line_genotype(cl_a, s.fp_idx).dosage() {
+                let af0 = da.clamp(eps, 1.0 - eps);
+                ll_single_a += robust_af_ll(s.k_alt, s.dp, af0, rho);
+                n_a += 1;
+            } else {
+                ll_single_a += s.ll_null_bb;
+            }
         }
         if n_a < 20 {
             continue;
@@ -1168,6 +1194,7 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
                     let mut informative = 0usize;
                     for s in sites {
                         let Some(da) = panel.cell_line_genotype(cl_a, s.fp_idx).dosage() else {
+                            ll += s.ll_null_bb;
                             continue;
                         };
                         let db = panel
@@ -1220,7 +1247,7 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
                 // Compare against BOTH best single-line model AND HWE population null
                 let ref_single_ll = ll_single_a.max(best_single_ll);
                 let delta_bic = 2.0 * (best_ll - ref_single_ll) - bic_pen;
-                let mix_lod = (best_ll - ll_null_a) / ln10;
+                let mix_lod = (best_ll - ll_null_all) / ln10;
                 if delta_bic < cfg.min_mixture_delta_bic || mix_lod < min_mix_lod {
                     return None;
                 }
@@ -1235,6 +1262,7 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
                 let mut max_generic_gain = 0.0f64;
                 for s in sites {
                     let Some(da) = panel.cell_line_genotype(cl_a, s.fp_idx).dosage() else {
+                        ll_generic += s.ll_null_bb;
                         continue;
                     };
                     let db = panel
@@ -2733,9 +2761,10 @@ impl FingerprintPanel for OwnedFpPanel {
 
 static BUILTIN_DEPMAP_FPDB_GZ: &[u8] = include_bytes!("../data/builtin_depmap_grch38.fpdb.gz");
 
-/// Lazy-loaded (`OnceLock`) built-in GRCh38 DepMap/CCLE + workhorse cell-line authentication panel
-/// (`180` GRCh38 fingerprinting SNPs × `1,057` cell lines: 1,042 DepMap/CCLE + 15 canonical
-/// non-DepMap workhorse lines, ~65 KiB compressed).
+/// Lazy-loaded (`OnceLock`) built-in GRCh38 DepMap/CCLE + workhorse + Ewing cell-line authentication
+/// panel (`2,000` stratified GRCh38 fingerprinting SNPs × `1,067` cell lines: 1,042 DepMap/CCLE +
+/// 15 canonical non-DepMap workhorse lines + 10 net-new Ewing sarcoma lines from `PRJNA610192`, with
+/// `RH1` merged as a synonym of `EW8`; ~468 KiB compressed).
 ///
 /// Zero external files required; pass directly to [`authenticate_sample`],
 /// [`authenticate_sample_with_contam_sites`], and [`write_fp_sites_tsv_gz`].
@@ -3085,8 +3114,8 @@ mod tests {
         let t0 = std::time::Instant::now();
         let panel = builtin_depmap_panel();
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(panel.num_fp_sites(), 180);
-        assert_eq!(panel.num_cell_lines(), 1057);
+        assert_eq!(panel.num_fp_sites(), 2000);
+        assert_eq!(panel.num_cell_lines(), 1067);
         assert!(elapsed_ms < 500.0, "unexpectedly slow fpdb init: {elapsed_ms:.2} ms");
 
         // Verify iconic DepMap cell lines exist and authenticate to exact #1 match with high LOD
@@ -3710,10 +3739,10 @@ mod tests {
     #[test]
     fn test_builtin_workhorse_15_lines_present_zero_collisions_and_auth() {
         let panel = builtin_depmap_panel();
-        assert_eq!(panel.num_fp_sites(), 180);
-        assert_eq!(panel.num_cell_lines(), 1057);
+        assert_eq!(panel.num_fp_sites(), 2000);
+        assert_eq!(panel.num_cell_lines(), 1067);
 
-        let expected_workhorse: [(&str, &str); 15] = [
+        let expected_workhorse: [(&str, &str); 25] = [
             ("CVCL_0063", "HEK293T"),
             ("CVCL_0030", "HeLa"),
             ("CVCL_9773", "H9"),
@@ -3729,21 +3758,46 @@ mod tests {
             ("CVCL_0440", "MRC-5"),
             ("CVCL_5423", "SUM159PT"),
             ("CVCL_0579", "WI-38"),
+            // 10 net-new PRJNA610192 Ewing sarcoma lines (RH1 merged into EW8 synonyms)
+            ("ACH-001029", "CHLA-10"),
+            ("CVCL_M152", "CHLA-25"),
+            ("ACH-001283", "TC-106"),
+            ("ACH-002110", "EW-1"),
+            ("ACH-002118", "EW-3"),
+            ("ACH-002119", "EW-7"),
+            ("ACH-002116", "EW-22"),
+            ("ACH-002117", "EW-24"),
+            ("CVCL_EI96", "MIC"),
+            ("CVCL_EJ01", "POE"),
         ];
 
-        let mut wh_indices = Vec::with_capacity(15);
+        // Verify EW8 carries RH1 synonym (genetically identical at 98.7% IBS)
+        let ew8_idx = (0..panel.num_cell_lines())
+            .find(|&i| panel.cell_line_info(i).model_id == "ACH-000499")
+            .expect("EW8 (ACH-000499) missing");
+        assert!(
+            panel.cell_line_info(ew8_idx).synonyms.contains("RH1"),
+            "expected EW8 synonyms to contain RH1, got {:?}",
+            panel.cell_line_info(ew8_idx).synonyms
+        );
+
+        let mut wh_indices = Vec::with_capacity(25);
         for &(model_id, name) in &expected_workhorse {
             let ci = (0..panel.num_cell_lines())
                 .find(|&i| panel.cell_line_info(i).model_id == model_id)
-                .unwrap_or_else(|| panic!("workhorse {model_id} ({name}) missing from built-in panel"));
+                .unwrap_or_else(|| panic!("added line {model_id} ({name}) missing from built-in panel"));
             let info = panel.cell_line_info(ci);
             assert_eq!(info.name, name, "name mismatch for {model_id}");
             wh_indices.push(ci);
         }
 
-        // Verify zero collisions among the 15 workhorse lines (105 pairs) and against all 1,042
-        // existing DepMap lines (15,630 pairs).
+        // Verify zero collisions among the 25 added/updated lines and against all 1,042 DepMap lines.
         let is_collision = |a: usize, b: usize| -> bool {
+            let pa = panel.cell_line_info(a).patient_id;
+            let pb = panel.cell_line_info(b).patient_id;
+            if !pa.is_empty() && pa == pb {
+                return false;
+            }
             let mut shared = 0usize;
             let mut conc = 0usize;
             let mut opp_hom = 0usize;
@@ -3763,7 +3817,8 @@ mod tests {
                     opp_hom += 1;
                 }
             }
-            shared >= 30 && opp_hom <= 1 && (conc as f64) / (shared as f64) >= 0.85
+            let max_oh = (shared / 200).max(1);
+            shared >= 30 && opp_hom <= max_oh && (conc as f64) / (shared as f64) >= 0.85
         };
 
         for (i, &wi) in wh_indices.iter().enumerate() {
@@ -3778,7 +3833,7 @@ mod tests {
             for di in 0..1042 {
                 assert!(
                     !is_collision(wi, di),
-                    "collision between workhorse {} and DepMap {} ({})",
+                    "collision between {} and DepMap {} ({})",
                     panel.cell_line_info(wi).name,
                     panel.cell_line_info(di).name,
                     panel.cell_line_info(di).model_id
@@ -3786,8 +3841,12 @@ mod tests {
             }
         }
 
-        // Verify GM12878 and HeLa queries authenticate cleanly as ConfirmedMatch
-        for &(model_id, expected_name) in &[("CVCL_7526", "GM12878"), ("CVCL_0030", "HeLa")] {
+        // Verify GM12878, HeLa, and CHLA-10 queries authenticate cleanly as ConfirmedMatch
+        for &(model_id, expected_name) in &[
+            ("CVCL_7526", "GM12878"),
+            ("CVCL_0030", "HeLa"),
+            ("ACH-001029", "CHLA-10"),
+        ] {
             let ci = (0..panel.num_cell_lines())
                 .find(|&i| panel.cell_line_info(i).model_id == model_id)
                 .unwrap();
@@ -3918,5 +3977,39 @@ mod tests {
         let mix = rep_mix.mixture.expect("expected 5% GM12878+K-562 mixture call");
         assert_eq!(mix.primary_name, "GM12878");
         assert_eq!(mix.contaminant_name, "K-562");
+    }
+
+    #[test]
+    fn test_ultra_shallow_chromatin_dp1_never_calls_spurious_mixture() {
+        let panel = builtin_depmap_panel();
+        let k562_ci = (0..panel.num_cell_lines())
+            .find(|&i| panel.cell_line_info(i).name == "K-562")
+            .expect("K-562 in built-in panel");
+        let mut rng = 0xC40A_7100_0001u64;
+        // Simulate 250 sparse DP=1..2 chromatin sites on pure K-562 with 4% noise
+        let counts: Vec<SiteCounts> = (0..panel.num_snps())
+            .map(|si| {
+                if si % 8 != 0 {
+                    return SiteCounts::default();
+                }
+                let Some(da) = panel.cell_line_genotype(k562_ci, si).dosage() else {
+                    return SiteCounts::default();
+                };
+                let dp = if si % 16 == 0 { 2u32 } else { 1u32 };
+                let p = da * 0.96 + (1.0 - da) * 0.04;
+                let alt = sim_binom(dp, p, &mut rng);
+                SiteCounts::from_ref_alt(dp - alt, alt)
+            })
+            .collect();
+        let cfg = FingerprintConfig::for_profile(AssayProfile::Chromatin);
+        let rep = authenticate_sample(panel, &counts, &cfg, None);
+        assert_ne!(
+            rep.status,
+            FingerprintStatus::CrossContaminated,
+            "DP=1..2 chromatin must never call spurious Cross_Contaminated (mix={:?})",
+            rep.mixture
+        );
+        assert!(rep.mixture.is_none());
+        assert_eq!(rep.top_matches[0].name, "K-562");
     }
 }
