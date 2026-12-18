@@ -957,7 +957,7 @@ impl<'a> FastqQcScanner<'a> {
         let mut mouse_reads = 0u64;
         for t in &microbial.all_detected {
             let lname = t.name.to_ascii_lowercase();
-            if lname.contains("mus_musculus") || lname.contains("mouse") {
+            if t.status != "Trace" && (lname.contains("mus_musculus") || lname.contains("mouse")) {
                 mouse_reads = mouse_reads.saturating_add(t.reads);
             }
             if t.role == "Vector" {
@@ -1103,7 +1103,7 @@ fn classify_sex_from_probes(
             0.0
         };
 
-        let male_y = chry_rna_frags >= 5 && chry_rna_distinct >= 3 && chry_rpm >= 10.0;
+        let male_y = chry_rna_frags >= 10 && chry_rna_distinct >= 6 && chry_rpm >= 20.0;
         let female_xist = xist_frags >= 5 && xist_distinct >= 3 && xist_rpm >= 10.0;
         let female_x_het = chrx_covered_snps >= 4 && chrx_het_snps >= 2 && chrx_het_rate >= 0.15;
 
@@ -1842,6 +1842,23 @@ mod tests {
         assert_eq!(rep.assay_inferred, InferredAssay::Rna);
         assert_eq!(rep.sex.inferred_sex, "Female");
 
+        // 3c. XIST-silenced female with trace male bleed (11.0 RPM across only 4 distinct chrY probes)
+        //     must remain Uncertain, NOT Male!
+        let mut acc = scanner.new_accum();
+        for i in 0..80 {
+            scanner.scan_pair_into(&decode_25mer(hk[i % hk.len()]), &q, &[], &[], &mut acc);
+        }
+        for i in 0..30 {
+            scanner.scan_pair_into(&decode_25mer(sj[i % sj.len()]), &q, &[], &[], &mut acc);
+        }
+        for i in 0..11 {
+            scanner.scan_pair_into(&decode_25mer(chry_rna[i % 4]), &q, &[], &[], &mut acc);
+        }
+        acc.reads_scanned = 1_000_000; // 11.0 RPM across 4 distinct chrY probes
+        let rep = scanner.finalize(acc, &cfg, false);
+        assert_eq!(rep.assay_inferred, InferredAssay::Rna);
+        assert_eq!(rep.sex.inferred_sex, "Uncertain");
+
         // 2. RNA Male (Auto -> RNA, Male)
         let mut acc = scanner.new_accum();
         for i in 0..80 {
@@ -1908,6 +1925,23 @@ mod tests {
         let rep = scanner.finalize(acc, &cfg, false);
         assert_eq!(rep.assay_inferred, InferredAssay::Rna);
         assert_eq!(rep.sex.inferred_sex, "Female");
+
+        // 3c. XIST-silenced female with trace male bleed (11.0 RPM across only 4 distinct chrY probes)
+        //     must remain Uncertain, NOT Male!
+        let mut acc = scanner.new_accum();
+        for i in 0..80 {
+            scanner.scan_pair_into(&decode_25mer(hk[i % hk.len()]), &q, &[], &[], &mut acc);
+        }
+        for i in 0..30 {
+            scanner.scan_pair_into(&decode_25mer(sj[i % sj.len()]), &q, &[], &[], &mut acc);
+        }
+        for i in 0..11 {
+            scanner.scan_pair_into(&decode_25mer(chry_rna[i % 4]), &q, &[], &[], &mut acc);
+        }
+        acc.reads_scanned = 1_000_000; // 11.0 RPM across 4 distinct chrY probes
+        let rep = scanner.finalize(acc, &cfg, false);
+        assert_eq!(rep.assay_inferred, InferredAssay::Rna);
+        assert_eq!(rep.sex.inferred_sex, "Uncertain");
 
         // 4. DNA WGS/ATAC Male (Auto -> DNA, XY)
         let mut acc = scanner.new_accum();
@@ -2043,6 +2077,47 @@ mod tests {
             "expected Cas9 top hit, got {}",
             rep.vector_top_hit
         );
+
+        // Verify Mouse_Pct is gated on non-Trace status (0.07% narrow bleed -> 0.000%;
+        // broad 1.93% mouse hit -> exact percentage)
+        let mouse_panel = crate::microbial::MicrobialPanelView {
+            k: 25,
+            stride_shift: 3,
+            taxa: vec![crate::microbial::MicrobialTaxonInfo {
+                name: "Mus_musculus".to_owned(),
+                accession: "GRCm39".to_owned(),
+                category: crate::microbial::MicrobialCategory::CrossSpecies,
+                indexed_kmers: 437_440,
+            }],
+            kmers: &[],
+        };
+        let mouse_screen = MicrobialScreenIndex::new(Some(mouse_panel), |_, _| None);
+        let mouse_scanner = FastqQcScanner::new(
+            FastqQcExternalPanels {
+                fp_panel: None,
+                microbial_index: Some(&mouse_screen),
+            },
+            20,
+        );
+        // Narrow Trace bleed: 2,353 reads / 307 unique k-mers (0.07% breadth) out of 8.288M reads
+        let mut acc_trace = mouse_scanner.new_accum();
+        acc_trace.reads_scanned = 8_288_000;
+        acc_trace.microbial.taxon_reads[0] = 2_353;
+        for k in 0..307u32 {
+            acc_trace.microbial.taxon_unique_kmers[0].insert(k);
+        }
+        let rep_trace = mouse_scanner.finalize(acc_trace, &cfg, true);
+        assert_eq!(rep_trace.mouse_pct, 0.0);
+
+        // Broad Contaminated mouse spike-in: 20,000 reads / 8,437 unique k-mers (1.93% breadth) out of 2M reads = 1.000%
+        let mut acc_broad = mouse_scanner.new_accum();
+        acc_broad.reads_scanned = 2_000_000;
+        acc_broad.microbial.taxon_reads[0] = 20_000;
+        for k in 0..8_437u32 {
+            acc_broad.microbial.taxon_unique_kmers[0].insert(k);
+        }
+        let rep_broad = mouse_scanner.finalize(acc_broad, &cfg, true);
+        assert!((rep_broad.mouse_pct - 1.0).abs() < 1e-6);
     }
 
     #[test]

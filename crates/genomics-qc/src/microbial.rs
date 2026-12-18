@@ -1010,10 +1010,15 @@ pub fn summarize_microbial(
                     ("Virus", st)
                 }
                 MicrobialCategory::CrossSpecies => {
-                    let st = if rpm >= 250.0 && uk >= 200 {
+                    // Genome-breadth guard preventing conserved single-locus bleed-through
+                    // (e.g. ~300 unique k-mers / 0.07% mouse breadth in pure human RNA-seq)
+                    // from being called Contaminated, while preserving real ChIP-Rx / PDX hits.
+                    let broad_xsp =
+                        uk >= 1_000 && (t.indexed_kmers == 0 || breadth_pct >= 0.25);
+                    let st = if rpm >= 250.0 && broad_xsp {
                         xsp_hits.push((t.name.clone(), reads, rpm, "Contaminated"));
                         "Contaminated"
-                    } else if rpm >= 50.0 && uk >= 100 {
+                    } else if rpm >= 50.0 && broad_xsp {
                         xsp_hits.push((t.name.clone(), reads, rpm, "Low_Trace"));
                         "Low_Trace"
                     } else {
@@ -1384,5 +1389,70 @@ mod tests {
         assert_eq!(acc.vector_reads[cas9_idx], 1);
         assert!(screen.contains_bloom(myco_kms[0]));
         assert_eq!(screen.lookup_kmer(ebv_kms[0]).map(|(_, t)| t), Some(ebv_tid));
+    }
+
+    #[test]
+    fn test_cross_species_genome_breadth_and_unique_kmer_floor() {
+        let panel = MicrobialPanelView {
+            k: 25,
+            stride_shift: 3,
+            taxa: vec![MicrobialTaxonInfo {
+                name: "Mus_musculus".to_owned(),
+                accession: "GRCm39".to_owned(),
+                category: MicrobialCategory::CrossSpecies,
+                indexed_kmers: 437_440,
+            }],
+            kmers: &[],
+        };
+        let screen = MicrobialScreenIndex::new(Some(panel), |_, _| None);
+
+        // 1. Conserved single-locus bleed-through in pure human K562 RNA-seq:
+        //    2,353 reads (283.9 RPM), only 307 unique k-mers (0.070% breadth) -> MUST be Trace!
+        let mut acc_bleed = MicrobialAccum::new(1);
+        acc_bleed.taxon_reads[0] = 2_353;
+        for k in 0..307u32 {
+            acc_bleed.taxon_unique_kmers[0].insert(k);
+        }
+        let rep_bleed =
+            summarize_microbial(&screen, &acc_bleed, 8_288_000, SpikeInSpecies::None, 500);
+        assert_eq!(rep_bleed.cross_species_hits_summary, "None");
+        assert_eq!(rep_bleed.all_detected[0].status, "Trace");
+
+        // 2. Borderline: 1,050 unique k-mers but 0.240% breadth (< 0.25%) -> still Trace!
+        let mut acc_narrow = MicrobialAccum::new(1);
+        acc_narrow.taxon_reads[0] = 3_000;
+        for k in 0..1_050u32 {
+            acc_narrow.taxon_unique_kmers[0].insert(k);
+        }
+        let rep_narrow =
+            summarize_microbial(&screen, &acc_narrow, 5_000_000, SpikeInSpecies::None, 500);
+        assert_eq!(rep_narrow.cross_species_hits_summary, "None");
+        assert_eq!(rep_narrow.all_detected[0].status, "Trace");
+
+        // 3. Real mouse ChIP-Rx spike-in: 8,437 unique k-mers (1.93% breadth), >250 RPM -> Contaminated!
+        let mut acc_spike = MicrobialAccum::new(1);
+        acc_spike.taxon_reads[0] = 15_000;
+        for k in 0..8_437u32 {
+            acc_spike.taxon_unique_kmers[0].insert(k);
+        }
+        let rep_spike =
+            summarize_microbial(&screen, &acc_spike, 10_000_000, SpikeInSpecies::None, 500);
+        assert_eq!(rep_spike.all_detected[0].status, "Contaminated");
+        assert!(rep_spike
+            .cross_species_hits_summary
+            .contains("Mus_musculus:Contaminated"));
+
+        // 4. Moderate breadth + moderate RPM (50–250 RPM, 1,200 unique k-mers / 0.274% breadth) -> Low_Trace!
+        let mut acc_low = MicrobialAccum::new(1);
+        acc_low.taxon_reads[0] = 1_200;
+        for k in 0..1_200u32 {
+            acc_low.taxon_unique_kmers[0].insert(k);
+        }
+        let rep_low =
+            summarize_microbial(&screen, &acc_low, 10_000_000, SpikeInSpecies::None, 500);
+        assert_eq!(rep_low.all_detected[0].status, "Low_Trace");
+        assert!(rep_low
+            .cross_species_hits_summary
+            .contains("Mus_musculus:Low_Trace"));
     }
 }

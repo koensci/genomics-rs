@@ -765,7 +765,7 @@ pub fn authenticate_sample_with_contam_sites<P: FingerprintPanel + ?Sized>(
             .then_with(|| a.model_id.cmp(&b.model_id))
     });
 
-    let mixture = solve_mixture_top2(panel, &scored, &sites, cfg);
+    let mixture = solve_mixture_top2(panel, &scored, &sites, &ref_free_contam, cfg);
     scored.truncate(cfg.top_k.max(1));
 
     let min_lod_confirm = if sites_covered >= 30 {
@@ -807,10 +807,26 @@ pub fn authenticate_sample_with_contam_sites<P: FingerprintPanel + ?Sized>(
     }
 }
 
+#[inline]
+fn site_has_minor_support(minor_reads: u32, dp: u32) -> bool {
+    if dp == 0 {
+        return false;
+    }
+    if dp >= 25 {
+        minor_reads >= 2 && (minor_reads as f64) / (dp as f64) >= 0.025
+    } else {
+        // At moderate depth (e.g. 10–24x RNA-seq), a single minor read is >= 4% VAF,
+        // preserving sensitivity for genuine 5% mixtures while deep WES (>= 25x)
+        // strictly requires >= 2 reads and >= 2.5% VAF.
+        minor_reads >= 1
+    }
+}
+
 fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
     panel: &P,
     scored: &[CellLineMatch],
     sites: &[FpObsSite],
+    ref_free_contam: &RefFreeContamReport,
     cfg: &FingerprintConfig,
 ) -> Option<MixtureCall> {
     if scored.len() < 2 || sites.len() < 20 {
@@ -819,25 +835,25 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
     let eps = cfg.seq_err.clamp(0.001, 0.01);
     let rho = cfg.het_rho;
     let ln10 = std::f64::consts::LN_10;
+    let min_support_loci = cfg.min_mixture_loci.max(8);
+    let ref_free_clean = ref_free_contam.hom_sites_tested >= 15
+        && (ref_free_contam.status == "Clean" || ref_free_contam.estimated_alpha < 0.02);
 
     // Check homozygous minor-allele sites on top line BEFORE pure-line early exit so 5–14% mixtures
     // (whose minor AF stays below the 0.15 concordance threshold) are never skipped!
     let top_ci = scored[0].cell_line_idx;
     let top_minor_hom = sites
         .iter()
-        .filter(|s| {
-            let vaf = (s.k_alt as f64) / (s.dp as f64);
-            match panel.cell_line_genotype(top_ci, s.fp_idx) {
-                CellLineGenotype::HomRef => s.k_alt >= 2 && vaf >= 0.025,
-                CellLineGenotype::HomAlt => (s.dp - s.k_alt) >= 2 && (1.0 - vaf) >= 0.025,
-                _ => false,
-            }
+        .filter(|s| match panel.cell_line_genotype(top_ci, s.fp_idx) {
+            CellLineGenotype::HomRef => site_has_minor_support(s.k_alt, s.dp),
+            CellLineGenotype::HomAlt => site_has_minor_support(s.dp - s.k_alt, s.dp),
+            _ => false,
         })
         .count();
     if scored[0].lod_score >= 10.0
         && scored[0].concordance >= 0.96
         && scored[0].opp_hom_count == 0
-        && top_minor_hom < cfg.min_mixture_loci
+        && top_minor_hom < min_support_loci
     {
         return None;
     }
@@ -852,6 +868,26 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
         (cfg.min_confirm_lod * 0.5).max(5.0)
     };
 
+    // Compute best single-line Beta-Binomial log-likelihood across top candidates so BIC always
+    // compares any 2-line mixture against the BEST single-line explanation (preventing a poor
+    // runner-up `scored[1]` from winning via an artificially inflated delta_bic!).
+    let mut best_single_ll = f64::NEG_INFINITY;
+    for prim in scored.iter().take(n_prim) {
+        let cl_a = prim.cell_line_idx;
+        let mut ll_s = 0.0f64;
+        let mut n_s = 0usize;
+        for s in sites {
+            let Some(da) = panel.cell_line_genotype(cl_a, s.fp_idx).dosage() else {
+                continue;
+            };
+            ll_s += robust_af_ll(s.k_alt, s.dp, da.clamp(eps, 1.0 - eps), rho);
+            n_s += 1;
+        }
+        if n_s >= 20 && ll_s > best_single_ll {
+            best_single_ll = ll_s;
+        }
+    }
+
     for prim in scored.iter().take(n_prim) {
         let cl_a = prim.cell_line_idx;
         let a_pid = &prim.patient_id;
@@ -859,18 +895,17 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
         let mut a_hom_minor: Vec<(&FpObsSite, CellLineGenotype)> = Vec::new();
         for s in sites {
             let ga = panel.cell_line_genotype(cl_a, s.fp_idx);
-            let vaf = (s.k_alt as f64) / (s.dp as f64);
             match ga {
-                CellLineGenotype::HomRef if s.k_alt >= 2 && vaf >= 0.025 => {
+                CellLineGenotype::HomRef if site_has_minor_support(s.k_alt, s.dp) => {
                     a_hom_minor.push((s, ga));
                 }
-                CellLineGenotype::HomAlt if (s.dp - s.k_alt) >= 2 && (1.0 - vaf) >= 0.025 => {
+                CellLineGenotype::HomAlt if site_has_minor_support(s.dp - s.k_alt, s.dp) => {
                     a_hom_minor.push((s, ga));
                 }
                 _ => {}
             }
         }
-        if a_hom_minor.len() < cfg.min_mixture_loci {
+        if a_hom_minor.len() < min_support_loci {
             continue;
         }
 
@@ -899,7 +934,7 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
                 if !a_pid.is_empty() && cl_b_info.patient_id == a_pid.as_str() {
                     return None;
                 }
-                // Discordant-hom gate: B must explain >= min_mixture_loci of A's minor-allele hom sites
+                // Discordant-hom gate: B must explain >= min_support_loci (>= 8) of A's minor-allele hom sites
                 let mut supporting = 0usize;
                 for &(s, ga) in &a_hom_minor {
                     let gb = panel.cell_line_genotype(cl_b, s.fp_idx);
@@ -907,7 +942,7 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
                         supporting += 1;
                     }
                 }
-                if supporting < cfg.min_mixture_loci {
+                if supporting < min_support_loci {
                     return None;
                 }
 
@@ -959,12 +994,31 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
                     }
                 }
 
+                // Gate (a): Multi-site support floor & fraction (>= 8 sites AND >= 25% of discriminating loci)
+                let support_frac = (supporting as f64) / (best_inf.max(1) as f64);
+                if supporting < min_support_loci || support_frac < 0.25 {
+                    return None;
+                }
+
                 // Compare against BOTH best single-line model AND HWE population null
-                let delta_bic = 2.0 * (best_ll - ll_single_a) - bic_pen;
+                let ref_single_ll = ll_single_a.max(best_single_ll);
+                let delta_bic = 2.0 * (best_ll - ref_single_ll) - bic_pen;
                 let mix_lod = (best_ll - ll_null_a) / ln10;
                 if delta_bic < cfg.min_mixture_delta_bic || mix_lod < min_mix_lod {
                     return None;
                 }
+
+                // Gate (b): Reference-free contamination consistency — do not override a clean
+                // ref-free contamination call (< 2% alpha) with a sub-4% minor mixture unless
+                // overwhelming multi-site support is present.
+                if ref_free_clean && best_a < 0.04 {
+                    let overwhelming =
+                        supporting >= 15 && support_frac >= 0.45 && delta_bic >= 100.0;
+                    if !overwhelming {
+                        return None;
+                    }
+                }
+
                 Some(MixtureCall {
                     primary_model_id: prim.model_id.clone(),
                     primary_name: prim.name.clone(),
@@ -994,7 +1048,7 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
         if let Some(m) = cand_b {
             if best
                 .as_ref()
-                .is_none_or(|b| m.delta_bic > b.delta_bic)
+                .is_none_or(|b| m.mixture_lod > b.mixture_lod)
             {
                 best = Some(m);
             }
@@ -1360,6 +1414,251 @@ pub fn compute_cohort_pairwise_kinship_with_min_sites(
 /// Compute all pairwise sample-swap kinship rows deterministically in parallel (`min_shared_sites = 20`).
 pub fn compute_cohort_pairwise_kinship(samples: &[SampleGenotypeVector]) -> Vec<PairwiseKinshipRow> {
     compute_cohort_pairwise_kinship_with_min_sites(samples, 20)
+}
+
+/// Result of genotype-likelihood / Beta-Binomial LLR low-depth cross-assay kinship evaluation.
+#[derive(Clone, Debug)]
+pub struct LowDepthKinshipResult {
+    /// Number of shared sites meeting the low-depth inclusion rule.
+    pub shared_sites: usize,
+    /// Number of shared sites with identical hard-called genotypes.
+    pub concordant_sites: usize,
+    /// Shared sites where both samples have `dp >= 5` and homozygous VAF (`<= 0.10` or `>= 0.90`).
+    pub hom_both_dp5: usize,
+    /// Opposite-homozygote sites among `hom_both_dp5`.
+    pub disc_hom_dp5: usize,
+    /// Shared sites with `dp_a >= 2 && dp_b >= 2` where both samples are pure-allele (`0` or `dp`).
+    pub opp_tested_dp2: usize,
+    /// Opposite pure-allele sites among `opp_tested_dp2`.
+    pub disc_allele_dp2: usize,
+    /// Mean of `min(dp_a, dp_b)` across `shared_sites`.
+    pub mean_min_dp: f64,
+    /// Hardy-Weinberg Beta-Binomial `log10 [P(D_A, D_B | SameDonor) / P(D_A, D_B | Unrelated)]`.
+    pub llr_log10: f64,
+    /// Identity-by-state allele-sharing rate across `shared_sites`.
+    pub ibs_rate: f64,
+    /// KING-robust kinship coefficient `phi` across `shared_sites`.
+    pub kinship_phi: f64,
+    /// Relationship call (`Same_Donor_or_CellLine`, `Distinct`, or `Insufficient_Overlap`).
+    pub relationship: &'static str,
+}
+
+#[inline]
+fn low_depth_gt_log_likes(alt: u32, dp: u32) -> [f64; 3] {
+    const EPS: f64 = 0.015;
+    const RHO_HOM: f64 = 0.015;
+    const RHO_HET: f64 = 0.03;
+    let ll0 = log_beta_binomial_pmf(alt, dp, EPS, RHO_HOM);
+    let ll2 = log_beta_binomial_pmf(alt, dp, 1.0 - EPS, RHO_HOM);
+    let ll_het_core = log_beta_binomial_pmf(alt, dp, 0.5, RHO_HET);
+    // Allow 1% per-tail allelic dropout / monoallelic ASE on heterozygous sites so cross-assay
+    // RNA-vs-WES / ATAC-vs-WES comparisons tolerate rare imprinting/LOH without masking genuine
+    // Het-vs-Hom mismatches between unrelated cell lines.
+    let ll1 = log_sum_exp3(
+        0.98f64.ln() + ll_het_core,
+        0.01f64.ln() + ll0,
+        0.01f64.ln() + ll2,
+    );
+    [ll0, ll1, ll2]
+}
+
+/// Evaluate low-depth cross-assay kinship via Hardy-Weinberg Beta-Binomial genotype-likelihood
+/// LLR (`log10 [P(D_A, D_B | SameDonor) / P(D_A, D_B | Unrelated)]`).
+///
+/// Includes shared sites where `(dp_a >= low_dp_min && dp_b >= low_dp_min)` or
+/// `(dp_a >= 1 && dp_b >= 5)` or `(dp_a >= 5 && dp_b >= 1)`, rescuing sparse chromatin
+/// (ATAC-seq, ChIP-seq, CUT&Tag) and low-pass Hi-C (`DP 1–4`) cross-assay pairs when
+/// standard high-depth overlap (`dp >= 10`, `shared >= 15`) is insufficient.
+pub fn evaluate_low_depth_kinship(
+    a: &SampleGenotypeVector,
+    b: &SampleGenotypeVector,
+    low_dp_min: u32,
+) -> LowDepthKinshipResult {
+    let low_min = low_dp_min.max(1);
+    let (small, large) = if a.calls.len() <= b.calls.len() {
+        (&a.calls, &b.calls)
+    } else {
+        (&b.calls, &a.calls)
+    };
+
+    // Conservative common-SNP Hardy-Weinberg prior (p = 0.42 matches DepMap FP panel MAF mean).
+    const P_AF: f64 = 0.42;
+    const Q_AF: f64 = 1.0 - P_AF;
+    let ln_pi = [
+        (Q_AF * Q_AF).ln(),
+        (2.0 * P_AF * Q_AF).ln(),
+        (P_AF * P_AF).ln(),
+    ];
+
+    let mut shared = 0usize;
+    let mut concordant = 0usize;
+    let mut n_ibs2 = 0usize;
+    let mut n_ibs0 = 0usize;
+    let mut n_het_a = 0usize;
+    let mut n_het_b = 0usize;
+    let mut n_het_both = 0usize;
+    let mut hom_both_dp5 = 0usize;
+    let mut disc_hom_dp5 = 0usize;
+    let mut opp_tested_dp2 = 0usize;
+    let mut disc_allele_dp2 = 0usize;
+    let mut min_dp_sum = 0u64;
+    let mut llr_nat = 0.0f64;
+
+    for (&k, &(ga, vaf_a, dp_a)) in small {
+        let Some(&(gb, vaf_b, dp_b)) = large.get(&k) else {
+            continue;
+        };
+        if ga == CellLineGenotype::Missing || gb == CellLineGenotype::Missing {
+            continue;
+        }
+        let eligible =
+            (dp_a >= low_min && dp_b >= low_min) || (dp_a >= 1 && dp_b >= 5) || (dp_a >= 5 && dp_b >= 1);
+        if !eligible {
+            continue;
+        }
+
+        let alt_a = ((vaf_a as f64) * (dp_a as f64))
+            .round()
+            .clamp(0.0, dp_a as f64) as u32;
+        let alt_b = ((vaf_b as f64) * (dp_b as f64))
+            .round()
+            .clamp(0.0, dp_b as f64) as u32;
+
+        let la = low_depth_gt_log_likes(alt_a, dp_a);
+        let lb = low_depth_gt_log_likes(alt_b, dp_b);
+        let ln_same = log_sum_exp3(
+            ln_pi[0] + la[0] + lb[0],
+            ln_pi[1] + la[1] + lb[1],
+            ln_pi[2] + la[2] + lb[2],
+        );
+        let ln_a = log_sum_exp3(ln_pi[0] + la[0], ln_pi[1] + la[1], ln_pi[2] + la[2]);
+        let ln_b = log_sum_exp3(ln_pi[0] + lb[0], ln_pi[1] + lb[1], ln_pi[2] + lb[2]);
+        llr_nat += ln_same - (ln_a + ln_b);
+
+        shared += 1;
+        min_dp_sum += dp_a.min(dp_b) as u64;
+
+        if ga == gb {
+            concordant += 1;
+            n_ibs2 += 1;
+        } else if matches!(ga, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
+            && matches!(gb, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
+        {
+            n_ibs0 += 1;
+        }
+        let ha = ga == CellLineGenotype::Het;
+        let hb = gb == CellLineGenotype::Het;
+        if ha {
+            n_het_a += 1;
+        }
+        if hb {
+            n_het_b += 1;
+        }
+        if ha && hb {
+            n_het_both += 1;
+        }
+
+        if dp_a >= 5 && dp_b >= 5 {
+            let a_ref = alt_a * 10 <= dp_a;
+            let a_alt = (dp_a - alt_a) * 10 <= dp_a;
+            let b_ref = alt_b * 10 <= dp_b;
+            let b_alt = (dp_b - alt_b) * 10 <= dp_b;
+            if (a_ref || a_alt) && (b_ref || b_alt) {
+                hom_both_dp5 += 1;
+                if (a_ref && b_alt) || (a_alt && b_ref) {
+                    disc_hom_dp5 += 1;
+                }
+            }
+        }
+        if dp_a >= 2 && dp_b >= 2 {
+            let a_pure_ref = alt_a == 0;
+            let a_pure_alt = alt_a == dp_a;
+            let b_pure_ref = alt_b == 0;
+            let b_pure_alt = alt_b == dp_b;
+            if (a_pure_ref || a_pure_alt) && (b_pure_ref || b_pure_alt) {
+                opp_tested_dp2 += 1;
+                if (a_pure_ref && b_pure_alt) || (a_pure_alt && b_pure_ref) {
+                    disc_allele_dp2 += 1;
+                }
+            }
+        }
+    }
+
+    let llr_log10 = llr_nat / std::f64::consts::LN_10;
+    let mean_min_dp = if shared > 0 {
+        (min_dp_sum as f64) / (shared as f64)
+    } else {
+        0.0
+    };
+    let n_ibs1 = shared.saturating_sub(n_ibs2 + n_ibs0);
+    let ibs_rate = if shared > 0 {
+        ((2 * n_ibs2 + n_ibs1) as f64) / ((2 * shared) as f64)
+    } else {
+        0.0
+    };
+    let het_denom = n_het_a + n_het_b;
+    let kinship_phi = if het_denom > 0 {
+        ((n_het_both as f64) - 2.0 * (n_ibs0 as f64)) / (het_denom as f64)
+    } else if shared > 0 {
+        0.5 - (n_ibs0 as f64) / (shared as f64)
+    } else {
+        0.0
+    };
+
+    let disc_hom_rate_dp5 = if hom_both_dp5 > 0 {
+        (disc_hom_dp5 as f64) / (hom_both_dp5 as f64)
+    } else {
+        0.0
+    };
+    let disc_allele_rate_dp2 = if opp_tested_dp2 > 0 {
+        (disc_allele_dp2 as f64) / (opp_tested_dp2 as f64)
+    } else {
+        0.0
+    };
+
+    let relationship = if shared < 6 {
+        "Insufficient_Overlap"
+    } else {
+        let (llr_req, dp5_ok, dp2_ok) = if shared < 10 {
+            (4.0, disc_hom_dp5 == 0, disc_allele_dp2 == 0)
+        } else if mean_min_dp < 3.0 {
+            let d5 = if hom_both_dp5 < 15 {
+                disc_hom_dp5 == 0
+            } else {
+                disc_hom_rate_dp5 <= 0.05
+            };
+            (4.0, d5, disc_allele_rate_dp2 <= 0.08)
+        } else if shared < 15 {
+            (4.0, disc_hom_dp5 == 0, disc_allele_dp2 == 0)
+        } else {
+            (3.0, disc_hom_rate_dp5 <= 0.05, disc_allele_rate_dp2 <= 0.08)
+        };
+
+        if llr_log10 >= llr_req && dp5_ok && dp2_ok {
+            "Same_Donor_or_CellLine"
+        } else if (shared >= 10 && llr_log10 <= -2.0)
+            || (hom_both_dp5 >= 5 && disc_hom_dp5 >= 2 && disc_hom_rate_dp5 >= 0.15)
+            || (opp_tested_dp2 >= 10 && disc_allele_dp2 >= 3 && disc_allele_rate_dp2 >= 0.20)
+        {
+            "Distinct"
+        } else {
+            "Insufficient_Overlap"
+        }
+    };
+
+    LowDepthKinshipResult {
+        shared_sites: shared,
+        concordant_sites: concordant,
+        hom_both_dp5,
+        disc_hom_dp5,
+        opp_tested_dp2,
+        disc_allele_dp2,
+        mean_min_dp,
+        llr_log10,
+        ibs_rate,
+        kinship_phi,
+        relationship,
+    }
 }
 
 /// Write a standardized `<prefix>.kinship.tsv` pairwise sample-swap matrix.
@@ -2488,5 +2787,331 @@ mod tests {
             tested += 1;
         }
         assert!(tested >= 3, "expected at least 3 canonical DepMap cell lines, tested {tested}");
+    }
+
+    fn sim_binom(n: u32, p: f64, rng: &mut u64) -> u32 {
+        let mut k = 0u32;
+        for _ in 0..n {
+            *rng = mix64(*rng);
+            let u = ((*rng >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+            if u < p {
+                k += 1;
+            }
+        }
+        k
+    }
+
+    #[test]
+    fn test_deep_wes_sparse_outlier_rejected_and_real_mixtures_retained() {
+        let panel = builtin_depmap_panel();
+        let norm_name = |s: &str| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_uppercase())
+                .collect::<String>()
+        };
+        let find_line = |target: &str| -> usize {
+            panel
+                .cell_lines()
+                .iter()
+                .position(|c| norm_name(&c.name) == target)
+                .unwrap_or_else(|| panic!("expected {target} in builtin DepMap panel"))
+        };
+
+        let k562 = find_line("K562");
+        let rec1 = find_line("REC1");
+        let h2228 = find_line("NCIH2228");
+        let hct116 = find_line("HCT116");
+        let a673 = find_line("A673");
+
+        // 1. Reproduce pure deep CCLE K562 WES (55x DP, RefFree_Contam_Alpha < 0.02 Clean)
+        //    with 5 isolated outlier sites (5/55 discriminating loci vs REC-1) carrying ~12% minor reads.
+        //    MUST NOT call Cross_Contaminated!
+        let wes_cfg = FingerprintConfig::for_profile(AssayProfile::DnaWes);
+        let mut outlier_injected = 0usize;
+        let wes_counts: Vec<SiteCounts> = (0..panel.num_fp_sites())
+            .map(|si| {
+                let ga = panel.cell_line_genotype(k562, si);
+                let gb = panel.cell_line_genotype(rec1, si);
+                match ga {
+                    CellLineGenotype::HomRef => {
+                        if gb != CellLineGenotype::Missing && gb != ga && outlier_injected < 5 {
+                            outlier_injected += 1;
+                            SiteCounts::from_ref_alt(48, 7)
+                        } else {
+                            SiteCounts::from_ref_alt(55, 0)
+                        }
+                    }
+                    CellLineGenotype::Het => SiteCounts::from_ref_alt(28, 27),
+                    CellLineGenotype::HomAlt => {
+                        if gb != CellLineGenotype::Missing && gb != ga && outlier_injected < 5 {
+                            outlier_injected += 1;
+                            SiteCounts::from_ref_alt(7, 48)
+                        } else {
+                            SiteCounts::from_ref_alt(0, 55)
+                        }
+                    }
+                    CellLineGenotype::Missing => SiteCounts::default(),
+                }
+            })
+            .collect();
+        assert_eq!(outlier_injected, 5);
+        let rep_wes = authenticate_sample(panel, &wes_counts, &wes_cfg, None);
+        assert!(
+            rep_wes.ref_free_contam.estimated_alpha < 0.02,
+            "expected Clean ref-free contam (< 0.02), got {}",
+            rep_wes.ref_free_contam.estimated_alpha
+        );
+        assert!(
+            matches!(
+                rep_wes.status,
+                FingerprintStatus::ConfirmedMatch | FingerprintStatus::SameDonorSubline
+            ),
+            "pure deep WES with 5/55 outliers must NOT call CrossContaminated, got {:?} ({:?})",
+            rep_wes.status,
+            rep_wes.mixture
+        );
+        assert!(rep_wes.mixture.is_none());
+
+        // 2. Verify zero sensitivity loss on real 5% / 10% / 20% 2-line mixtures at realistic
+        //    RNA-seq depth (15x DP, 150 expressed SNPs, Binomial read sampling).
+        let rna_cfg = FingerprintConfig::for_profile(AssayProfile::RnaSeq);
+        let mut rng = 0xCAFE_BEEF_1234_5678u64;
+        for &(prim_ci, cont_ci, label, alpha, dp) in &[
+            (h2228, hct116, "H2228+HCT116_5pct", 0.05, 15u32),
+            (a673, k562, "A673+K562_5pct", 0.05, 15u32),
+            (h2228, hct116, "H2228+HCT116_10pct", 0.10, 15u32),
+            (a673, k562, "A673+K562_20pct", 0.20, 12u32),
+        ] {
+            let counts: Vec<SiteCounts> = (0..panel.num_fp_sites())
+                .map(|si| {
+                    if si >= 150 {
+                        return SiteCounts::default();
+                    }
+                    let Some(da) = panel.cell_line_genotype(prim_ci, si).dosage() else {
+                        return SiteCounts::default();
+                    };
+                    let db = panel.cell_line_genotype(cont_ci, si).dosage().unwrap_or(da);
+                    let raw_p = (1.0 - alpha) * da + alpha * db;
+                    let p_obs = raw_p * 0.998 + (1.0 - raw_p) * 0.002;
+                    let alt = sim_binom(dp, p_obs, &mut rng);
+                    SiteCounts::from_ref_alt(dp - alt, alt)
+                })
+                .collect();
+            let rep = authenticate_sample(panel, &counts, &rna_cfg, None);
+            assert_eq!(
+                rep.status,
+                FingerprintStatus::CrossContaminated,
+                "{label}: expected CrossContaminated, got {:?} (top={:?}, contam={:.4})",
+                rep.status,
+                rep.top_matches.first().map(|m| (&m.name, m.lod_score)),
+                rep.ref_free_contam.estimated_alpha
+            );
+            let mix = rep.mixture.as_ref().expect("expected mixture call");
+            let prim_pid = panel.cell_line_info(prim_ci).patient_id;
+            let cont_pid = panel.cell_line_info(cont_ci).patient_id;
+            let got_prim_pid = (0..panel.num_cell_lines())
+                .find(|&ci| panel.cell_line_info(ci).model_id == mix.primary_model_id)
+                .map(|ci| panel.cell_line_info(ci).patient_id)
+                .unwrap_or("");
+            let got_cont_pid = (0..panel.num_cell_lines())
+                .find(|&ci| panel.cell_line_info(ci).model_id == mix.contaminant_model_id)
+                .map(|ci| panel.cell_line_info(ci).patient_id)
+                .unwrap_or("");
+            assert!(
+                mix.primary_model_id == panel.cell_line_info(prim_ci).model_id
+                    || (!prim_pid.is_empty() && got_prim_pid == prim_pid),
+                "{label}: primary mismatch (expected {}[{prim_pid}], got {}[{got_prim_pid}])",
+                panel.cell_line_info(prim_ci).model_id,
+                mix.primary_model_id
+            );
+            assert!(
+                mix.contaminant_model_id == panel.cell_line_info(cont_ci).model_id
+                    || (!cont_pid.is_empty() && got_cont_pid == cont_pid),
+                "{label}: contaminant mismatch (expected {}[{cont_pid}], got {}[{got_cont_pid}])",
+                panel.cell_line_info(cont_ci).model_id,
+                mix.contaminant_model_id
+            );
+            assert!(
+                mix.supporting_loci >= 8
+                    && (mix.supporting_loci as f64) / (mix.informative_loci.max(1) as f64) >= 0.25,
+                "{label}: expected strong multi-site support, got {}/{}",
+                mix.supporting_loci,
+                mix.informative_loci
+            );
+        }
+    }
+
+    #[test]
+    fn test_low_depth_kinship_depmap_tpr_and_zero_fpr() {
+        let panel = builtin_depmap_panel();
+        let n_snps = panel.num_fp_sites();
+
+        // Helper: simulate a SampleGenotypeVector for DepMap cell line `ci` over a chosen site
+        // subset and per-site depth range `[dp_lo, dp_hi]` with 0.3% sequencing error.
+        let sim_sample = |ci: usize,
+                          name: &str,
+                          site_indices: &[usize],
+                          dp_lo: u32,
+                          dp_hi: u32,
+                          rng: &mut u64|
+         -> SampleGenotypeVector {
+            let mut calls = FxHashMap::default();
+            for &si in site_indices {
+                let Some(dosage) = panel.cell_line_genotype(ci, si).dosage() else {
+                    continue;
+                };
+                *rng = mix64(*rng);
+                let dp = if dp_lo == dp_hi {
+                    dp_lo
+                } else {
+                    dp_lo + ((*rng % ((dp_hi - dp_lo + 1) as u64)) as u32)
+                };
+                let p_alt = dosage * 0.997 + (1.0 - dosage) * 0.003;
+                let alt = sim_binom(dp, p_alt, rng);
+                let vaf = (alt as f64) / (dp as f64);
+                let gt = if vaf <= 0.10 {
+                    CellLineGenotype::HomRef
+                } else if (0.20..=0.80).contains(&vaf) {
+                    CellLineGenotype::Het
+                } else if vaf >= 0.85 {
+                    CellLineGenotype::HomAlt
+                } else {
+                    continue;
+                };
+                calls.insert(si as u64, (gt, vaf as f32, dp));
+            }
+            SampleGenotypeVector {
+                sample_name: name.to_owned(),
+                assay_hint: "SIM".to_owned(),
+                calls,
+            }
+        };
+
+        // Pick 60 distinct-patient well-genotyped DepMap lines for TPR + FPR stress test.
+        let mut seen_pids = rustc_hash::FxHashSet::default();
+        let mut lines: Vec<usize> = Vec::new();
+        for ci in 0..panel.num_cell_lines() {
+            let pid = panel.cell_line_info(ci).patient_id;
+            let non_miss = (0..n_snps)
+                .filter(|&si| panel.cell_line_genotype(ci, si) != CellLineGenotype::Missing)
+                .count();
+            if non_miss >= 150 && (pid.is_empty() || seen_pids.insert(pid.to_owned())) {
+                lines.push(ci);
+                if lines.len() == 80 {
+                    break;
+                }
+            }
+        }
+        assert!(lines.len() >= 60);
+
+        let all_wes: Vec<usize> = (0..163).collect();
+        let rna_sites: Vec<usize> = (0..135).collect();
+        let atac_hi_sites: Vec<usize> = (0..11).collect(); // 11 sites @ DP 10–18 (ATAC)
+        let h3k27ac_sites: Vec<usize> = (0..13).collect(); // 13 sites @ DP 10–18 (H3K27ac -> 11 shared with ATAC, 13 with WES)
+        let atac_sparse_sites: Vec<usize> = (0..6).chain(20..36).collect(); // 6 @ DP 10+ plus 16 sparse DP 2–4
+        let hic_sites: Vec<usize> = (0..93).collect(); // 93 sites @ DP 1–4
+
+        let mut rng = 0x0D15_EA5E_5678_1234u64;
+
+        // 1. Same-donor TPR across 20 DepMap cell lines x 4 sparse cross-assay modalities (= 80 pairs)
+        let mut tp_atac_h3k = 0usize;
+        let mut tp_h3k_wes = 0usize;
+        let mut tp_atac_wes = 0usize;
+        let mut tp_hic_wes = 0usize;
+        let mut tp_hic_rna = 0usize;
+        let mut min_same_llr = f64::INFINITY;
+        for &ci in &lines[..20] {
+            let wes = sim_sample(ci, "WES", &all_wes, 45, 65, &mut rng);
+            let rna = sim_sample(ci, "RNA", &rna_sites, 12, 20, &mut rng);
+            let atac = sim_sample(ci, "ATAC", &atac_hi_sites, 10, 18, &mut rng);
+            let h3k = sim_sample(ci, "H3K27ac", &h3k27ac_sites, 10, 18, &mut rng);
+            // ATAC sparse: 6 sites @ DP 10+ and 16 sites @ DP 2–4
+            let mut atac_sp = sim_sample(ci, "ATAC_SP", &atac_sparse_sites[..6], 10, 18, &mut rng);
+            let atac_lo = sim_sample(ci, "ATAC_LO", &atac_sparse_sites[6..], 2, 4, &mut rng);
+            atac_sp.calls.extend(atac_lo.calls);
+            let hic = sim_sample(ci, "HiC", &hic_sites, 1, 4, &mut rng);
+
+            let r1 = evaluate_low_depth_kinship(&atac, &h3k, 2);
+            let r2 = evaluate_low_depth_kinship(&h3k, &wes, 2);
+            let r3 = evaluate_low_depth_kinship(&atac_sp, &wes, 2);
+            let r4 = evaluate_low_depth_kinship(&hic, &wes, 2);
+            let r5 = evaluate_low_depth_kinship(&hic, &rna, 2);
+
+            if r1.relationship == "Same_Donor_or_CellLine" {
+                tp_atac_h3k += 1;
+            }
+            if r2.relationship == "Same_Donor_or_CellLine" {
+                tp_h3k_wes += 1;
+            }
+            if r3.relationship == "Same_Donor_or_CellLine" {
+                tp_atac_wes += 1;
+            }
+            if r4.relationship == "Same_Donor_or_CellLine" {
+                tp_hic_wes += 1;
+            }
+            if r5.relationship == "Same_Donor_or_CellLine" {
+                tp_hic_rna += 1;
+            }
+            for r in [&r1, &r2, &r3, &r4, &r5] {
+                min_same_llr = min_same_llr.min(r.llr_log10);
+            }
+        }
+        assert_eq!(tp_atac_h3k, 20, "ATAC<->H3K27ac (11/11) TPR must be 100%");
+        assert_eq!(tp_h3k_wes, 20, "H3K27ac<->WES (13/13) TPR must be 100%");
+        assert_eq!(tp_atac_wes, 20, "ATAC<->WES sparse TPR must be 100%");
+        assert_eq!(tp_hic_wes, 20, "Hi-C(93@DP1-4)<->WES TPR must be 100%");
+        assert_eq!(tp_hic_rna, 20, "Hi-C(93@DP1-4)<->RNA TPR must be 100%");
+
+        // 2. Unrelated FPR across >= 2,400 distinct DepMap cell-line pairs spanning all 4 regimes!
+        let mut wes_bank = Vec::with_capacity(lines.len());
+        let mut rna_bank = Vec::with_capacity(lines.len());
+        let mut atac_bank = Vec::with_capacity(lines.len());
+        let mut h3k_bank = Vec::with_capacity(lines.len());
+        let mut hic_bank = Vec::with_capacity(lines.len());
+        for &ci in &lines {
+            wes_bank.push(sim_sample(ci, "WES", &all_wes, 45, 65, &mut rng));
+            rna_bank.push(sim_sample(ci, "RNA", &rna_sites, 12, 20, &mut rng));
+            atac_bank.push(sim_sample(ci, "ATAC", &atac_hi_sites, 10, 18, &mut rng));
+            h3k_bank.push(sim_sample(ci, "H3K27ac", &h3k27ac_sites, 10, 18, &mut rng));
+            hic_bank.push(sim_sample(ci, "HiC", &hic_sites, 1, 4, &mut rng));
+        }
+
+        let mut total_unrel = 0usize;
+        let mut false_same = 0usize;
+        let mut max_unrel_llr = f64::NEG_INFINITY;
+        // 50 * 49 / 2 = 1,225 pairs per regime * 4 regimes = 4,900 unrelated DepMap pairs!
+        for i in 0..50 {
+            for j in (i + 1)..50 {
+                for (rname, a, b) in [
+                    ("ATAC<->WES", &atac_bank[i], &wes_bank[j]),
+                    ("ATAC<->H3K", &atac_bank[i], &h3k_bank[j]),
+                    ("HiC<->WES", &hic_bank[i], &wes_bank[j]),
+                    ("HiC<->RNA", &hic_bank[i], &rna_bank[j]),
+                ] {
+                    let res = evaluate_low_depth_kinship(a, b, 2);
+                    total_unrel += 1;
+                    max_unrel_llr = max_unrel_llr.max(res.llr_log10);
+                    if res.relationship == "Same_Donor_or_CellLine" {
+                        let ia = panel.cell_line_info(lines[i]);
+                        let ib = panel.cell_line_info(lines[j]);
+                        eprintln!(
+                            "  FP [{rname}] {}({}) vs {}({}): shared={} conc={} disc5={} disc2={} ibs={:.3} llr={:.2}",
+                            ia.name, ia.patient_id, ib.name, ib.patient_id,
+                            res.shared_sites, res.concordant_sites, res.disc_hom_dp5, res.disc_allele_dp2, res.ibs_rate, res.llr_log10
+                        );
+                        false_same += 1;
+                    }
+                }
+            }
+        }
+        assert!(total_unrel >= 3_000);
+        assert_eq!(
+            false_same, 0,
+            "expected 0 false Same_Donor_or_CellLine across {total_unrel} unrelated DepMap pairs (max_unrel_llr={max_unrel_llr:.2}, min_same_llr={min_same_llr:.2})"
+        );
+        eprintln!(
+            "[low-depth kinship calibration] same-donor TPR=100/100 (100.0%, min_llr={min_same_llr:.2}); unrelated FPR=0/{total_unrel} (0.00%, max_llr={max_unrel_llr:.2})"
+        );
     }
 }
