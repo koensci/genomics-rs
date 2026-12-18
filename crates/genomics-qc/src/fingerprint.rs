@@ -1,7 +1,8 @@
 //! Assay-agnostic DepMap/CCLE cell-line authentication, 2-line BIC-penalized cross-contamination
-//! mixture deconvolution, truncation-conditioned VerifyBamID `Contam_Alpha` MLE, cross-assay
-//! `.fp_sites.tsv.gz` / `.kinship.tsv` sample-swap detection, and standalone zero-copy **`.fpdb v1`**
-//! binary fingerprint database format.
+//! mixture deconvolution, native pure-Rust truncation-conditioned reference-free `Contam_Alpha`
+//! MLE (analogous to the sequence-only likelihood model of VerifyBamID, with no BAM or external
+//! dependency), cross-assay `.fp_sites.tsv.gz` / `.kinship.tsv` sample-swap detection, and
+//! standalone zero-copy **`.fpdb v1`** binary fingerprint database format.
 //!
 //! Operates purely on `&[SiteCounts]` + [`FingerprintConfig`] presets (`AssayProfile::DnaWes`,
 //! `AssayProfile::RnaSeq`, `AssayProfile::Chromatin`) and any [`FingerprintPanel`] provider.
@@ -340,7 +341,7 @@ pub struct MixtureCall {
     pub informative_loci: usize,
 }
 
-/// Truncation-conditioned VerifyBamID reference-free `Contam_Alpha` MLE report.
+/// Truncation-conditioned reference-free `Contam_Alpha` MLE report.
 #[derive(Clone, Debug)]
 pub struct RefFreeContamReport {
     pub estimated_alpha: f64,
@@ -384,8 +385,9 @@ fn robust_af_ll(k: u32, n: u32, expected_af: f64, rho: f64) -> f64 {
     log_sum_exp2((0.97f64).ln() + ll_bb, (0.03f64).ln() + ll_unif)
 }
 
-/// Truncation-conditioned VerifyBamID 3-component contaminant genotype mixture MLE over
-/// `alpha in [0.000 ..= 0.300]` (step `0.002`) with a 2% uniform LOH/outlier floor.
+/// Native pure-Rust truncation-conditioned 3-component contaminant genotype mixture MLE over
+/// `alpha in [0.000 ..= 0.300]` (step `0.002`) with a 2% uniform LOH/outlier floor (analogous to
+/// the sequence-only likelihood model of VerifyBamID, with no BAM or external dependency).
 ///
 /// Accepts `(minor_count, dp, pop_other_af)` observations or computes them directly from
 /// `&[SiteCounts]` + per-site population MAFs (`&[f32]`) on autosomal sites (`!is_chrx`).
@@ -576,7 +578,7 @@ pub fn authenticate_sample<P: FingerprintPanel + ?Sized>(
 }
 
 /// Assay-agnostic cell-line authentication with an optional broader autosomal common-BAF site
-/// slice `(maf, SiteCounts)` for VerifyBamID `ref_free_contam` estimation (useful on sparse
+/// slice `(maf, SiteCounts)` for reference-free `ref_free_contam` estimation (useful on sparse
 /// ATAC/CUT&RUN libraries paired with compact fingerprint panels).
 pub fn authenticate_sample_with_contam_sites<P: FingerprintPanel + ?Sized>(
     panel: &P,
@@ -2442,7 +2444,7 @@ impl FingerprintPanel for MmapFpdb {
 ///
 /// Implements [`FingerprintPanel`] directly so all profilers (`langur`, `loris`, `spurfowl`,
 /// `drongo`) can run zero-setup cell-line authentication, 2-line mixture deconvolution, and
-/// VerifyBamID contamination QC without an external `.gann` download.
+/// reference-free contamination estimation without an external `.gann` download.
 #[derive(Clone, Debug)]
 pub struct OwnedFpPanel {
     chrom_names: Vec<String>,
@@ -2852,7 +2854,7 @@ mod tests {
         );
         assert!(
             rep_mix.ref_free_contam.estimated_alpha >= 0.04,
-            "VerifyBamID MLE should detect ~8% contamination, got {}",
+            "Reference-free contamination MLE should detect ~8% contamination, got {}",
             rep_mix.ref_free_contam.estimated_alpha
         );
 

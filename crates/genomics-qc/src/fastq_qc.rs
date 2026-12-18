@@ -3,7 +3,7 @@
 //! Combines three forensic QC assays in a single rolling 2-bit k-mer pass directly over
 //! single-end, paired-end, interleaved, gzipped, or stdin (`-`) FASTQ/FASTA reads:
 //!
-//! 1. **Cell-line authentication & VerifyBamID contamination (`k = 25`)**:
+//! 1. **Cell-line authentication & reference-free contamination estimation (`k = 25`)**:
 //!    Genotypes 178 genome-wide uniqueness-verified GRCh38 DepMap fingerprinting SNPs
 //!    (plus 26 GENCODE v50 spliced exon-junction SNP flanks) with exact SNP-base Phred
 //!    quality filtering and R1/R2 overlap deduplication, feeding [`authenticate_sample`].

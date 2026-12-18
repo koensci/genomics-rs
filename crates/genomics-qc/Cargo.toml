@@ -1,6 +1,6 @@
 [package]
 name = "genomics-qc"
-description = "Assay-agnostic pure-Rust genomics sample QC: DepMap/CCLE cell-line authentication, 2-line BIC mixture deconvolution, truncation-conditioned VerifyBamID contamination MLE, cross-assay kinship, .fpdb v1 format, PerturbAtlas vector cassette & microbial Bloom screening, and GRCh38 sex dosage QC."
+description = "Assay-agnostic pure-Rust genomics sample QC: DepMap/CCLE cell-line authentication, 2-line BIC mixture deconvolution, truncation-conditioned reference-free contamination MLE, cross-assay kinship, .fpdb v1 format, PerturbAtlas vector cassette & microbial Bloom screening, and GRCh38 sex dosage QC."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
