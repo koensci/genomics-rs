@@ -1,10 +1,10 @@
 # genomics-rs
 
-[![CI](https://github.com/koensci/genomics-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/koensci/genomics-rs/actions/workflows/ci.yml)
+[![CI](https://github.com/rustgenomics/genomics-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/rustgenomics/genomics-rs/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/genomics-core.svg)](https://crates.io/crates/genomics-core)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Shared Rust libraries powering [Spurfowl](https://github.com/koensci/spurfowl) (WES and DNA panels), [Loris](https://github.com/koensci/loris) (bulk RNA-seq profiling), [Drongo](https://github.com/koensci/drongo) (ATAC, CUT&RUN, CUT&Tag, ChIP, Hi-C), and [Langur](https://github.com/koensci/langur) (RNA splicing, APA, and expression).
+Shared Rust libraries powering [Spurfowl](https://github.com/rustgenomics/spurfowl) (WES and DNA panels), [Loris](https://github.com/rustgenomics/loris) (bulk RNA-seq profiling), [Drongo](https://github.com/rustgenomics/drongo) (ATAC, CUT&RUN, CUT&Tag, ChIP, Hi-C), and [Langur](https://github.com/rustgenomics/langur) (RNA splicing, APA, and expression).
 
 ## Crates
 
@@ -13,7 +13,7 @@ The workspace has three library crates and one standalone CLI crate. Both `genom
 - **`genomics-core`** — sequence, alignment, I/O, binary container, and pure-Rust statistical primitives.
 - **`genomics-qc`** — cell-line authentication, cross-contamination, microbial/vector screening, sex QC, alignment-free `fastq_qc` scanning, and cross-assay `cohort-qc`.
 - **`genomics-anno`** — canonical `.gann` v1 annotation databases, shared DB compiler, and GTF2.2 ORF/HGVS/NMD annotation.
-- **`genomics-qc-cli`** — standalone zero-index forensic QC CLI (`genomics-qc`) for raw FASTQ/FASTA streams, offline `--fp-sites` batch re-scoring, and cross-assay `--cohort <PATH>...` sample-swap kinship (prebuilt binaries on [GitHub Releases](https://github.com/koensci/genomics-rs/releases) or `cargo install genomics-qc-cli`).
+- **`genomics-qc-cli`** — standalone zero-index forensic QC CLI (`genomics-qc`) for raw FASTQ/FASTA streams, offline `--fp-sites` batch re-scoring, and cross-assay `--cohort <PATH>...` sample-swap kinship (prebuilt binaries on [GitHub Releases](https://github.com/rustgenomics/genomics-rs/releases) or `cargo install genomics-qc-cli`).
 
 ```toml
 [dependencies]
