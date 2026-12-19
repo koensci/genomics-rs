@@ -13,13 +13,13 @@ The workspace has three library crates and one standalone CLI crate. Both `genom
 - **`genomics-core`** — sequence, alignment, I/O, binary container, and pure-Rust statistical primitives.
 - **`genomics-qc`** — cell-line authentication, cross-contamination, microbial/vector screening, sex QC, alignment-free `fastq_qc` scanning, and cross-assay `cohort-qc`.
 - **`genomics-anno`** — canonical `.gann` v1 annotation databases, shared DB compiler, and GTF2.2 ORF/HGVS/NMD annotation.
-- **`genomics-qc-cli`** — standalone zero-index forensic QC CLI (`genomics-qc`) for raw FASTQ/FASTA streams (prebuilt binaries on [GitHub Releases](https://github.com/koensci/genomics-rs/releases) or `cargo install genomics-qc-cli`).
+- **`genomics-qc-cli`** — standalone zero-index forensic QC CLI (`genomics-qc`) for raw FASTQ/FASTA streams, offline `--fp-sites` batch re-scoring, and cross-assay `--cohort <PATH>...` sample-swap kinship (prebuilt binaries on [GitHub Releases](https://github.com/koensci/genomics-rs/releases) or `cargo install genomics-qc-cli`).
 
 ```toml
 [dependencies]
-genomics-core = "0.1"
-genomics-qc = "0.1"    # optional
-genomics-anno = "0.1"  # optional
+genomics-core = "0.2"
+genomics-qc = "0.2"    # optional
+genomics-anno = "0.2"  # optional
 ```
 
 Requires Rust 1.87+ (`edition = "2021"`). Building from source requires `cmake` and a C compiler for `flate2`'s `zlib-ng` backend.

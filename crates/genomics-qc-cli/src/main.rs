@@ -5,7 +5,7 @@
 use clap::Parser;
 use genomics_anno::ann::MmapAnn;
 use genomics_core::types::{CellLineGenotype, MicrobialCategory};
-use genomics_qc::cohort::parse_qc_tsv;
+use genomics_qc::cohort::{parse_qc_tsv, run_cohort_qc, CohortQcConfig};
 use genomics_qc::fastq_qc::{
     scan_fastq_qc, write_fastq_qc_outputs, FastqQcConfig, FastqQcExternalPanels, FastqQcInput,
     QcAssayMode,
@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-/// Fast, alignment-free, zero-index forensic QC for raw FASTQ/FASTA streams (or offline
-/// `.fp_sites.tsv.gz` batch re-scoring via `--fp-sites`).
+/// Fast, alignment-free, zero-index forensic QC for raw FASTQ/FASTA streams, offline
+/// `.fp_sites.tsv.gz` batch re-scoring (`--fp-sites`), and cross-assay cohort kinship (`--cohort`).
 #[derive(Parser, Debug)]
 #[command(name = "genomics-qc", version, about)]
 struct Cli {
@@ -33,8 +33,8 @@ struct Cli {
     #[arg(
         short = '1',
         long = "r1",
-        required_unless_present = "fp_sites",
-        conflicts_with = "fp_sites"
+        required_unless_present_any = ["fp_sites", "cohort"],
+        conflicts_with_all = ["fp_sites", "cohort"]
     )]
     r1: Option<PathBuf>,
 
@@ -42,18 +42,46 @@ struct Cli {
     #[arg(
         short = '2',
         long = "r2",
-        conflicts_with_all = ["interleaved", "fp_sites"]
+        conflicts_with_all = ["interleaved", "fp_sites", "cohort"]
     )]
     r2: Option<PathBuf>,
 
     /// Treat `-1/--r1` as an interleaved paired-end stream (e.g. from `sracha get ... --split interleaved`).
-    #[arg(long = "interleaved", default_value_t = false, conflicts_with = "fp_sites")]
+    #[arg(
+        long = "interleaved",
+        default_value_t = false,
+        conflicts_with_all = ["fp_sites", "cohort"]
+    )]
     interleaved: bool,
 
     /// Offline batch re-scoring mode: one or more `.fp_sites.tsv.gz` files, directories containing
     /// `.fp_sites.tsv.gz`, or newline/tab manifest files of `.fp_sites.tsv.gz` paths.
-    #[arg(long = "fp-sites", num_args = 1.., value_name = "PATH")]
+    #[arg(
+        long = "fp-sites",
+        num_args = 1..,
+        value_name = "PATH",
+        conflicts_with = "cohort"
+    )]
     fp_sites: Option<Vec<PathBuf>>,
+
+    /// Cross-assay cohort QC & pairwise sample-swap kinship mode: one or more directories,
+    /// sample prefixes, `.qc.tsv`, `.fp_sites.tsv.gz`, or manifest files (emits
+    /// `<out>.cohort_qc.tsv`, `<out>.cohort_kinship.tsv`, `<out>.cohort_swaps.tsv`).
+    #[arg(
+        long = "cohort",
+        num_args = 1..,
+        value_name = "PATH",
+        conflicts_with_all = ["r1", "r2", "interleaved", "fp_sites"]
+    )]
+    cohort: Option<Vec<PathBuf>>,
+
+    /// Minimum site depth for pairwise kinship SNPs in `--cohort` mode (default 10).
+    #[arg(long = "kinship-min-dp", default_value_t = 10)]
+    kinship_min_dp: u32,
+
+    /// Minimum shared sites required to classify a sample pair in `--cohort` mode (default 15).
+    #[arg(long = "min-shared-sites", default_value_t = 15)]
+    min_shared_sites: usize,
 
     /// Assay profile preset for `--fp-sites` offline re-scoring (`auto`, `rna`, `dna`, `wes`, `chromatin`).
     #[arg(long = "rescore-profile", default_value = "auto")]
@@ -64,7 +92,8 @@ struct Cli {
     db: Option<PathBuf>,
 
     /// Output file prefix (writes `<out>.qc.tsv`, `<out>.fp_sites.tsv.gz`, `<out>.fingerprint.tsv`,
-    /// `<out>.microbial.tsv`; in `--fp-sites` mode writes `<out>` if ending in `.tsv`, else `<out>.rescore.tsv`).
+    /// `<out>.microbial.tsv`; in `--fp-sites` mode writes `<out>` if ending in `.tsv`, else `<out>.rescore.tsv`;
+    /// in `--cohort` mode writes `<out>.cohort_qc.tsv`, `<out>.cohort_kinship.tsv`, `<out>.cohort_swaps.tsv`).
     #[arg(short = 'o', long = "out", required = true)]
     out: PathBuf,
 
@@ -516,6 +545,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
     let cli = Cli::parse();
 
+    // Cross-assay cohort QC & pairwise sample-swap kinship mode (`--cohort`)
+    if let Some(cohort_inputs) = &cli.cohort {
+        let cfg = CohortQcConfig {
+            min_dp: cli.kinship_min_dp,
+            min_shared_sites: cli.min_shared_sites,
+            ..CohortQcConfig::default()
+        };
+        let threads = cli.threads.max(1);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()?;
+        let stats = pool.install(|| run_cohort_qc(cohort_inputs, &cli.out, &cfg))?;
+        eprintln!(
+            "[genomics-qc] cohort samples={} fp_samples={} pairs={} same_donor={} flagged_swaps={} threads={} elapsed={:.2}s -> {}.cohort_{{qc,kinship,swaps}}.tsv",
+            stats.num_samples,
+            stats.num_fp_samples,
+            stats.num_pairs_tested,
+            stats.num_same_donor_pairs,
+            stats.num_flagged_swaps,
+            threads,
+            t0.elapsed().as_secs_f64(),
+            cli.out.display(),
+        );
+        return Ok(());
+    }
+
     // Optionally open external .gann/.lann companion DB
     let ann = match &cli.db {
         Some(path) => Some(MmapAnn::open(path)?),
@@ -560,7 +615,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let r1 = cli
         .r1
-        .ok_or("either -1/--r1 or --fp-sites must be provided")?;
+        .ok_or("one of -1/--r1, --fp-sites, or --cohort must be provided")?;
 
     let assay = QcAssayMode::parse(&cli.assay).ok_or_else(|| {
         format!(
