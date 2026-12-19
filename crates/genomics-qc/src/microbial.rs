@@ -139,7 +139,8 @@ pub struct OwnedMicrobialPanel {
 }
 
 const GQMCR_MAGIC: [u8; 8] = *b"GQMCR001";
-const GQMCR_VERSION: u32 = 1;
+const GQMCR_VERSION_V1: u32 = 1;
+const GQMCR_VERSION_V2: u32 = 2;
 
 impl OwnedMicrobialPanel {
     /// Borrow as a [`MicrobialPanelView`] for building a custom [`MicrobialScreenIndex`].
@@ -182,7 +183,7 @@ impl OwnedMicrobialPanel {
             )));
         }
         let version = u32::from_le_bytes(read_exact(&mut pos, 4)?.try_into().unwrap());
-        if version != GQMCR_VERSION {
+        if version != GQMCR_VERSION_V1 && version != GQMCR_VERSION_V2 {
             return Err(QcError::InvalidParam(format!(
                 "unsupported GQMCR version {version}"
             )));
@@ -215,7 +216,11 @@ impl OwnedMicrobialPanel {
         let low32_bytes = read_exact(&mut pos, num_kmers * 4)?;
         let quot_len = u32::from_le_bytes(read_exact(&mut pos, 4)?.try_into().unwrap()) as usize;
         let quot_bits = read_exact(&mut pos, quot_len)?;
-        let nibbles = read_exact(&mut pos, num_kmers.div_ceil(2))?;
+        let taxon_payload = if version == GQMCR_VERSION_V1 {
+            read_exact(&mut pos, num_kmers.div_ceil(2))?
+        } else {
+            read_exact(&mut pos, num_kmers)?
+        };
 
         let mut kmers = Vec::with_capacity(num_kmers);
         let mut prev = 0u64;
@@ -245,15 +250,25 @@ impl OwnedMicrobialPanel {
             let km = prev + ((q << 32) | lo);
             prev = km;
 
-            let nib = if (i & 1) == 0 {
-                nibbles[i >> 1] & 0x0F
+            let tc: u16 = if version == GQMCR_VERSION_V1 {
+                let nib = if (i & 1) == 0 {
+                    taxon_payload[i >> 1] & 0x0F
+                } else {
+                    (taxon_payload[i >> 1] >> 4) & 0x0F
+                };
+                match nib {
+                    14 => TAXON_SHARED_MYCOPLASMA,
+                    15 => TAXON_SHARED_VIRUS,
+                    other => other as u16,
+                }
             } else {
-                (nibbles[i >> 1] >> 4) & 0x0F
-            };
-            let tc: u16 = match nib {
-                14 => TAXON_SHARED_MYCOPLASMA,
-                15 => TAXON_SHARED_VIRUS,
-                other => other as u16,
+                match taxon_payload[i] {
+                    252 => TAXON_SHARED_MYCOPLASMA,
+                    253 => TAXON_SHARED_VIRUS,
+                    254 => TAXON_SHARED_CROSS_SPECIES,
+                    255 => TAXON_SHARED_BACTERIA,
+                    other => other as u16,
+                }
             };
             kmers.push(pack_microbial_entry(km, tc));
         }
@@ -269,11 +284,12 @@ impl OwnedMicrobialPanel {
 
 static BUILTIN_MICROBIAL_BIN_GZ: &[u8] = include_bytes!("../data/builtin_microbial_grch38.bin.gz");
 
-/// Lazy-loaded (`OnceLock`) built-in GRCh38 microbial & viral contamination panel
-/// (8 lab *Mycoplasma*/*Acholeplasma* species + 6 oncogenic/lab viruses, human-subtracted,
-/// `k = 25`, `stride_shift = 5` / stride 32, ~896 KiB compressed).
+/// Lazy-loaded (`OnceLock`) built-in GRCh38 microbial, viral & cross-species contamination panel
+/// (11 lab *Mycoplasma*/*Acholeplasma* species + 6 oncogenic/lab viruses + stratified human-clean
+/// *Mus musculus* [~100k k-mers] and *Drosophila melanogaster* [~50k k-mers], GRCh38 + GENCODE v50
+/// + 1-bp-Hamming subtracted, `k = 25`, `stride_shift = 5` / stride 32, ~1.82 MiB compressed).
 ///
-/// See `crates/genomics-qc/NOTICE` for Public Domain NCBI RefSeq attribution.
+/// See `crates/genomics-qc/NOTICE` for Public Domain NCBI RefSeq / Ensembl / UCSC attribution.
 pub fn builtin_microbial_panel() -> &'static OwnedMicrobialPanel {
     static CACHE: OnceLock<OwnedMicrobialPanel> = OnceLock::new();
     CACHE.get_or_init(|| {
@@ -283,7 +299,8 @@ pub fn builtin_microbial_panel() -> &'static OwnedMicrobialPanel {
 }
 
 /// Lazy-loaded (`OnceLock`) built-in [`MicrobialScreenIndex`] combining the embedded
-/// 8 *Mycoplasma* + 6 virus panel with all 17 built-in PerturbAtlas 21-mer vector cassettes.
+/// 19-taxon panel (11 *Mycoplasma*/*Acholeplasma* + 6 viruses + stratified *Mus musculus* &
+/// *Drosophila melanogaster*) with all 17 built-in PerturbAtlas 21-mer vector cassettes.
 ///
 /// Zero allocation after first initialization; pass directly to
 /// [`MicrobialScreenIndex::screen_unmapped_pair`] and [`summarize_microbial`].
@@ -951,7 +968,11 @@ pub fn summarize_microbial(
         } else {
             0.0
         };
-        let spike_kind = screen.taxa_spikein[tid];
+        let spike_kind = if requested_spikein == SpikeInSpecies::None {
+            None
+        } else {
+            screen.taxa_spikein[tid]
+        };
         let is_vec =
             t.category == MicrobialCategory::VectorCassette || is_vector_taxon(&t.name, &t.accession);
         let unique_reads = if spike_kind.is_some() {
@@ -1035,10 +1056,28 @@ pub fn summarize_microbial(
                     // Genome-breadth & unique-k-mer tiers calibrated against 13,732 multi-assay
                     // SRA libraries: narrow conserved RNA bleed-through stays Trace, NovaSeq
                     // cross-lane index hopping lands in Low_Trace, and real PDX / ChIP-Rx hits
-                    // require >= 5,000 RPM, >= 2.0% breadth, and >= 5,000 unique k-mers.
+                    // require >= 5,000 RPM, >= 2.0% breadth, and proportional unique k-mers.
+                    // For external `stride_shift <= 3` DBs (~400k k-mers), floors stay exact
+                    // (`5_000` / `2_000`); for sparser built-in panels (`stride_shift = 5`,
+                    // ~50k-100k k-mers), scale unique-k-mer floors proportionally so breadth
+                    // remains the primary guard.
+                    let stride_scale = (1u32 << screen.stride_shift.saturating_sub(3)) as usize;
+                    let idx_cap_contam = if t.indexed_kmers > 0 {
+                        (t.indexed_kmers as usize / 50).max(500)
+                    } else {
+                        5_000
+                    };
+                    let idx_cap_low = if t.indexed_kmers > 0 {
+                        (t.indexed_kmers as usize / 100).max(250)
+                    } else {
+                        2_000
+                    };
+                    let min_uk_contam = (5_000 / stride_scale).min(idx_cap_contam).max(500);
+                    let min_uk_low = (2_000 / stride_scale).min(idx_cap_low).max(250);
                     let broad_contam =
-                        uk >= 5_000 && (t.indexed_kmers == 0 || breadth_pct >= 2.0);
-                    let broad_low = uk >= 2_000 && (t.indexed_kmers == 0 || breadth_pct >= 1.0);
+                        uk >= min_uk_contam && (t.indexed_kmers == 0 || breadth_pct >= 2.0);
+                    let broad_low =
+                        uk >= min_uk_low && (t.indexed_kmers == 0 || breadth_pct >= 1.0);
                     let st = if rpm >= 5_000.0 && broad_contam {
                         xsp_hits.push((t.name.clone(), reads, rpm, "Contaminated"));
                         "Contaminated"
@@ -1353,9 +1392,9 @@ mod tests {
 
         assert_eq!(panel.k, 25);
         assert_eq!(panel.stride_shift, 5);
-        assert_eq!(panel.taxa.len(), 14);
-        assert_eq!(screen.num_taxa(), 14);
-        assert!(panel.kmers.len() > 200_000);
+        assert_eq!(panel.taxa.len(), 19);
+        assert_eq!(screen.num_taxa(), 19);
+        assert!(panel.kmers.len() > 400_000);
         assert!(
             elapsed_ms < 500.0,
             "unexpectedly slow builtin microbial init: {elapsed_ms:.2} ms"
@@ -1377,6 +1416,30 @@ mod tests {
             .position(|t| t.name == "Mycoplasma_hyorhinis")
             .unwrap() as u16;
         let ebv_tid = panel.taxa.iter().position(|t| t.name == "EBV").unwrap() as u16;
+        let mouse_tid = panel
+            .taxa
+            .iter()
+            .position(|t| t.name == "Mus_musculus")
+            .unwrap() as u16;
+        let fly_tid = panel
+            .taxa
+            .iter()
+            .position(|t| t.name == "Drosophila_melanogaster")
+            .unwrap() as u16;
+        let myco_count = panel
+            .taxa
+            .iter()
+            .filter(|t| t.category == MicrobialCategory::Mycoplasma)
+            .count();
+        let virus_count = panel
+            .taxa
+            .iter()
+            .filter(|t| t.category == MicrobialCategory::Virus)
+            .count();
+        assert_eq!(myco_count, 11);
+        assert_eq!(virus_count, 6);
+        assert!(panel.taxa[mouse_tid as usize].indexed_kmers >= 90_000);
+        assert!(panel.taxa[fly_tid as usize].indexed_kmers >= 45_000);
 
         let myco_kms: Vec<u64> = panel
             .kmers
@@ -1392,8 +1455,24 @@ mod tests {
             .take(4)
             .map(|&e| unpack_microbial_kmer(e))
             .collect();
+        let mouse_kms: Vec<u64> = panel
+            .kmers
+            .iter()
+            .filter(|&&e| unpack_microbial_taxon(e) == mouse_tid)
+            .take(4)
+            .map(|&e| unpack_microbial_kmer(e))
+            .collect();
+        let fly_kms: Vec<u64> = panel
+            .kmers
+            .iter()
+            .filter(|&&e| unpack_microbial_taxon(e) == fly_tid)
+            .take(4)
+            .map(|&e| unpack_microbial_kmer(e))
+            .collect();
         assert_eq!(myco_kms.len(), 4);
         assert_eq!(ebv_kms.len(), 4);
+        assert_eq!(mouse_kms.len(), 4);
+        assert_eq!(fly_kms.len(), 4);
 
         let mut myco_read = decode_25mer(myco_kms[0]);
         myco_read.push(b'N');
@@ -1402,6 +1481,14 @@ mod tests {
         let mut ebv_read = decode_25mer(ebv_kms[0]);
         ebv_read.push(b'N');
         ebv_read.extend_from_slice(&decode_25mer(ebv_kms[1]));
+
+        let mut mouse_read = decode_25mer(mouse_kms[0]);
+        mouse_read.push(b'N');
+        mouse_read.extend_from_slice(&decode_25mer(mouse_kms[1]));
+
+        let mut fly_read = decode_25mer(fly_kms[0]);
+        fly_read.push(b'N');
+        fly_read.extend_from_slice(&decode_25mer(fly_kms[1]));
 
         // Cas9 built-in PerturbAtlas vector cassette read
         let cas9_idx = BUILTIN_VECTOR_CASSETTES
@@ -1413,13 +1500,37 @@ mod tests {
         let mut acc = MicrobialAccum::default();
         screen.screen_unmapped_pair(&myco_read, b"", &mut acc);
         screen.screen_unmapped_pair(&ebv_read, b"", &mut acc);
+        screen.screen_unmapped_pair(&mouse_read, b"", &mut acc);
+        screen.screen_unmapped_pair(&fly_read, b"", &mut acc);
         screen.screen_unmapped_pair(cas9_read, b"", &mut acc);
 
         assert_eq!(acc.taxon_reads[myco_tid as usize], 1);
         assert_eq!(acc.taxon_reads[ebv_tid as usize], 1);
+        assert_eq!(acc.taxon_reads[mouse_tid as usize], 1);
+        assert_eq!(acc.taxon_reads[fly_tid as usize], 1);
         assert_eq!(acc.vector_reads[cas9_idx], 1);
         assert!(screen.contains_bloom(myco_kms[0]));
+        assert!(screen.contains_bloom(mouse_kms[0]));
         assert_eq!(screen.lookup_kmer(ebv_kms[0]).map(|(_, t)| t), Some(ebv_tid));
+        assert_eq!(
+            screen.lookup_kmer(fly_kms[0]).map(|(_, t)| t),
+            Some(fly_tid)
+        );
+
+        // Verify Drosophila reports as CrossSpecies when SpikeInSpecies::None and SpikeIn when Auto
+        let mut acc_fly = MicrobialAccum::new(screen.num_taxa());
+        acc_fly.taxon_reads[fly_tid as usize] = 30_000;
+        for k in 0..2_000u32 {
+            acc_fly.taxon_unique_kmers[fly_tid as usize].insert(k);
+            acc_fly.spikein_dedup_hashes[fly_tid as usize].insert(k as u64);
+        }
+        let rep_xsp = summarize_microbial(screen, &acc_fly, 5_000_000, SpikeInSpecies::None, u64::MAX);
+        assert!(rep_xsp
+            .cross_species_hits_summary
+            .contains("Drosophila_melanogaster:Contaminated"));
+        let rep_spk = summarize_microbial(screen, &acc_fly, 5_000_000, SpikeInSpecies::Auto, 500);
+        assert_eq!(rep_spk.spikein_species, "Drosophila_melanogaster");
+        assert_eq!(rep_spk.cross_species_hits_summary, "None");
     }
 
     #[test]
@@ -1483,6 +1594,45 @@ mod tests {
         let rep_narrow_hi =
             summarize_microbial(&screen, &acc_narrow_hi, 10_000_000, SpikeInSpecies::None, 500);
         assert_eq!(rep_narrow_hi.all_detected[0].status, "Low_Trace");
+
+        // Built-in stride_shift=5 (~100k k-mer) proportional CrossSpecies calibration:
+        // Mouse ATAC MEF (126,618 RPM, 4,441 uk, 4.43% breadth) -> Contaminated;
+        // Clean human ATAC (20.4 RPM, 109 uk, 0.11% breadth) -> Trace.
+        let panel_s5 = MicrobialPanelView {
+            k: 25,
+            stride_shift: 5,
+            taxa: vec![MicrobialTaxonInfo {
+                name: "Mus_musculus".to_owned(),
+                accession: "GRCm39".to_owned(),
+                category: MicrobialCategory::CrossSpecies,
+                indexed_kmers: 100_307,
+            }],
+            kmers: &[],
+        };
+        let screen_s5 = MicrobialScreenIndex::new(Some(panel_s5), |_, _| None);
+        let mut acc_mef = MicrobialAccum::new(1);
+        acc_mef.taxon_reads[0] = 633_090;
+        for k in 0..4_441u32 {
+            acc_mef.taxon_unique_kmers[0].insert(k);
+        }
+        let rep_mef =
+            summarize_microbial(&screen_s5, &acc_mef, 5_000_000, SpikeInSpecies::None, u64::MAX);
+        assert_eq!(rep_mef.all_detected[0].status, "Contaminated");
+
+        let mut acc_clean_atac = MicrobialAccum::new(1);
+        acc_clean_atac.taxon_reads[0] = 102;
+        for k in 0..109u32 {
+            acc_clean_atac.taxon_unique_kmers[0].insert(k);
+        }
+        let rep_clean_atac = summarize_microbial(
+            &screen_s5,
+            &acc_clean_atac,
+            5_000_000,
+            SpikeInSpecies::None,
+            u64::MAX,
+        );
+        assert_eq!(rep_clean_atac.all_detected[0].status, "Trace");
+        assert_eq!(rep_clean_atac.cross_species_hits_summary, "None");
     }
 
     #[test]

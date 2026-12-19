@@ -45,15 +45,31 @@ synonyms) derived from:
   https://www.cellosaurus.org/
   https://creativecommons.org/licenses/by/4.0/
 
-3. Embedded Built-In Microbial & Viral Contamination Panel
-   (`data/builtin_microbial_grch38.bin.gz`) — Public Domain
------------------------------------------------------------
+3. Embedded Built-In Microbial, Viral & Cross-Species Contamination Panel
+   (`data/builtin_microbial_grch38.bin.gz`) — Public Domain / Open Access
+-------------------------------------------------------------------------
 `data/builtin_microbial_grch38.bin.gz` contains human-subtracted canonical
-25-mer signatures (`stride_shift = 5`) for 8 common cell-culture
-Mycoplasma/Acholeplasma species and 6 oncogenic/laboratory viruses (EBV,
-HPV16, HPV18, HBV, SV40, Sendai), derived from NCBI RefSeq reference genomes
-(U.S. Government works in the Public Domain):
-https://www.ncbi.nlm.nih.gov/refseq/
+25-mer signatures (`stride_shift = 5`, GRCh38 genomic + GENCODE v50 spliced
+exon-junction & 3'-poly(A) + 1-bp Hamming subtracted) across 19 taxa:
+
+- 11 laboratory *Mycoplasma* / *Acholeplasma* species (`Mycoplasma_hyorhinis`,
+  `Mycoplasma_arginini`, `Mycoplasma_orale`, `Mycoplasma_fermentans`,
+  `Mycoplasma_hominis`, `Mycoplasma_salivarium`, `Mycoplasma_pirum`,
+  `Mycoplasma_genitalium`, `Acholeplasma_laidlawii`, `Mycoplasma_pneumoniae`,
+  `Mycoplasma_bovis`) and 6 oncogenic/laboratory viruses (`EBV`, `HPV16`,
+  `HPV18`, `HBV`, `SV40`, `Sendai`), derived from NCBI RefSeq reference
+  genomes (U.S. Government works in the Public Domain):
+  https://www.ncbi.nlm.nih.gov/refseq/
+
+- Stratified *Mus musculus* (`GRCm39`, ~100k k-mers: ~50% exonic/cDNA + chrM
+  and ~50% genome-wide unique tiles) and *Drosophila melanogaster* (`BDGP6.46` /
+  `dm6`, ~50k k-mers: ~50% exonic/cDNA + chrM and ~50% genome-wide unique
+  tiles) cross-species / spike-in panels derived from public NCBI RefSeq,
+  Ensembl, and UCSC Genome Browser reference assemblies (Public Domain /
+  open access):
+  https://www.ncbi.nlm.nih.gov/refseq/
+  https://www.ensembl.org/
+  https://genome.ucsc.edu/
 
 4. Embedded Built-In GRCh38 K-mer QC Probe Table
    (`data/builtin_kmer_qc_probes.bin.gz`) — Public Domain / CC BY 4.0

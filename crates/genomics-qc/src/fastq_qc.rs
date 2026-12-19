@@ -16,7 +16,8 @@
 //! 3. **Microbial, viral, cross-species & 17-cassette vector screening (`k = 25` + `k = 21`)**:
 //!    Reuses the rolling `fwd25`/`rc25` state to extract `canon21 = (fwd25 & MASK_21).min(rc25 >> 8)`
 //!    for the 17 built-in PerturbAtlas vector cassettes alongside [`MicrobialScreenIndex`]
-//!    (built-in 8 *Mycoplasma* + 6 viruses by default, or full `.gann`/`.lann` override).
+//!    (built-in 19-taxon panel: 11 *Mycoplasma*/*Acholeplasma* + 6 viruses + stratified human-clean
+//!    *Mus musculus* & *Drosophila melanogaster* by default, or full `.gann`/`.lann` override).
 //!
 //! Output is strictly bit-identical across thread counts (`-t 1 == -t 4 == -t 8`) and emits
 //! `<out>.qc.tsv`, `<out>.fp_sites.tsv.gz`, `<out>.fingerprint.tsv`, and `<out>.microbial.tsv`

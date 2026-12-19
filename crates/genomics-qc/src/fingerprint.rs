@@ -1830,9 +1830,8 @@ fn low_depth_gt_log_likes(alt: u32, dp: u32) -> [f64; 3] {
     let ll0 = log_beta_binomial_pmf(alt, dp, EPS, RHO_HOM);
     let ll2 = log_beta_binomial_pmf(alt, dp, 1.0 - EPS, RHO_HOM);
     let ll_het_core = log_beta_binomial_pmf(alt, dp, 0.5, RHO_HET);
-    // Allow 1% per-tail allelic dropout / monoallelic ASE on heterozygous sites so cross-assay
-    // RNA-vs-WES / ATAC-vs-WES comparisons tolerate rare imprinting/LOH without masking genuine
-    // Het-vs-Hom mismatches between unrelated cell lines.
+    // Allow 1% per-tail monoallelic ASE/imprinting/LOH on heterozygous sites so cross-assay
+    // RNA-vs-WES comparisons tolerate allelic bias without masking true HomRef-vs-HomAlt mismatches.
     let ll1 = log_sum_exp3(
         0.98f64.ln() + ll_het_core,
         0.01f64.ln() + ll0,
@@ -2015,9 +2014,14 @@ pub fn evaluate_low_depth_kinship(
 
         if llr_log10 >= llr_req && dp5_ok && dp2_ok {
             "Same_Donor_or_CellLine"
-        } else if (shared >= 10 && llr_log10 <= -2.0)
-            || (hom_both_dp5 >= 5 && disc_hom_dp5 >= 2 && disc_hom_rate_dp5 >= 0.15)
+        } else if (hom_both_dp5 >= 5 && disc_hom_dp5 >= 2 && disc_hom_rate_dp5 >= 0.15)
             || (opp_tested_dp2 >= 10 && disc_allele_dp2 >= 3 && disc_allele_rate_dp2 >= 0.20)
+            || (shared >= 10
+                && llr_log10 <= -2.0
+                && (mean_min_dp >= 3.5
+                    || ibs_rate < 0.70
+                    || disc_hom_dp5 >= 2
+                    || disc_allele_rate_dp2 >= 0.08))
         {
             "Distinct"
         } else {

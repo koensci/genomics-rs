@@ -455,6 +455,20 @@ fn enrich_kinship_rows(
         off += n.saturating_sub(i + 1);
     }
 
+    // Per-sample mean site depth across all loaded sites (used to detect ultra-shallow
+    // chromatin/Hi-C libraries where hard genotype calls suffer heterozygous allelic dropout).
+    let sample_mean_dp: Vec<f64> = all_dp_samples
+        .iter()
+        .map(|s| {
+            if s.calls.is_empty() {
+                0.0
+            } else {
+                let sum: u64 = s.calls.values().map(|&(_, _, dp)| dp as u64).sum();
+                (sum as f64) / (s.calls.len() as f64)
+            }
+        })
+        .collect();
+
     (0..n)
         .into_par_iter()
         .map(|i| {
@@ -465,13 +479,49 @@ fn enrich_kinship_rows(
                 let j = i + 1 + j_rel;
                 let base = &base_rows[base_start + j_rel];
 
-                if base.relationship == "Insufficient_Overlap" && cfg.enable_low_depth_kinship {
+                let (small, large) = if a.calls.len() <= b.calls.len() {
+                    (&a.calls, &b.calls)
+                } else {
+                    (&b.calls, &a.calls)
+                };
+
+                // Compute median shared-site min-depth for the base hard-call overlap so shallow
+                // pairs (e.g. chromatin-chromatin at FP_Mean_DP 1.4-2.6x or `--kinship-min-dp 2`)
+                // are routed through the depth-aware Beta-Binomial LLR scorer rather than
+                // hard-call KING-robust `Kinship_Phi`.
+                let mut shared_min_dps: Vec<u32> = Vec::new();
+                if base.relationship != "Insufficient_Overlap" {
+                    shared_min_dps.reserve(base.shared_sites);
+                    for (&k, &(ga, _, dp_a)) in small {
+                        let Some(&(gb, _, dp_b)) = large.get(&k) else {
+                            continue;
+                        };
+                        if ga != CellLineGenotype::Missing && gb != CellLineGenotype::Missing {
+                            shared_min_dps.push(dp_a.min(dp_b));
+                        }
+                    }
+                }
+                let median_shared_dp = if shared_min_dps.is_empty() {
+                    0u32
+                } else {
+                    let mid = shared_min_dps.len() / 2;
+                    let (_, med, _) = shared_min_dps.select_nth_unstable(mid);
+                    *med
+                };
+
+                let is_shallow_pair = (sample_mean_dp[i] > 0.0 && sample_mean_dp[i] < 3.5)
+                    || (sample_mean_dp[j] > 0.0 && sample_mean_dp[j] < 3.5)
+                    || (base.relationship != "Insufficient_Overlap" && median_shared_dp < 5);
+
+                if cfg.enable_low_depth_kinship
+                    && (base.relationship == "Insufficient_Overlap" || is_shallow_pair)
+                {
                     let ld = evaluate_low_depth_kinship(
                         &all_dp_samples[i],
                         &all_dp_samples[j],
                         cfg.low_dp_min,
                     );
-                    if ld.relationship != "Insufficient_Overlap" {
+                    if ld.relationship != "Insufficient_Overlap" || is_shallow_pair {
                         let disc_hom = if ld.hom_both_dp5 > 0 {
                             ld.disc_hom_dp5
                         } else {
@@ -491,11 +541,6 @@ fn enrich_kinship_rows(
                     }
                 }
 
-                let (small, large) = if a.calls.len() <= b.calls.len() {
-                    (&a.calls, &b.calls)
-                } else {
-                    (&b.calls, &a.calls)
-                };
                 let mut n_shared = 0usize;
                 let mut n_ibs2 = 0usize;
                 let mut n_ibs0 = 0usize;
@@ -1233,5 +1278,140 @@ mod tests {
         assert_eq!(find_rel("K562_v017_180", "K562_v020_2k"), "Same_Donor_or_CellLine");
         assert_eq!(find_rel("K562_v017_180", "A549_v020_2k"), "Distinct");
         assert_eq!(find_rel("K562_v020_2k", "A549_v020_2k"), "Distinct");
+    }
+
+    #[test]
+    fn test_shallow_chromatin_allelic_dropout_never_calls_false_distinct() {
+        use crate::fingerprint::{
+            builtin_depmap_panel, write_fp_sites_tsv_gz, CellLineGenotype, FingerprintPanel,
+            SiteCounts,
+        };
+        use genomics_core::seq::mix64;
+
+        let dir = tempfile::tempdir().unwrap();
+        let in_dir = dir.path().join("shallow_chrom");
+        std::fs::create_dir_all(&in_dir).unwrap();
+        let panel = builtin_depmap_panel();
+
+        let norm = |s: &str| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_uppercase())
+                .collect::<String>()
+        };
+        let find_cl = |want: &str| {
+            panel
+                .cell_lines()
+                .iter()
+                .position(|c| norm(&c.name) == want)
+                .unwrap_or_else(|| panic!("missing {want}"))
+        };
+        let k562 = find_cl("K562");
+        let mcf7 = find_cl("MCF7");
+        let thp1 = find_cl("THP1");
+
+        // Simulate ultra-shallow chromatin (mean DP ~ 1.8x, sharing 25-250 sites at DP >= 2)
+        // with realistic heterozygous allelic dropout / ASCA bias across 2 replicates per line,
+        // and verify BOTH default (`min_dp=10`) and low (`min_dp=2`) CohortQcConfig produce
+        // ZERO false `Distinct` calls on same-donor pairs while preserving 100% `Distinct` on
+        // distinct-donor pairs.
+        let write_shallow = |name: &str, cl_idx: usize, n_sites: usize, seed: u64| {
+            let mut rng = seed;
+            let mut counts = vec![SiteCounts::default(); panel.num_snps()];
+            for (si, slot) in counts.iter_mut().enumerate().take(n_sites) {
+                let gt = panel.cell_line_genotype(cl_idx, si);
+                if gt == CellLineGenotype::Missing {
+                    continue;
+                }
+                rng = mix64(rng ^ (si as u64));
+                let dp = match rng % 10 {
+                    0..=4 => 1u32,
+                    5..=7 => 2u32,
+                    8 => 3u32,
+                    _ => 4u32,
+                };
+                // Realistic chromatin Het allelic dropout + 1% sequencing noise
+                let p_alt = match gt {
+                    CellLineGenotype::HomRef => 0.01,
+                    CellLineGenotype::HomAlt => 0.99,
+                    CellLineGenotype::Het => {
+                        let bias_r = (mix64(rng ^ 0xA5A5) % 100) as f64;
+                        if bias_r < 8.0 {
+                            0.10 // ASCA ref-biased peak
+                        } else if bias_r < 16.0 {
+                            0.90 // ASCA alt-biased peak
+                        } else {
+                            0.50
+                        }
+                    }
+                    CellLineGenotype::Missing => continue,
+                };
+                let mut alt = 0u32;
+                for r in 0..dp {
+                    rng = mix64(rng ^ ((r as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+                    let u = ((rng >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                    if u < p_alt {
+                        alt += 1;
+                    }
+                }
+                *slot = SiteCounts::from_ref_alt(dp - alt, alt);
+            }
+            write_fp_sites_tsv_gz(
+                &in_dir.join(format!("{name}.fp_sites.tsv.gz")),
+                panel,
+                &counts,
+                1,
+            )
+            .unwrap();
+        };
+
+        write_shallow("K562_ATAC_A", k562, 600, 0x1111);
+        write_shallow("K562_ChIP_B", k562, 600, 0x2222);
+        write_shallow("MCF7_ATAC_A", mcf7, 120, 0x3333);
+        write_shallow("MCF7_CUTTag_B", mcf7, 120, 0x4444);
+        write_shallow("THP1_ChIP_A", thp1, 500, 0x5555);
+        write_shallow("THP1_ATAC_B", thp1, 500, 0x6666);
+
+        for min_dp in [10u32, 2u32] {
+            let out = dir.path().join(format!("out_dp{min_dp}/cohort"));
+            let cfg = CohortQcConfig {
+                min_dp,
+                min_shared_sites: 15,
+                ..CohortQcConfig::default()
+            };
+            let _ = run_cohort_qc(std::slice::from_ref(&in_dir), &out, &cfg).unwrap();
+            let kin_txt =
+                std::fs::read_to_string(append_path_suffix(&out, ".cohort_kinship.tsv")).unwrap();
+
+            let find_rel = |a: &str, b: &str| -> String {
+                for line in kin_txt.lines().skip(1) {
+                    let cols: Vec<&str> = line.split('\t').collect();
+                    if (cols[0] == a && cols[1] == b) || (cols[0] == b && cols[1] == a) {
+                        return cols[7].to_owned();
+                    }
+                }
+                panic!("missing pair ({a}, {b}) in:\n{kin_txt}");
+            };
+
+            // Same-donor shallow chromatin pairs must NEVER be called Distinct!
+            for (a, b) in [
+                ("K562_ATAC_A", "K562_ChIP_B"),
+                ("MCF7_ATAC_A", "MCF7_CUTTag_B"),
+                ("THP1_ChIP_A", "THP1_ATAC_B"),
+            ] {
+                let rel = find_rel(a, b);
+                assert_ne!(
+                    rel, "Distinct",
+                    "min_dp={min_dp}: shallow same-donor pair ({a}, {b}) falsely called Distinct!\n{kin_txt}"
+                );
+            }
+            // High-overlap same-donor pairs should be rescued as Same_Donor_or_CellLine
+            assert_eq!(find_rel("K562_ATAC_A", "K562_ChIP_B"), "Same_Donor_or_CellLine");
+            assert_eq!(find_rel("THP1_ChIP_A", "THP1_ATAC_B"), "Same_Donor_or_CellLine");
+
+            // Distinct-donor pairs must still be called Distinct!
+            assert_eq!(find_rel("K562_ATAC_A", "THP1_ChIP_A"), "Distinct");
+            assert_eq!(find_rel("K562_ChIP_B", "THP1_ATAC_B"), "Distinct");
+        }
     }
 }
