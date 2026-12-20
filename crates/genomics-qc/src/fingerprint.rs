@@ -19,7 +19,7 @@ use genomics_core::container::{
 };
 use genomics_core::seq::{base_to_2bit, canonical_chrom_bare, decode_base_2bit};
 use genomics_core::stats::{
-    binomial_cdf, ln_choose, log_beta_binomial_pmf, log_sum_exp2, log_sum_exp3,
+    binomial_cdf, ln_choose, ln_gamma, log_beta_binomial_pmf, log_sum_exp2, log_sum_exp3,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -385,12 +385,330 @@ fn robust_af_ll(k: u32, n: u32, expected_af: f64, rho: f64) -> f64 {
     log_sum_exp2((0.97f64).ln() + ll_bb, (0.03f64).ln() + ll_unif)
 }
 
-/// Native pure-Rust truncation-conditioned 3-component contaminant genotype mixture MLE over
-/// `alpha in [0.000 ..= 0.500]` (step `0.002`) with a 2% uniform LOH/outlier floor (analogous to
-/// the sequence-only likelihood model of VerifyBamID, with no BAM or external dependency).
+/// Precomputed Beta-Binomial parameter helper for a fixed `(p, rho)` component.
+#[derive(Copy, Clone)]
+struct BbParams {
+    a: f64,
+    b: f64,
+    ln_beta_inv: f64,
+}
+
+impl BbParams {
+    #[inline]
+    fn new(p: f64, rho: f64) -> Self {
+        let p = p.clamp(1e-5, 1.0 - 1e-5);
+        let m = (1.0 - rho) / rho;
+        let a = p * m;
+        let b = (1.0 - p) * m;
+        let ln_beta_inv = ln_gamma(m) - ln_gamma(a) - ln_gamma(b);
+        Self { a, b, ln_beta_inv }
+    }
+}
+
+/// Stage 2 full-spectrum 3×3 Wright-LOH (`F_H, F_C`) Beta-Binomial profile MLE over
+/// `(alpha, rho, F_H, F_C)` with `alpha in [0.000 ..= 0.500]`, 5-point log-spaced
+/// `rho in [0.003 ..= 0.080]`, and Wright inbreeding/LOH fractions `F_H, F_C in {0.0, 0.25, 0.50}`.
 ///
-/// Accepts `(minor_count, dp, pop_other_af)` observations or computes them directly from
-/// `&[SiteCounts]` + per-site population MAFs (`&[f32]`) on autosomal sites (`!is_chrx`).
+/// Key statistical properties:
+/// - **Wright LOH genotype priors** (`P_F(0) = q^2 + F*f*q`, `P_F(1) = 2*(1-F)*f*q`,
+///   `P_F(2) = f^2 + F*f*q`), allele-polarization-symmetrized over `f <-> 1 - f`:
+///   captures both diploid HWE (`F = 0`) and heavy-LOH cancer lines (e.g. HeLa `F ≈ 0.55`,
+///   H2228 `F ≈ 0.28`) so excess `(0,2)/(2,0)` homozygotes never pull `alpha/2` modes toward `0.50`.
+///   All 9 `(F_H, F_C)` pairs reuse the exact same Beta-Binomial log-likelihoods (zero extra `ln_gamma`).
+/// - **Matched sharp core + triploid/ASE broad tail on host-heterozygous components**
+///   `(1,0)/(1,1)/(1,2)`: `0.65 * BB(p, rho) + 0.35 * BB(p, max(rho, 0.07))`.
+/// - **Profile MLE over `rho`**: automatically adapts across clean DNA, aneuploid cancer lines,
+///   and DE/ASE RNA-seq without fixed-variance collapse or spread bias.
+fn estimate_ref_free_contam_stage2(
+    all_sites: &[(u32, u32, f64)],
+    eps: f64,
+) -> Option<f64> {
+    const RHO_PURE: f64 = 0.003;
+    const RHO_HET_TAIL: f64 = 0.070;
+    const RHO_GRID: [f64; 5] = [0.003, 0.008, 0.020, 0.045, 0.085];
+    const F_GRID: [f64; 3] = [0.0, 0.25, 0.50];
+    const N_F_PAIRS: usize = 9; // 3 x 3 (F_H, F_C)
+
+    if all_sites.len() < 15 {
+        return None;
+    }
+
+    let p_err = eps / 3.0;
+    let m_tail = (1.0 - RHO_HET_TAIL) / RHO_HET_TAIL;
+    let ln_098 = (0.98f64).ln();
+    let ln_002 = (0.02f64).ln();
+    let ln_065 = (0.65f64).ln();
+    let ln_035 = (0.35f64).ln();
+
+    // Per-site linear prior weights for all 9 (F_H, F_C) Wright-LOH combinations:
+    // Symmetrized over `f <-> 1 - f`:
+    //   w_pure = 0.5 * (pH0*pC0 + pH2*pC2)   for (0,0) and (2,2)
+    //   w_01   = 0.5 * (pH0 + pH2) * pC1     for (0,1) and (2,1)
+    //   w_02   = 0.5 * (pH0*pC2 + pH2*pC0)   for (0,2) and (2,0)
+    //   w_10   = 0.5 * pH1 * (pC0 + pC2)     for (1,0) and (1,2)
+    //   w_11   = pH1 * pC1                   for (1,1)
+    struct Stage2Site {
+        k: u32,
+        dp: u32,
+        kf: f64,
+        rf: f64,
+        nf: f64,
+        lb: f64,
+        base_tail: f64,
+        l_pure: f64,
+        ll_11_tail: f64,
+        w_pure: [f64; N_F_PAIRS],
+        w_01: [f64; N_F_PAIRS],
+        w_02: [f64; N_F_PAIRS],
+        w_10: [f64; N_F_PAIRS],
+        w_11: [f64; N_F_PAIRS],
+        unif_shifted: f64, // unif_term - ln_098
+    }
+
+    let sites: Vec<Stage2Site> = all_sites
+        .iter()
+        .map(|&(k, dp, maf)| {
+            let f = maf.clamp(0.01, 0.50);
+            let q = 1.0 - f;
+            let qq = q * q;
+            let ff = f * f;
+            let fq = f * q;
+            let nf = dp as f64;
+            let lb = ln_choose(dp, k);
+
+            let mut w_pure = [0.0f64; N_F_PAIRS];
+            let mut w_01 = [0.0f64; N_F_PAIRS];
+            let mut w_02 = [0.0f64; N_F_PAIRS];
+            let mut w_10 = [0.0f64; N_F_PAIRS];
+            let mut w_11 = [0.0f64; N_F_PAIRS];
+            for (ih, &fh) in F_GRID.iter().enumerate() {
+                let ph0 = qq + fh * fq;
+                let ph1 = 2.0 * (1.0 - fh) * fq;
+                let ph2 = ff + fh * fq;
+                let ph_hom = ph0 + ph2;
+                for (ic, &fc) in F_GRID.iter().enumerate() {
+                    let pc0 = qq + fc * fq;
+                    let pc1 = 2.0 * (1.0 - fc) * fq;
+                    let pc2 = ff + fc * fq;
+                    let pc_hom = pc0 + pc2;
+                    let fi = ih * 3 + ic;
+                    w_pure[fi] = (0.5 * (ph0 * pc0 + ph2 * pc2)).max(1e-12);
+                    w_01[fi] = (0.5 * ph_hom * pc1).max(1e-12);
+                    w_02[fi] = (0.5 * (ph0 * pc2 + ph2 * pc0)).max(1e-12);
+                    w_10[fi] = (0.5 * ph1 * pc_hom).max(1e-12);
+                    w_11[fi] = (ph1 * pc1).max(1e-12);
+                }
+            }
+
+            let ll_00 = log_beta_binomial_pmf(k, dp, p_err, RHO_PURE);
+            let ll_22 = log_beta_binomial_pmf(k, dp, 1.0 - p_err, RHO_PURE);
+
+            Stage2Site {
+                k,
+                dp,
+                kf: k as f64,
+                rf: (dp - k) as f64,
+                nf,
+                lb,
+                base_tail: lb - ln_gamma(nf + m_tail),
+                l_pure: log_sum_exp2(ll_00, ll_22),
+                ll_11_tail: log_beta_binomial_pmf(k, dp, 0.5, RHO_HET_TAIL),
+                w_pure,
+                w_01,
+                w_02,
+                w_10,
+                w_11,
+                unif_shifted: ln_002 - (nf + 1.0).ln() - ln_098,
+            }
+        })
+        .collect();
+
+    let p_tilde = |p: f64| -> f64 { ((1.0 - 2.0 * p_err) * p + p_err).clamp(1e-5, 1.0 - 1e-5) };
+
+    struct RhoCache {
+        base_mix: Vec<f64>,
+        ll_11_mix: Vec<f64>,
+    }
+
+    let build_rho_cache = |rho: f64| -> RhoCache {
+        let m_mix = (1.0 - rho) / rho;
+        let use_tail = rho < RHO_HET_TAIL;
+        let mut base_mix = Vec::with_capacity(sites.len());
+        let mut ll_11_mix = Vec::with_capacity(sites.len());
+        for s in &sites {
+            base_mix.push(s.lb - ln_gamma(s.nf + m_mix));
+            let ll_11_core = log_beta_binomial_pmf(s.k, s.dp, 0.5, rho);
+            ll_11_mix.push(if use_tail {
+                log_sum_exp2(ln_065 + ll_11_core, ln_035 + s.ll_11_tail)
+            } else {
+                ll_11_core
+            });
+        }
+        RhoCache {
+            base_mix,
+            ll_11_mix,
+        }
+    };
+
+    // Evaluates ALL 9 `(F_H, F_C)` Wright-LOH log-likelihoods in one pass using max-shifted
+    // linear weights (reusing `ln_gamma` and `exp` across all 9 pairs — ~10× faster, exact!).
+    let eval_ll_profile_f = |alpha: f64, rho: f64, cache: &RhoCache| -> f64 {
+        let use_tail = rho < RHO_HET_TAIL;
+        let p_het = p_tilde(0.5 * (1.0 - alpha));
+        let bb_hm = BbParams::new(p_tilde(0.5 * alpha), rho);
+        let bb_hh = BbParams::new(p_tilde(alpha), rho);
+        let bb_het = BbParams::new(p_het, rho);
+        let bb_het_tail = BbParams::new(p_het, RHO_HET_TAIL);
+
+        let mut totals = [0.0f64; N_F_PAIRS];
+        for (idx, s) in sites.iter().enumerate() {
+            let bmix = cache.base_mix[idx];
+            let hm_c = bmix + bb_hm.ln_beta_inv;
+            let l01 = log_sum_exp2(
+                hm_c + ln_gamma(s.kf + bb_hm.a) + ln_gamma(s.rf + bb_hm.b),
+                hm_c + ln_gamma(s.kf + bb_hm.b) + ln_gamma(s.rf + bb_hm.a),
+            );
+
+            let hh_c = bmix + bb_hh.ln_beta_inv;
+            let l02 = log_sum_exp2(
+                hh_c + ln_gamma(s.kf + bb_hh.a) + ln_gamma(s.rf + bb_hh.b),
+                hh_c + ln_gamma(s.kf + bb_hh.b) + ln_gamma(s.rf + bb_hh.a),
+            );
+
+            let het_c = bmix + bb_het.ln_beta_inv;
+            let l10_core = log_sum_exp2(
+                het_c + ln_gamma(s.kf + bb_het.a) + ln_gamma(s.rf + bb_het.b),
+                het_c + ln_gamma(s.kf + bb_het.b) + ln_gamma(s.rf + bb_het.a),
+            );
+            let l10 = if use_tail {
+                let tail_c = s.base_tail + bb_het_tail.ln_beta_inv;
+                let l10_t = log_sum_exp2(
+                    tail_c + ln_gamma(s.kf + bb_het_tail.a) + ln_gamma(s.rf + bb_het_tail.b),
+                    tail_c + ln_gamma(s.kf + bb_het_tail.b) + ln_gamma(s.rf + bb_het_tail.a),
+                );
+                log_sum_exp2(ln_065 + l10_core, ln_035 + l10_t)
+            } else {
+                l10_core
+            };
+
+            let l_pure = s.l_pure;
+            let l_11 = cache.ll_11_mix[idx];
+            let m = l_pure
+                .max(l_11)
+                .max(l01)
+                .max(l02)
+                .max(l10)
+                .max(s.unif_shifted);
+            let e_pure = (l_pure - m).exp();
+            let e_11 = (l_11 - m).exp();
+            let e_01 = (l01 - m).exp();
+            let e_02 = (l02 - m).exp();
+            let e_10 = (l10 - m).exp();
+            let e_unif = (s.unif_shifted - m).exp();
+            let base = m + ln_098;
+
+            for fi in 0..N_F_PAIRS {
+                let p_sum = s.w_pure[fi] * e_pure
+                    + s.w_11[fi] * e_11
+                    + s.w_01[fi] * e_01
+                    + s.w_02[fi] * e_02
+                    + s.w_10[fi] * e_10
+                    + e_unif;
+                totals[fi] += base + p_sum.ln();
+            }
+        }
+
+        let mut best = f64::NEG_INFINITY;
+        for (ih, &fh) in F_GRID.iter().enumerate() {
+            for (ic, &fc) in F_GRID.iter().enumerate() {
+                let fi = ih * 3 + ic;
+                let pen = -0.5 * (fh * fh + fc * fc);
+                let score = totals[fi] + pen;
+                if score > best {
+                    best = score;
+                }
+            }
+        }
+        best
+    };
+
+    // Deterministic parallel coarse profile scan over the 5 `RHO_GRID` entries (`alpha 0.00..=0.50` step `0.02`).
+    let rho_results: Vec<(RhoCache, f64, f64, f64)> = RHO_GRID
+        .par_iter()
+        .map(|&rho| {
+            let cache = build_rho_cache(rho);
+            let ll0 = eval_ll_profile_f(0.0, rho, &cache);
+            let mut local_best_ll = ll0;
+            let mut local_best_alpha = 0.0f64;
+            for step in 1..=25 {
+                let alpha = (step as f64) * 0.02;
+                let ll = eval_ll_profile_f(alpha, rho, &cache);
+                if ll > local_best_ll {
+                    local_best_ll = ll;
+                    local_best_alpha = alpha;
+                }
+            }
+            (cache, ll0, local_best_ll, local_best_alpha)
+        })
+        .collect();
+
+    let mut best_ll = f64::NEG_INFINITY;
+    let mut best_alpha = 0.0f64;
+    let mut best_rho_idx = 0usize;
+    let mut best_ll0 = f64::NEG_INFINITY;
+    for (ri, &(_, ll0, local_ll, local_alpha)) in rho_results.iter().enumerate() {
+        if ll0 > best_ll0 {
+            best_ll0 = ll0;
+        }
+        if local_ll > best_ll {
+            best_ll = local_ll;
+            best_alpha = local_alpha;
+            best_rho_idx = ri;
+        }
+    }
+
+    // Fine alpha refinement (step 0.002) around best coarse `(alpha, rho)`
+    let lo_step = ((best_alpha - 0.02).max(0.0) / 0.002).round() as usize;
+    let hi_step = ((best_alpha + 0.02).min(0.50) / 0.002).round() as usize;
+    let rho = RHO_GRID[best_rho_idx];
+    let cache = &rho_results[best_rho_idx].0;
+    let fine_scores: Vec<(f64, f64)> = (lo_step..=hi_step)
+        .into_par_iter()
+        .map(|step| {
+            let alpha = (step as f64) * 0.002;
+            (alpha, eval_ll_profile_f(alpha, rho, cache))
+        })
+        .collect();
+    for (alpha, ll) in fine_scores {
+        if ll > best_ll {
+            best_ll = ll;
+            best_alpha = alpha;
+        }
+    }
+
+    if best_ll - best_ll0 < 3.0 {
+        Some(0.0)
+    } else {
+        Some(best_alpha)
+    }
+}
+
+/// Native pure-Rust two-stage reference-free `Contam_Alpha` MLE over `alpha in [0.000 ..= 0.500]`
+/// (analogous to the sequence-only likelihood model of VerifyBamID, with no BAM or external
+/// dependency).
+///
+/// - **Stage 1 (aneuploidy-safe clean gate):** truncation-conditioned 3-component contaminant
+///   genotype mixture MLE inside the homozygous band (`vaf <= 0.25 || vaf >= 0.75`) with a 2%
+///   uniform outlier floor. Keeps pure diploid and triploid/aneuploid lines (`1:2`/`2:1` hets at
+///   `VAF ≈ 0.33/0.67`) cleanly at `~0%`.
+/// - **Stage 2 (high-contamination full-spectrum refinement):** triggered only when Stage 1
+///   detects substantial contamination (`stage1_alpha >= 0.08`, or severe homozygous-band
+///   depletion paired with `stage1_alpha >= 0.05`). Fits a full-spectrum 3×3 HWE Beta-Binomial
+///   mixture across all covered autosomal sites with ploidy-/ASE-aware component overdispersion,
+///   blending smoothly over `[0.08, 0.16]` to eliminate truncation saturation/dip above 20% while
+///   tracking monotonically up to `0.50`.
+///
+/// Accepts `&[SiteCounts]` + per-site population MAFs (`&[f32]`) on autosomal sites (`!is_chrx`).
 pub fn estimate_ref_free_contam(
     site_counts: &[SiteCounts],
     mafs: &[f32],
@@ -399,10 +717,15 @@ pub fn estimate_ref_free_contam(
     seq_err: f64,
 ) -> RefFreeContamReport {
     const HOM_BAND: f64 = 0.25;
+    const STAGE2_LO: f64 = 0.08;
+    const STAGE2_HI: f64 = 0.16;
+
     let n_sites = site_counts.len().min(mafs.len()).min(is_chrx.len());
+    let mut all_sites: Vec<(u32, u32, f64)> = Vec::new();
     let mut obs_sites: Vec<(u32, u32, f64)> = Vec::new();
     let mut hom_with_minor = 0usize;
     let mut minor_frac_sum = 0.0f64;
+    let mut exp_hom_sum = 0.0f64;
 
     for i in 0..n_sites {
         if is_chrx[i] {
@@ -416,6 +739,10 @@ pub fn estimate_ref_free_contam(
         let alt = c.alt_total();
         let vaf = (alt as f64) / (dp as f64);
         let maf = (mafs[i] as f64).clamp(0.01, 0.50);
+        let q = 1.0 - maf;
+        exp_hom_sum += q * q + maf * maf;
+        all_sites.push((alt, dp, maf));
+
         if vaf <= HOM_BAND {
             if alt >= 2 && vaf >= 0.02 {
                 hom_with_minor += 1;
@@ -523,19 +850,39 @@ pub fn estimate_ref_free_contam(
     };
 
     let ll0 = eval_ll(0.0);
-    let mut best_alpha = 0.0f64;
+    let mut stage1_alpha = 0.0f64;
     let mut best_ll = ll0;
     for step in 1..=250 {
         let alpha = (step as f64) * 0.002;
         let ll = eval_ll(alpha);
         if ll > best_ll {
             best_ll = ll;
-            best_alpha = alpha;
+            stage1_alpha = alpha;
         }
     }
     if best_ll - ll0 < 3.0 {
-        best_alpha = 0.0;
+        stage1_alpha = 0.0;
     }
+
+    // Stage 2: Full-spectrum 3×3 HWE Beta-Binomial refinement when Stage 1 detects substantial
+    // contamination (`stage1_alpha >= 0.08`) or severe homozygous-band depletion paired with
+    // elevated Stage 1 minor reads (`stage1_alpha >= 0.05` and observed hom fraction < 70% of HWE).
+    let hom_depleted =
+        all_sites.len() >= 40 && (n_tested as f64) < 0.70 * exp_hom_sum && stage1_alpha >= 0.05;
+    let best_alpha = if stage1_alpha >= STAGE2_LO || hom_depleted {
+        if let Some(stage2_alpha) = estimate_ref_free_contam_stage2(&all_sites, eps) {
+            let w = if hom_depleted && stage2_alpha >= 0.20 {
+                1.0
+            } else {
+                ((stage1_alpha - STAGE2_LO) / (STAGE2_HI - STAGE2_LO)).clamp(0.0, 1.0)
+            };
+            ((1.0 - w) * stage1_alpha + w * stage2_alpha).clamp(0.0, 0.50)
+        } else {
+            stage1_alpha
+        }
+    } else {
+        stage1_alpha
+    };
 
     let status = if best_alpha >= 0.05 {
         "Contaminated"
@@ -816,6 +1163,34 @@ pub fn authenticate_sample_with_contam_sites<P: FingerprintPanel + ?Sized>(
     }
 
     let mut mixture = solve_mixture_top2(panel, &scored, &sites, &ref_free_contam, cfg);
+
+    // When a high-fraction 2-line mixture (e.g. 35–50% minor) is confirmed, ensure `top_matches[0]`
+    // and `top_matches[1]` reflect the mixture's primary and contaminant lines so `FP_TopMatch` /
+    // `FP_RunnerUp` never report a low-SNP unrelated line whose negative single-line LOD happened
+    // to float above the two true donors!
+    if let Some(ref mix) = mixture {
+        if scored
+            .first()
+            .is_some_and(|top| top.model_id != mix.primary_model_id)
+        {
+            if let Some(pos) = scored
+                .iter()
+                .position(|m| m.model_id == mix.primary_model_id)
+            {
+                let m = scored.remove(pos);
+                scored.insert(0, m);
+            }
+            if let Some(pos) = scored
+                .iter()
+                .position(|m| m.model_id == mix.contaminant_model_id)
+            {
+                if pos > 1 {
+                    let m = scored.remove(pos);
+                    scored.insert(1, m);
+                }
+            }
+        }
+    }
     scored.truncate(cfg.top_k.max(1));
 
     // Resolve any remaining opaque `ACH-*` display names in `top_matches` and `mixture` to
@@ -1095,7 +1470,123 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
         return None;
     }
 
-    let n_prim = scored.len().min(2);
+    // Select up to 2 distinct-donor primary candidates from single-line `scored` so DepMap
+    // sublines of the top match never crowd out the second donor in near-50/50 mixtures.
+    let mut prim_cands: Vec<CellLineMatch> = Vec::with_capacity(4);
+    let push_distinct_prim = |cands: &mut Vec<CellLineMatch>, cand: CellLineMatch| -> bool {
+        let dup = cands.iter().any(|existing| {
+            existing.cell_line_idx == cand.cell_line_idx
+                || (!existing.patient_id.is_empty() && existing.patient_id == cand.patient_id)
+                || panel_lines_same_donor(panel, existing.cell_line_idx, cand.cell_line_idx)
+        });
+        if !dup {
+            cands.push(cand);
+            true
+        } else {
+            false
+        }
+    };
+    push_distinct_prim(&mut prim_cands, scored[0].clone());
+    for cand in scored.iter().skip(1) {
+        if prim_cands.len() >= 2 {
+            break;
+        }
+        push_distinct_prim(&mut prim_cands, cand.clone());
+    }
+
+    // High-contamination (30–50% near-equal mixture) primary candidate rescue:
+    // At >= ~30% contamination, single-line `alpha = 0` LOD turns negative for ALL cell lines,
+    // which can let low-coverage 180-SNP-only panel lines outrank the true 2,000–4,000-SNP
+    // donors simply by summing over fewer negative sites! When `ref_free_contam` detects
+    // substantial contamination (`>= 0.12`), score all panel lines under the marginalized 1-line
+    // HWE-contaminant mixture model at `alpha_hat` and append the top 2 distinct donors to
+    // `prim_cands` (all candidates still pass the exact same 2-line BIC / LOO / generic-LRT gates).
+    if ref_free_contam.estimated_alpha >= 0.12 {
+        let a_hat = ref_free_contam.estimated_alpha.clamp(0.12, 0.50);
+        let site_mix_lls: Vec<([f64; 3], f64)> = sites
+            .iter()
+            .map(|s| {
+                let f = (panel.snp_maf(s.fp_idx) as f64).clamp(0.05, 0.50);
+                let q = 1.0 - f;
+                let ln_p0 = (q * q).ln();
+                let ln_p1 = (2.0 * f * q).ln();
+                let ln_p2 = (f * f).ln();
+                let mut g_lls = [0.0f64; 3];
+                for (gi, &da) in [0.0f64, 0.5, 1.0].iter().enumerate() {
+                    let mut comp = [0.0f64; 3];
+                    for (bi, &db) in [0.0f64, 0.5, 1.0].iter().enumerate() {
+                        let raw = (1.0 - a_hat) * da + a_hat * db;
+                        let af = (raw * (1.0 - eps) + (1.0 - raw) * eps).clamp(eps, 1.0 - eps);
+                        let ln_pb = match bi {
+                            0 => ln_p0,
+                            1 => ln_p1,
+                            _ => ln_p2,
+                        };
+                        comp[bi] = ln_pb + robust_af_ll(s.k_alt, s.dp, af, rho);
+                    }
+                    g_lls[gi] = log_sum_exp3(comp[0], comp[1], comp[2]);
+                }
+                let ll_null_m =
+                    log_sum_exp3(ln_p0 + g_lls[0], ln_p1 + g_lls[1], ln_p2 + g_lls[2]);
+                (g_lls, ll_null_m)
+            })
+            .collect();
+
+        let mut marg_scored: Vec<(f64, usize)> = (0..panel.num_cell_lines())
+            .into_par_iter()
+            .filter_map(|ci| {
+                let mut llr = 0.0f64;
+                let mut compared = 0usize;
+                for (s, &(g_lls, ll_null_m)) in sites.iter().zip(site_mix_lls.iter()) {
+                    let g_ll = match panel.cell_line_genotype(ci, s.fp_idx) {
+                        CellLineGenotype::HomRef => g_lls[0],
+                        CellLineGenotype::Het => g_lls[1],
+                        CellLineGenotype::HomAlt => g_lls[2],
+                        CellLineGenotype::Missing => continue,
+                    };
+                    llr += g_ll - ll_null_m;
+                    compared += 1;
+                }
+                if compared >= 20 && llr > 0.0 {
+                    Some((llr / ln10, ci))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        marg_scored.sort_unstable_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| panel.cell_line_info(a.1).model_id.cmp(panel.cell_line_info(b.1).model_id))
+        });
+
+        let mut added = 0usize;
+        for (marg_lod, ci) in marg_scored {
+            if added >= 2 {
+                break;
+            }
+            let cl = panel.cell_line_info(ci);
+            if push_distinct_prim(
+                &mut prim_cands,
+                CellLineMatch {
+                    cell_line_idx: ci,
+                    model_id: cl.model_id.to_owned(),
+                    name: cl.name.to_owned(),
+                    patient_id: cl.patient_id.to_owned(),
+                    lineage: cl.lineage.to_owned(),
+                    synonyms: cl.synonyms.to_owned(),
+                    lod_score: marg_lod,
+                    concordance: 0.0,
+                    opp_hom_count: 0,
+                    opp_hom_tested: 0,
+                    opp_hom_rate: 0.0,
+                    sites_compared: sites.len(),
+                },
+            ) {
+                added += 1;
+            }
+        }
+    }
+
     let n_lines = panel.num_cell_lines();
     let mut best: Option<MixtureCall> = None;
 
@@ -1115,7 +1606,7 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
     // compares any 2-line mixture against the BEST single-line explanation (preventing a poor
     // runner-up `scored[1]` from winning via an artificially inflated delta_bic!).
     let mut best_single_ll = f64::NEG_INFINITY;
-    for prim in scored.iter().take(n_prim) {
+    for prim in &prim_cands {
         let cl_a = prim.cell_line_idx;
         let mut ll_s = 0.0f64;
         let mut n_s = 0usize;
@@ -1132,7 +1623,7 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
         }
     }
 
-    for prim in scored.iter().take(n_prim) {
+    for prim in &prim_cands {
         let cl_a = prim.cell_line_idx;
         let a_pid = &prim.patient_id;
 
@@ -1169,7 +1660,7 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
         }
         let bic_pen = 2.0 * (n_a as f64).ln();
 
-        let cand_b: Option<MixtureCall> = (0..n_lines)
+        let mut cands_b: Vec<MixtureCall> = (0..n_lines)
             .into_par_iter()
             .filter(|&cl_b| cl_b != cl_a)
             .filter_map(|cl_b| {
@@ -1334,19 +1825,54 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
                     informative_loci: best_inf,
                 })
             })
-            .reduce_with(|x, y| {
-                match x.delta_bic.total_cmp(&y.delta_bic) {
-                    std::cmp::Ordering::Greater => x,
-                    std::cmp::Ordering::Less => y,
-                    std::cmp::Ordering::Equal => {
-                        if x.contaminant_model_id <= y.contaminant_model_id {
-                            x
-                        } else {
-                            y
+            .collect();
+
+        cands_b.sort_unstable_by(|x, y| {
+            y.delta_bic
+                .total_cmp(&x.delta_bic)
+                .then_with(|| x.contaminant_model_id.cmp(&y.contaminant_model_id))
+        });
+
+        let cand_b: Option<MixtureCall> = if cands_b.is_empty() {
+            None
+        } else {
+            // Within the same Patient_ID (e.g. parental `A-673` vs CRISPR clone `A673STAG2KO16`),
+            // deterministically prefer the shortest canonical non-opaque cell line name within
+            // `5.0` delta_bic of the top contaminant candidate.
+            let top_bic = cands_b[0].delta_bic;
+            let pid_of = |model_id: &str| -> &str {
+                (0..n_lines)
+                    .find(|&i| panel.cell_line_info(i).model_id == model_id)
+                    .map(|i| panel.cell_line_info(i).patient_id)
+                    .unwrap_or("")
+            };
+            let top_pid = pid_of(&cands_b[0].contaminant_model_id).to_owned();
+            let mut best_idx = 0usize;
+            if !top_pid.is_empty() {
+                for (idx, c) in cands_b.iter().enumerate().skip(1) {
+                    if top_bic - c.delta_bic > 5.0 {
+                        break;
+                    }
+                    if pid_of(&c.contaminant_model_id) == top_pid.as_str() {
+                        let cur = &cands_b[best_idx];
+                        let cur_key = (
+                            is_opaque_ach_name(&cur.contaminant_name),
+                            cur.contaminant_name.len(),
+                            cur.contaminant_model_id.as_str(),
+                        );
+                        let new_key = (
+                            is_opaque_ach_name(&c.contaminant_name),
+                            c.contaminant_name.len(),
+                            c.contaminant_model_id.as_str(),
+                        );
+                        if new_key < cur_key {
+                            best_idx = idx;
                         }
                     }
                 }
-            });
+            }
+            Some(cands_b.swap_remove(best_idx))
+        };
 
         if let Some(m) = cand_b {
             if best
@@ -4089,5 +4615,447 @@ mod tests {
             "42% high-fraction mixture should recover >0.35 without clipping at 0.30, got {}",
             rep42.estimated_alpha
         );
+    }
+
+    #[test]
+    fn test_two_stage_ref_free_contam_monotonic_diploid_triploid_rna_and_a673_hela() {
+        let panel = builtin_depmap_panel();
+        let norm = |s: &str| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_uppercase())
+                .collect::<String>()
+        };
+        let find_line = |target: &str| -> usize {
+            (0..panel.num_cell_lines())
+                .find(|&i| norm(panel.cell_line_info(i).name) == target)
+                .unwrap_or_else(|| panic!("missing cell line {target}"))
+        };
+        let a673_ci = find_line("A673");
+        let hela_ci = find_line("HELA");
+        let h2228_ci = find_line("NCIH2228");
+        let hct116_ci = find_line("HCT116");
+        let n = panel.num_snps();
+        let mafs: Vec<f32> = (0..n).map(|i| panel.snp_maf(i)).collect();
+        let is_x: Vec<bool> = (0..n).map(|i| panel.snp_is_chrx(i)).collect();
+
+        // Box-Muller / Marsaglia-Tsang-free simple Beta(a, b) sampler via Gamma(a) / (Gamma(a)+Gamma(b))
+        // using standard Marsaglia & Tsang (2000) for realistic Beta-Binomial & DE overdispersion.
+        let next_u01 = |rng: &mut u64| -> f64 {
+            *rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((*rng >> 11) as f64) + 0.5) / ((1u64 << 53) as f64)
+        };
+        let sample_std_normal = |rng: &mut u64| -> f64 {
+            let u1 = next_u01(rng).max(1e-12);
+            let u2 = next_u01(rng);
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        };
+        let sample_gamma = |shape: f64, rng: &mut u64| -> f64 {
+            if shape < 1.0 {
+                let u = next_u01(rng).max(1e-12);
+                // boost shape by 1 then scale
+                let d = (shape + 1.0) - 1.0 / 3.0;
+                let c = 1.0 / (9.0 * d).sqrt();
+                let g1 = loop {
+                    let x = sample_std_normal(rng);
+                    let v = (1.0 + c * x).powi(3);
+                    if v <= 0.0 {
+                        continue;
+                    }
+                    let u0 = next_u01(rng);
+                    if u0 < 1.0 - 0.0331 * x.powi(4)
+                        || u0.ln() < 0.5 * x * x + d * (1.0 - v + v.ln())
+                    {
+                        break d * v;
+                    }
+                };
+                return g1 * u.powf(1.0 / shape);
+            }
+            let d = shape - 1.0 / 3.0;
+            let c = 1.0 / (9.0 * d).sqrt();
+            loop {
+                let x = sample_std_normal(rng);
+                let v = (1.0 + c * x).powi(3);
+                if v <= 0.0 {
+                    continue;
+                }
+                let u0 = next_u01(rng);
+                if u0 < 1.0 - 0.0331 * x.powi(4)
+                    || u0.ln() < 0.5 * x * x + d * (1.0 - v + v.ln())
+                {
+                    return d * v;
+                }
+            }
+        };
+        let sample_betabinom = |dp: u32, p: f64, rho: f64, rng: &mut u64| -> u32 {
+            let p_draw = if rho <= 1e-6 {
+                p
+            } else {
+                let m = (1.0 - rho) / rho;
+                let a = (p * m).max(1e-3);
+                let b = ((1.0 - p) * m).max(1e-3);
+                let x = sample_gamma(a, rng);
+                let y = sample_gamma(b, rng);
+                (x / (x + y)).clamp(1e-5, 1.0 - 1e-5)
+            };
+            sim_binom(dp, p_draw, rng)
+        };
+
+        // Helper: simulate equal-depth mixtures with configurable host/contam triploidy,
+        // per-site Beta-Binomial ASE/DE overdispersion, and LOH fraction.
+        let sim_panel_mix = |ci_a: usize,
+                             ci_b: usize,
+                             alpha: f64,
+                             triploid_het_frac: f64,
+                             loh_frac: f64,
+                             rho_ase: f64,
+                             de_sigma: f64,
+                             dp_base: u32,
+                             yield_b: f64,
+                             seed: u64|
+         -> Vec<SiteCounts> {
+            let mut rng = seed;
+            (0..n)
+                .map(|si| {
+                    let (Some(mut da), Some(mut db)) = (
+                        panel.cell_line_genotype(ci_a, si).dosage(),
+                        panel.cell_line_genotype(ci_b, si).dosage(),
+                    ) else {
+                        return SiteCounts::default();
+                    };
+                    // Optional LOH on host heterozygotes
+                    if (da - 0.5).abs() < 0.1 && loh_frac > 0.0 && next_u01(&mut rng) < loh_frac {
+                        da = if next_u01(&mut rng) < 0.5 { 0.0 } else { 1.0 };
+                    }
+                    // Optional triploid 1:2 / 2:1 allelic ratio on host & contam heterozygotes
+                    if (da - 0.5).abs() < 0.1
+                        && triploid_het_frac > 0.0
+                        && next_u01(&mut rng) < triploid_het_frac
+                    {
+                        da = if next_u01(&mut rng) < 0.5 {
+                            1.0 / 3.0
+                        } else {
+                            2.0 / 3.0
+                        };
+                    }
+                    if (db - 0.5).abs() < 0.1
+                        && triploid_het_frac > 0.0
+                        && next_u01(&mut rng) < triploid_het_frac
+                    {
+                        db = if next_u01(&mut rng) < 0.5 {
+                            1.0 / 3.0
+                        } else {
+                            2.0 / 3.0
+                        };
+                    }
+                    // Differential expression / yield scaling between line A and line B
+                    let eff_alpha = if alpha <= 0.0 {
+                        0.0
+                    } else {
+                        let de_ratio = if de_sigma > 0.0 {
+                            (sample_std_normal(&mut rng) * de_sigma).exp()
+                        } else {
+                            1.0
+                        };
+                        let wb = alpha * yield_b * de_ratio;
+                        let wa = 1.0 - alpha;
+                        wb / (wa + wb)
+                    };
+                    let raw = (1.0 - eff_alpha) * da + eff_alpha * db;
+                    let p = (raw * 0.997 + (1.0 - raw) * 0.001).clamp(0.001, 0.999);
+                    let site_rho = if raw > 0.0 && raw < 1.0 { rho_ase } else { 0.0 };
+                    let alt = sample_betabinom(dp_base, p, site_rho, &mut rng);
+                    SiteCounts::from_ref_alt(dp_base - alt, alt)
+                })
+                .collect()
+        };
+
+        // 1. Pure controls: diploid, triploid (50% 1:2/2:1 + RNA ASE), and multi-locus LOH (50% LOH)
+        let pure_dip = estimate_ref_free_contam(
+            &sim_panel_mix(hct116_ci, h2228_ci, 0.0, 0.0, 0.0, 0.015, 0.0, 50, 1.0, 101),
+            &mafs,
+            &is_x,
+            10,
+            0.003,
+        );
+        let pure_trip = estimate_ref_free_contam(
+            &sim_panel_mix(a673_ci, hela_ci, 0.0, 0.50, 0.0, 0.03, 0.0, 50, 1.0, 102),
+            &mafs,
+            &is_x,
+            10,
+            0.003,
+        );
+        let pure_loh = estimate_ref_free_contam(
+            &sim_panel_mix(hct116_ci, h2228_ci, 0.0, 0.25, 0.50, 0.02, 0.0, 50, 1.0, 103),
+            &mafs,
+            &is_x,
+            10,
+            0.003,
+        );
+        assert_eq!(pure_dip.status, "Clean", "pure_dip={pure_dip:?}");
+        assert!(pure_dip.estimated_alpha < 0.02, "pure_dip={pure_dip:?}");
+        assert_eq!(pure_trip.status, "Clean", "pure_trip={pure_trip:?}");
+        assert!(pure_trip.estimated_alpha < 0.03, "pure_trip={pure_trip:?}");
+        assert_eq!(pure_loh.status, "Clean", "pure_loh={pure_loh:?}");
+        assert!(pure_loh.estimated_alpha < 0.02, "pure_loh={pure_loh:?}");
+
+        // 2. Low-depth chromatin: Insufficient_Sites preserved
+        let mut sparse_counts = vec![SiteCounts::default(); n];
+        for c in sparse_counts.iter_mut().take(12) {
+            *c = SiteCounts::from_ref_alt(12, 0);
+        }
+        // Only 6 sites >= min_dp=10 in autosomal hom band -> Insufficient_Sites
+        for c in sparse_counts.iter_mut().skip(6).take(6) {
+            *c = SiteCounts::from_ref_alt(4, 0);
+        }
+        let sparse_rep = estimate_ref_free_contam(&sparse_counts, &mafs, &is_x, 10, 0.003);
+        assert_eq!(sparse_rep.status, "Insufficient_Sites");
+        assert_eq!(sparse_rep.estimated_alpha, 0.0);
+
+        // 3. Monotonic 0%..48% sweep on equal-depth diploid, triploid, and DE/ASE RNA-seq
+        let grid = [0.0, 0.01, 0.025, 0.05, 0.10, 0.15, 0.20, 0.30, 0.40, 0.48];
+        let mut prev_dip = -1.0f64;
+        let mut prev_trip = -1.0f64;
+        let mut prev_rna = -1.0f64;
+        for (idx, &a) in grid.iter().enumerate() {
+            let s_base = 0xBEEF_0000 + (idx as u64) * 17;
+            let r_dip = estimate_ref_free_contam(
+                &sim_panel_mix(hct116_ci, h2228_ci, a, 0.0, 0.0, 0.01, 0.0, 50, 1.0, s_base),
+                &mafs,
+                &is_x,
+                10,
+                0.003,
+            );
+            let r_trip = estimate_ref_free_contam(
+                &sim_panel_mix(a673_ci, hela_ci, a, 0.50, 0.0, 0.02, 0.0, 50, 1.0, s_base + 1),
+                &mafs,
+                &is_x,
+                10,
+                0.003,
+            );
+            let r_rna = estimate_ref_free_contam(
+                &sim_panel_mix(h2228_ci, hct116_ci, a, 0.30, 0.0, 0.025, 0.45, 50, 1.0, s_base + 2),
+                &mafs,
+                &is_x,
+                10,
+                0.003,
+            );
+            if a >= 0.025 {
+                assert!(
+                    r_dip.estimated_alpha > prev_dip,
+                    "diploid non-monotonic at {a}: prev={prev_dip} cur={}",
+                    r_dip.estimated_alpha
+                );
+                assert!(
+                    r_trip.estimated_alpha > prev_trip,
+                    "triploid non-monotonic at {a}: prev={prev_trip} cur={}",
+                    r_trip.estimated_alpha
+                );
+                assert!(
+                    r_rna.estimated_alpha > prev_rna,
+                    "rna_de non-monotonic at {a}: prev={prev_rna} cur={}",
+                    r_rna.estimated_alpha
+                );
+            }
+            prev_dip = r_dip.estimated_alpha;
+            prev_trip = r_trip.estimated_alpha;
+            prev_rna = r_rna.estimated_alpha;
+        }
+        assert!(prev_dip >= 0.44, "48% diploid should recover >=0.44, got {prev_dip}");
+        assert!(prev_trip >= 0.42, "48% triploid should recover >=0.42, got {prev_trip}");
+        assert!(prev_rna >= 0.38, "48% rna_de should recover >=0.38, got {prev_rna}");
+
+        // 4. Simulated A-673 + HeLa with 1.97x HeLa SNP depth yield (nominal 0%, 5%, 10%, 20%, 35%, 45%)
+        let cfg_rna = FingerprintConfig::for_profile(AssayProfile::RnaSeq);
+        let mut a673_eff_alphas = Vec::new();
+        for (idx, &f_nom) in [0.0, 0.05, 0.10, 0.20, 0.35, 0.45].iter().enumerate() {
+            let counts = sim_panel_mix(
+                a673_ci,
+                hela_ci,
+                f_nom,
+                0.50,
+                0.0,
+                0.025,
+                0.35,
+                40,
+                1.97,
+                0xA673_0000 + idx as u64,
+            );
+            let rep = authenticate_sample(panel, &counts, &cfg_rna, None);
+            a673_eff_alphas.push(rep.ref_free_contam.estimated_alpha);
+            if f_nom == 0.0 {
+                assert_eq!(rep.ref_free_contam.status, "Clean");
+                assert!(
+                    matches!(
+                        rep.status,
+                        FingerprintStatus::ConfirmedMatch | FingerprintStatus::SameDonorSubline
+                    ),
+                    "unexpected status for pure A-673: {:?}",
+                    rep.status
+                );
+            } else {
+                assert_eq!(
+                    rep.status,
+                    FingerprintStatus::CrossContaminated,
+                    "f={f_nom} should be CrossContaminated"
+                );
+                let mix = rep.mixture.expect("should detect A673+HeLa mixture");
+                if f_nom <= 0.20 {
+                    assert_eq!(norm(&mix.primary_name), "A673", "f={f_nom}: {mix:?}");
+                    assert_eq!(norm(&mix.contaminant_name), "HELA", "f={f_nom}: {mix:?}");
+                    assert_eq!(norm(&rep.top_matches[0].name), "A673");
+                } else {
+                    // With 1.97x HeLa SNP depth, HeLa becomes majority (>50%) at f=0.35 and 0.45
+                    assert_eq!(norm(&mix.primary_name), "HELA", "f={f_nom}: {mix:?}");
+                    assert_eq!(norm(&mix.contaminant_name), "A673", "f={f_nom}: {mix:?}");
+                    assert_eq!(norm(&rep.top_matches[0].name), "HELA");
+                    assert_eq!(norm(&rep.top_matches[1].name), "A673");
+                }
+            }
+        }
+        // Effective minor fraction at 0% -> 5% (~9.5%) -> 10% (~18%) -> 20% (~33%) -> 35% (~48%)
+        // MUST be strictly monotonic with NO dip at 20%!
+        assert!(
+            a673_eff_alphas[0] < a673_eff_alphas[1]
+                && a673_eff_alphas[1] < a673_eff_alphas[2]
+                && a673_eff_alphas[2] < a673_eff_alphas[3]
+                && a673_eff_alphas[3] < a673_eff_alphas[4],
+            "A673+HeLa 0->5->10->20->35% must increase monotonically without 20% dip: {a673_eff_alphas:?}"
+        );
+    }
+
+    #[test]
+    fn test_rescue_path_negative_controls_unlisted_multi_donor_and_one_listed_plus_unlisted() {
+        let panel = builtin_depmap_panel();
+        let norm = |s: &str| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_uppercase())
+                .collect::<String>()
+        };
+        let a673_ci = (0..panel.num_cell_lines())
+            .find(|&i| norm(panel.cell_line_info(i).name) == "A673")
+            .expect("A-673");
+        let n = panel.num_snps();
+        let next_u01 = |rng: &mut u64| -> f64 {
+            *rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((*rng >> 11) as f64) + 0.5) / ((1u64 << 53) as f64)
+        };
+        let sample_hwe_donor = |rng: &mut u64| -> Vec<f64> {
+            (0..n)
+                .map(|si| {
+                    let f = (panel.snp_maf(si) as f64).clamp(0.05, 0.50);
+                    let q = 1.0 - f;
+                    let u = next_u01(rng);
+                    if u < q * q {
+                        0.0
+                    } else if u < q * q + 2.0 * f * q {
+                        0.5
+                    } else {
+                        1.0
+                    }
+                })
+                .collect()
+        };
+        let sim_counts_from_dosages =
+            |dosages_and_weights: &[(&[f64], f64)], dp: u32, triploid: bool, rng: &mut u64| -> Vec<SiteCounts> {
+                (0..n)
+                    .map(|si| {
+                        let mut raw = 0.0f64;
+                        for &(d, w) in dosages_and_weights {
+                            let mut di = d[si];
+                            if triploid && (di - 0.5).abs() < 0.1 && next_u01(rng) < 0.5 {
+                                di = if next_u01(rng) < 0.5 { 1.0 / 3.0 } else { 2.0 / 3.0 };
+                            }
+                            raw += w * di;
+                        }
+                        let p = (raw * 0.997 + (1.0 - raw) * 0.001).clamp(0.001, 0.999);
+                        let alt = sim_binom(dp, p, rng);
+                        SiteCounts::from_ref_alt(dp - alt, alt)
+                    })
+                    .collect()
+            };
+
+        let cfg_dna = FingerprintConfig::for_profile(AssayProfile::DnaWes);
+        let cfg_rna = FingerprintConfig::for_profile(AssayProfile::RnaSeq);
+
+        // 1. Unlisted multi-donor mixtures: 2-donor (70/30, 50/50) and 4-donor (25/25/25/25)
+        //    across 6 independent seeds each (18 unlisted multi-donor pools total).
+        for seed_idx in 0..6u64 {
+            let mut rng = 0x517C_C1B7_0000_0001u64.wrapping_add(seed_idx * 997);
+            let d1 = sample_hwe_donor(&mut rng);
+            let d2 = sample_hwe_donor(&mut rng);
+            let d3 = sample_hwe_donor(&mut rng);
+            let d4 = sample_hwe_donor(&mut rng);
+
+            for (label, mix_spec) in [
+                ("unlisted_70_30", vec![(d1.as_slice(), 0.70), (d2.as_slice(), 0.30)]),
+                ("unlisted_50_50", vec![(d1.as_slice(), 0.50), (d2.as_slice(), 0.50)]),
+                (
+                    "unlisted_4donor",
+                    vec![
+                        (d1.as_slice(), 0.25),
+                        (d2.as_slice(), 0.25),
+                        (d3.as_slice(), 0.25),
+                        (d4.as_slice(), 0.25),
+                    ],
+                ),
+            ] {
+                let counts = sim_counts_from_dosages(&mix_spec, 50, false, &mut rng);
+                let rep = authenticate_sample(panel, &counts, &cfg_dna, None);
+                assert!(
+                    rep.ref_free_contam.estimated_alpha >= 0.20,
+                    "{label} seed={seed_idx}: expected Contam_Alpha >= 0.20 (exercising rescue path), got {}",
+                    rep.ref_free_contam.estimated_alpha
+                );
+                assert!(
+                    rep.mixture.is_none(),
+                    "{label} seed={seed_idx}: FALSE 2-line DepMap call on unlisted pool: {:?}",
+                    rep.mixture
+                );
+                assert_eq!(
+                    rep.status,
+                    FingerprintStatus::NovelOrUnlisted,
+                    "{label} seed={seed_idx}: expected Novel_or_Unlisted, got {:?}",
+                    rep.status
+                );
+            }
+        }
+
+        // 2. 1 listed + 1 unlisted heavy mixture: 60% A-673 + 40% random unlisted donor
+        //    across 6 seeds × {diploid DNA, triploid RNA} = 12 cases.
+        let a673_dosages: Vec<f64> = (0..n)
+            .map(|si| panel.cell_line_genotype(a673_ci, si).dosage().unwrap_or(0.0))
+            .collect();
+        for seed_idx in 0..6u64 {
+            let mut rng = 0xA673_0000_DEAD_0001u64.wrapping_add(seed_idx * 1301);
+            let unlisted = sample_hwe_donor(&mut rng);
+            for &(is_triploid, cfg, label) in &[
+                (false, &cfg_dna, "A673_60_unlisted_40_dip"),
+                (true, &cfg_rna, "A673_60_unlisted_40_trip_rna"),
+            ] {
+                let counts = sim_counts_from_dosages(
+                    &[(a673_dosages.as_slice(), 0.60), (unlisted.as_slice(), 0.40)],
+                    50,
+                    is_triploid,
+                    &mut rng,
+                );
+                let rep = authenticate_sample(panel, &counts, cfg, None);
+                assert!(
+                    (0.32..=0.50).contains(&rep.ref_free_contam.estimated_alpha),
+                    "{label} seed={seed_idx}: expected Contam_Alpha in [0.32, 0.50], got {}",
+                    rep.ref_free_contam.estimated_alpha
+                );
+                assert!(
+                    rep.mixture.is_none(),
+                    "{label} seed={seed_idx}: hallucinated DepMap minor line for unlisted 40% contaminant: {:?}",
+                    rep.mixture
+                );
+            }
+        }
     }
 }
