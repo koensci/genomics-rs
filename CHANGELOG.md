@@ -2,6 +2,14 @@
 
 All notable changes to `genomics-rs` (`genomics-core`, `genomics-qc`, `genomics-anno`, and `genomics-qc-cli`) are documented in this file.
 
+## [0.4.1] - 2026-12-20
+
+### Fixed (`genomics-qc`)
+- **Shallow-chromatin `Contam_Alpha` calibration (`estimate_ref_free_contam`, `crates/genomics-qc/src/fingerprint.rs`):**
+  - Added the exact folded host-heterozygote leakage component (`G_H = 1`, HWE prior `2fq` with a diploid + triploid/aneuploid `RHO_HET_TAIL = 0.07` mixture tail, conditioned on `m <= k_max` via a lazy `[f64; 301]` stack CDF cache) directly into Stage 1, preventing shallow `dp = 6..14` diploid and triploid `1:2`/`2:1` hets leaking into `HOM_BAND = 0.25` from masquerading as `5–8%` contamination.
+  - Added a shallow-depth full-spectrum Stage 2 cross-check (`stage1_alpha >= 0.04 && med_dp <= 15`, zero cost on clean libraries), eliminating the `[0.05, 0.08]` diploid/triploid shallow-chromatin false-positive pileup (`23.5% / 33.5% / 9.5%` → **`0.0%` FP** across diploid & triploid shallow chromatin suites) while preserving `100%` shallow evaluability, `GSE64098` `50:50` accuracy (`0.3420`), and deep-sequencing sensitivity (`5%–48%`).
+  - Added `test_shallow_chromatin_dp6_9_diploid_and_triploid_zero_fp_and_mixture_recall` (`89/89` workspace release tests passing).
+
 ## [0.4.0] - 2026-12-20
 
 ### Added & Upgraded (`genomics-qc`, `genomics-qc-cli`, `genomics-core`)

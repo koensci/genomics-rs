@@ -873,6 +873,14 @@ pub fn estimate_ref_free_contam(
     let ln_1m_p_err = (1.0 - p_err).ln();
     let ln_098 = (0.98f64).ln();
     let ln_002 = (0.02f64).ln();
+    let ln_065 = (0.65f64).ln();
+    let ln_035 = (0.35f64).ln();
+    let ln_2 = std::f64::consts::LN_2;
+    const RHO_HET_TAIL: f64 = 0.07;
+
+    // Lazy `[f64; 301]` cache for the folded BetaBinom(dp, 0.5, RHO_HET_TAIL) CDF inside HOM_BAND,
+    // making exact triploid/aneuploid het-leakage normalization O(1) per site across all depths.
+    let mut z_bb_cache = [-1.0f64; (MAX_SITE_DP as usize) + 1];
 
     struct PrecompSite {
         dp: u32,
@@ -880,20 +888,23 @@ pub fn estimate_ref_free_contam(
         mf: f64,
         rf: f64,
         lb: f64,
-        w_het: f64,
-        w_opp: f64,
-        ln_w_het: f64,
-        ln_w_opp: f64,
+        pi_01: f64,
+        pi_02: f64,
+        ln_pi_01: f64,
+        ln_pi_02: f64,
         t0: f64,
         z0: f64,
+        t_host_het: f64,
+        z_host_het: f64,
         unif_term: f64,
     }
-    // Folded-MAF allele-polarization-symmetrized Stage 1 priors (matching Stage 2):
-    // Given host is homozygous (`G_H in {0, 2}`) with folded MAF `f in [0.01, 0.50]` (`q = 1 - f`),
-    // symmetrized over `REF <-> ALT` polarization:
-    //   w_same = (q^4 + f^4) / (q^2 + f^2)
-    //   w_het  = 2 * f * q
-    //   w_opp  = 2 * f^2 * q^2 / (q^2 + f^2)
+    // Folded-MAF allele-polarization-symmetrized Stage 1 priors (matching Stage 2), including the
+    // exact folded host-heterozygote leakage component (`G_H = 1`, prior `2*f*q`) with a diploid +
+    // triploid/aneuploid (`RHO_HET_TAIL = 0.07`) mixture tail conditioned on `m <= k_max`.
+    // At shallow depth (`dp = 6..14`), genuine diploid and triploid 1:2/2:1 hets have 11–47%
+    // probability of landing inside `HOM_BAND = 0.25`; modeling `G_H = 1` directly prevents those
+    // leaked hets from masquerading as 5–8% contamination while preserving full sensitivity at all
+    // depths.
     let precomp: Vec<PrecompSite> = obs_sites
         .iter()
         .map(|&(m, dp, f_pop)| {
@@ -905,12 +916,34 @@ pub fn estimate_ref_free_contam(
             let rf = (dp - m) as f64;
             let q2 = q * q;
             let f2 = f * f;
-            let hom_denom = (q2 + f2).max(1e-12);
-            let w_same = ((q2 * q2 + f2 * f2) / hom_denom).max(1e-12);
-            let w_het = (2.0 * f * q).max(1e-12);
-            let w_opp = ((2.0 * f2 * q2) / hom_denom).max(1e-12);
-            let t0 = w_same.ln() + lb + mf * ln_p_err + rf * ln_1m_p_err;
-            let z0 = w_same * binomial_cdf(dp, k_max, p_err);
+            let p_hom_host = (q2 + f2).max(1e-12);
+            let p_het_host = (2.0 * f * q).max(1e-12);
+            let pi_same = (q2 * q2 + f2 * f2).max(1e-12);
+            let pi_01 = (p_hom_host * p_het_host).max(1e-12);
+            let pi_02 = (2.0 * f2 * q2).max(1e-12);
+            let t0 = pi_same.ln() + lb + mf * ln_p_err + rf * ln_1m_p_err;
+            let z0 = pi_same * binomial_cdf(dp, k_max, p_err);
+
+            // Folded host-het component (`m = min(k, dp - k) <= k_max < dp / 2`, so `k = m` and
+            // `k = dp - m` are strictly disjoint): `0.65 * 2*Binom(m; dp, 0.5) + 0.35 * 2*BB(m; dp, 0.5, 0.07)`.
+            let ll_bin_m = ln_2 + lb - (dp as f64) * ln_2;
+            let z_bin = (2.0 * binomial_cdf(dp, k_max, 0.5)).min(1.0);
+            let ll_bb_m = ln_2 + log_beta_binomial_pmf(m, dp, 0.5, RHO_HET_TAIL);
+            let dp_idx = (dp as usize).min(MAX_SITE_DP as usize);
+            let z_bb = if z_bb_cache[dp_idx] >= 0.0 {
+                z_bb_cache[dp_idx]
+            } else {
+                let mut acc = 0.0f64;
+                for j in 0..=k_max {
+                    acc += 2.0 * log_beta_binomial_pmf(j, dp, 0.5, RHO_HET_TAIL).exp();
+                }
+                let val = acc.min(1.0);
+                z_bb_cache[dp_idx] = val;
+                val
+            };
+            let t_host_het = p_het_host.ln() + log_sum_exp2(ln_065 + ll_bin_m, ln_035 + ll_bb_m);
+            let z_host_het = p_het_host * (0.65 * z_bin + 0.35 * z_bb);
+
             let unif_term = ln_002 - ((k_max + 1) as f64).ln();
             PrecompSite {
                 dp,
@@ -918,12 +951,14 @@ pub fn estimate_ref_free_contam(
                 mf,
                 rf,
                 lb,
-                w_het,
-                w_opp,
-                ln_w_het: w_het.ln(),
-                ln_w_opp: w_opp.ln(),
+                pi_01,
+                pi_02,
+                ln_pi_01: pi_01.ln(),
+                ln_pi_02: pi_02.ln(),
                 t0,
                 z0,
+                t_host_het,
+                z_host_het,
                 unif_term,
             }
         })
@@ -938,12 +973,13 @@ pub fn estimate_ref_free_contam(
         let ln_1m_p_hom = (1.0 - p_hom).ln();
         let mut ll = 0.0f64;
         for s in &precomp {
-            let t1 = s.ln_w_het + s.lb + s.mf * ln_p_het + s.rf * ln_1m_p_het;
-            let t2 = s.ln_w_opp + s.lb + s.mf * ln_p_hom + s.rf * ln_1m_p_hom;
-            let raw_ll = log_sum_exp3(s.t0, t1, t2);
+            let t1 = s.ln_pi_01 + s.lb + s.mf * ln_p_het + s.rf * ln_1m_p_het;
+            let t2 = s.ln_pi_02 + s.lb + s.mf * ln_p_hom + s.rf * ln_1m_p_hom;
+            let raw_ll = log_sum_exp2(log_sum_exp3(s.t0, t1, t2), s.t_host_het);
             let z = s.z0
-                + s.w_het * binomial_cdf(s.dp, s.k_max, p_het)
-                + s.w_opp * binomial_cdf(s.dp, s.k_max, p_hom);
+                + s.pi_01 * binomial_cdf(s.dp, s.k_max, p_het)
+                + s.pi_02 * binomial_cdf(s.dp, s.k_max, p_hom)
+                + s.z_host_het;
             let cond_term = ln_098 + (raw_ll - z.max(1e-6).ln());
             ll += log_sum_exp2(cond_term, s.unif_term);
         }
@@ -965,13 +1001,45 @@ pub fn estimate_ref_free_contam(
         stage1_alpha = 0.0;
     }
 
+    // Median depth of tested HOM_BAND sites (used to trigger full-spectrum Stage 2 cross-check
+    // when shallow chromatin / low-depth libraries report `stage1_alpha >= 0.04`).
+    let med_dp = {
+        let mut dps: Vec<u32> = obs_sites.iter().map(|s| s.1).collect();
+        let mid = dps.len() / 2;
+        let (_, med, _) = dps.select_nth_unstable(mid);
+        *med
+    };
+
     // Stage 2: Full-spectrum 3×3 Wright-LOH Beta-Binomial refinement when Stage 1 detects
-    // substantial contamination (`stage1_alpha >= 0.08`) or homozygous-band depletion paired with
-    // elevated Stage 1 minor reads (`stage1_alpha >= 0.05` and `obs_hom / exp_hom < 0.75`), with a
-    // strictly continuous Stage 1 -> Stage 2 blend over both `stage1_alpha` and depletion ratio.
+    // substantial contamination (`stage1_alpha >= 0.08`), homozygous-band depletion paired with
+    // elevated Stage 1 minor reads (`stage1_alpha >= 0.05` and `obs_hom / exp_hom < 0.75`), or
+    // shallow-depth elevated signal (`stage1_alpha >= 0.04 && med_dp <= 15`, cross-checking
+    // truncated HOM_BAND against the full 0..1 spectrum so extreme-aneuploidy/ASCA chromatin
+    // libraries cannot false-positive).
     let depl_ratio = (n_tested as f64) / exp_hom_sum.max(1.0);
     let hom_depleted = all_sites.len() >= 25 && depl_ratio < 0.75 && stage1_alpha >= 0.05;
-    let best_alpha = if stage1_alpha >= STAGE2_LO || hom_depleted {
+    let shallow_crosscheck = stage1_alpha >= 0.04 && med_dp <= 15;
+    let best_alpha = if shallow_crosscheck {
+        if let Some(stage2_alpha) = estimate_ref_free_contam_stage2(&all_sites, eps) {
+            if stage2_alpha < 0.02 {
+                stage2_alpha
+            } else if stage1_alpha >= STAGE2_LO || hom_depleted {
+                let w_alpha =
+                    ((stage1_alpha - STAGE2_LO) / (STAGE2_HI - STAGE2_LO)).clamp(0.0, 1.0);
+                let w_depl = if hom_depleted {
+                    ((0.75 - depl_ratio) / 0.25).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let w = w_alpha.max(w_depl);
+                ((1.0 - w) * stage1_alpha + w * stage2_alpha).clamp(0.0, 0.50)
+            } else {
+                stage1_alpha.min(stage2_alpha)
+            }
+        } else {
+            stage1_alpha
+        }
+    } else if stage1_alpha >= STAGE2_LO || hom_depleted {
         if let Some(stage2_alpha) = estimate_ref_free_contam_stage2(&all_sites, eps) {
             let w_alpha = ((stage1_alpha - STAGE2_LO) / (STAGE2_HI - STAGE2_LO)).clamp(0.0, 1.0);
             let w_depl = if hom_depleted {
@@ -5906,5 +5974,102 @@ mod tests {
             contam.estimated_alpha
         );
         assert_eq!(contam.status, "Contaminated");
+    }
+
+    #[test]
+    fn test_shallow_chromatin_dp6_9_diploid_and_triploid_zero_fp_and_mixture_recall() {
+        let next_u01 = |rng: &mut u64| -> f64 {
+            *rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((*rng >> 11) as f64) + 0.5) / ((1u64 << 53) as f64)
+        };
+        let sample_gt = |maf: f64, f_loh: f64, rng: &mut u64| -> f64 {
+            let q = 1.0 - maf;
+            let p0 = q * q + f_loh * maf * q;
+            let p1 = 2.0 * (1.0 - f_loh) * maf * q;
+            let u = next_u01(rng);
+            if u < p0 {
+                0.0
+            } else if u < p0 + p1 {
+                0.5
+            } else {
+                1.0
+            }
+        };
+
+        let make_shallow = |n_sites: usize,
+                            true_alpha: f64,
+                            triploid: bool,
+                            f_loh: f64,
+                            seed: u64|
+         -> (Vec<SiteCounts>, Vec<f32>, Vec<bool>) {
+            let mut rng = seed;
+            let mut counts = Vec::with_capacity(n_sites);
+            let mut mafs = Vec::with_capacity(n_sites);
+            let is_x = vec![false; n_sites];
+            for _ in 0..n_sites {
+                let maf = 0.20 + 0.30 * next_u01(&mut rng);
+                mafs.push(maf as f32);
+                let dp = 6 + ((next_u01(&mut rng) * 4.0) as u32).min(3);
+                let mut dh = sample_gt(maf, f_loh, &mut rng);
+                if triploid && (dh - 0.5).abs() < 0.1 && next_u01(&mut rng) < 0.5 {
+                    dh = if next_u01(&mut rng) < 0.5 {
+                        1.0 / 3.0
+                    } else {
+                        2.0 / 3.0
+                    };
+                }
+                let dc = sample_gt(maf, 0.0, &mut rng);
+                let raw = (1.0 - true_alpha) * dh + true_alpha * dc;
+                let p = (raw * 0.997 + (1.0 - raw) * 0.001).clamp(0.001, 0.999);
+                let alt = sim_binom(dp, p, &mut rng);
+                counts.push(SiteCounts::from_ref_alt(dp - alt, alt));
+            }
+            (counts, mafs, is_x)
+        };
+
+        // 1. Pure diploid & pure triploid shallow chromatin (dp in [6..9], 40 sites, 100 seeds each):
+        //    must stay Clean with 0% FP at >= 0.05!
+        for &(label, triploid, f_loh) in &[
+            ("pure_dip_shal6_9", false, 0.0),
+            ("pure_trip_shal6_9", true, 0.15),
+        ] {
+            let mut fp_ge05 = 0usize;
+            for seed_idx in 0..100u64 {
+                let seed = 0x5A11_0000_0001u64
+                    .wrapping_add(seed_idx * 1301)
+                    .wrapping_add(if triploid { 99991 } else { 0 });
+                let (c, m, x) = make_shallow(40, 0.0, triploid, f_loh, seed);
+                let rep = estimate_ref_free_contam(&c, &m, &x, 10, 0.002);
+                assert_ne!(rep.status, "Insufficient", "{label} seed={seed_idx}");
+                if rep.estimated_alpha >= 0.05 {
+                    fp_ge05 += 1;
+                }
+            }
+            assert_eq!(
+                fp_ge05, 0,
+                "{label}: expected 0/100 FP >= 0.05 on pure shallow chromatin, got {fp_ge05}/100"
+            );
+        }
+
+        // 2. Real shallow chromatin mixtures (20% and 35% at dp in [6..9], 50 sites) must be recovered!
+        for &(true_a, min_recall) in &[(0.20, 35usize), (0.35, 42usize)] {
+            let mut detected = 0usize;
+            for seed_idx in 0..50u64 {
+                let seed = 0xB177_0000_0001u64
+                    .wrapping_add(seed_idx * 997)
+                    .wrapping_add((true_a * 1000.0) as u64);
+                let (c, m, x) = make_shallow(50, true_a, false, 0.0, seed);
+                let rep = estimate_ref_free_contam(&c, &m, &x, 10, 0.002);
+                if rep.status == "Contaminated" && rep.estimated_alpha >= 0.05 {
+                    detected += 1;
+                }
+            }
+            assert!(
+                detected >= min_recall,
+                "shallow mix alpha={true_a}: expected >= {min_recall}/50 detected, got {detected}/50"
+            );
+        }
     }
 }
