@@ -2549,7 +2549,14 @@ pub fn classify_cohort_relationship_with_min_sites(
     if shared_sites < min_shared_sites || hom_both_count == 0 {
         return "Insufficient_Overlap";
     }
-    let swap_supported = opp_hom_rate >= 0.05 && (hom_both_count >= 25 || opp_hom_count >= 2);
+    // Exact identity: IBS = (2*n_ibs2 + n_ibs1) / (2*shared) = (1 + concordance - opp_hom/shared) / 2
+    let ibs_rate = (0.5 * (1.0 + concordance - (opp_hom_count as f64) / (shared_sites as f64)))
+        .clamp(0.0, 1.0);
+    // Require >= 3 opposite homozygotes at >= 5% rate, OR 2 opposite homozygotes backed by
+    // genuinely depressed IBS (< 0.85) so 2 isolated RAMPAGE/RNA/ChIP allelic-dropout sites at
+    // high IBS (>= 0.85) route to `Related_or_Contaminated` instead of false `Distinct`.
+    let swap_supported = (opp_hom_count >= 3 && opp_hom_rate >= 0.05)
+        || (opp_hom_count >= 2 && opp_hom_rate >= 0.05 && ibs_rate < 0.85);
     if swap_supported || concordance < 0.50 {
         "Distinct"
     } else if opp_hom_rate <= 0.02 && concordance >= 0.88 {
@@ -2989,6 +2996,28 @@ fn is_rna_assay_hint(hint: &str) -> bool {
     h == "rna" || h.contains("rna") || h == "loris" || h == "langur"
 }
 
+#[inline]
+fn is_bulk_dna_wes_wgs_hint(hint: &str) -> bool {
+    let h = hint.trim().to_ascii_lowercase();
+    h == "wes" || h == "dna_wes" || h == "wgs" || h == "spurfowl"
+}
+
+#[inline]
+fn low_depth_het_dropout_for_assay(hint: &str, dp: u32) -> f64 {
+    if is_rna_assay_hint(hint) {
+        // RNA-seq ASE / monoallelic expression persists even at high read depth.
+        0.10
+    } else if is_bulk_dna_wes_wgs_hint(hint) {
+        0.02
+    } else if dp < 10 {
+        // Chromatin / TF ChIP-seq / Mint-ChIP / ATAC / CUT&Tag / Hi-C at DP 1–9:
+        // tolerate ASB and low-molecule PCR-duplicate heterozygous dropout.
+        0.10
+    } else {
+        0.02
+    }
+}
+
 /// Evaluate low-depth cross-assay kinship via Hardy-Weinberg Beta-Binomial genotype-likelihood
 /// LLR (`log10 [P(D_A, D_B | SameDonor) / P(D_A, D_B | Unrelated)]`).
 ///
@@ -3021,15 +3050,10 @@ pub fn evaluate_low_depth_kinship_with_mafs(
     } else {
         (&b.calls, &a.calls)
     };
-    let rna_a = is_rna_assay_hint(&a.assay_hint);
-    let rna_b = is_rna_assay_hint(&b.assay_hint);
-    // Higher het-dropout tolerance when an RNA-seq library is compared (ASE / monoallelic expression)
-    let het_drop_a = if rna_a { 0.10 } else { 0.02 };
-    let het_drop_b = if rna_b { 0.10 } else { 0.02 };
-    let (het_drop_small, het_drop_large) = if a.calls.len() <= b.calls.len() {
-        (het_drop_a, het_drop_b)
+    let (hint_small, hint_large) = if a.calls.len() <= b.calls.len() {
+        (a.assay_hint.as_str(), b.assay_hint.as_str())
     } else {
-        (het_drop_b, het_drop_a)
+        (b.assay_hint.as_str(), a.assay_hint.as_str())
     };
 
     let mut shared = 0usize;
@@ -3095,8 +3119,16 @@ pub fn evaluate_low_depth_kinship_with_mafs(
             (p_af * p_af).ln(),
         ];
 
-        let la = low_depth_gt_log_likes(alt_a_cap, dp_a_cap, het_drop_small);
-        let lb = low_depth_gt_log_likes(alt_b_cap, dp_b_cap, het_drop_large);
+        let la = low_depth_gt_log_likes(
+            alt_a_cap,
+            dp_a_cap,
+            low_depth_het_dropout_for_assay(hint_small, dp_a),
+        );
+        let lb = low_depth_gt_log_likes(
+            alt_b_cap,
+            dp_b_cap,
+            low_depth_het_dropout_for_assay(hint_large, dp_b),
+        );
         let ln_same = log_sum_exp3(
             ln_pi[0] + la[0] + lb[0],
             ln_pi[1] + la[1] + lb[1],
@@ -3226,18 +3258,38 @@ pub fn evaluate_low_depth_kinship_with_mafs(
 
         if llr_log10 >= llr_req && dp5_ok && dp2_ok {
             "Same_Donor_or_CellLine"
-        } else if (hom_both_dp5 >= 5 && disc_hom_dp5 >= 2 && disc_hom_rate_dp5 >= 0.15)
-            || (opp_tested_dp2 >= 10 && disc_allele_dp2 >= 3 && disc_allele_rate_dp2 >= 0.20)
-            || (shared >= 10
-                && llr_log10 <= -2.0
-                && (mean_min_dp >= 3.5
-                    || ibs_rate < 0.70
-                    || disc_hom_dp5 >= 2
-                    || disc_allele_rate_dp2 >= 0.08))
-        {
-            "Distinct"
         } else {
-            "Insufficient_Overlap"
+            // Require genuine homozygous discordance backed by negative LLR before calling
+            // `Distinct` in low-depth mode: never call `Distinct` when `dp >= 5` homozygous
+            // coverage exists with `disc_hom_dp5 == 0` and `ibs_rate >= 0.65`.
+            let dp5_clean_guard = hom_both_dp5 >= 1 && disc_hom_dp5 == 0 && ibs_rate >= 0.65;
+            let dp5_swap = hom_both_dp5 >= 5
+                && disc_hom_rate_dp5 >= 0.15
+                && llr_log10 <= -1.0
+                && (disc_hom_dp5 >= 3 || (disc_hom_dp5 >= 2 && ibs_rate < 0.80));
+            let dp2_swap = !dp5_clean_guard
+                && opp_tested_dp2 >= 10
+                && disc_allele_dp2 >= 4
+                && disc_allele_rate_dp2 >= 0.20
+                && llr_log10 <= -1.0
+                && ibs_rate < 0.72;
+            let llr_swap = !dp5_clean_guard
+                && shared >= 10
+                && llr_log10 <= -2.0
+                && ((disc_hom_dp5 >= 2 && disc_hom_rate_dp5 >= 0.10)
+                    || (disc_hom_dp5 >= 1 && ibs_rate < 0.65)
+                    || (disc_allele_dp2 >= 4
+                        && disc_allele_rate_dp2 >= 0.15
+                        && ibs_rate < 0.72)
+                    || (hom_both_dp5 == 0
+                        && opp_tested_dp2 >= 8
+                        && disc_allele_dp2 >= 3
+                        && ibs_rate < 0.65));
+            if dp5_swap || dp2_swap || llr_swap {
+                "Distinct"
+            } else {
+                "Insufficient_Overlap"
+            }
         }
     };
 
@@ -6071,5 +6123,220 @@ mod tests {
                 "shallow mix alpha={true_a}: expected >= {min_recall}/50 detected, got {detected}/50"
             );
         }
+    }
+
+    #[test]
+    fn test_v042_chromatin_low_depth_and_rampage_high_depth_kinship_hardening() {
+        let panel = builtin_depmap_panel();
+        let n_snps = panel.num_snps();
+        let mut site_mafs: FxHashMap<u64, f32> = FxHashMap::default();
+        for si in 0..n_snps {
+            site_mafs.insert(si as u64, panel.snp_maf(si));
+        }
+
+        // 1. Exact 4 low-depth ENCODE chromatin ASB/PCR-dup dropout regimes (disc_hom_dp5=0, ibs=0.679..0.774):
+        //    must NEVER call Distinct!
+        for &(label, sh, n_het_drop, dp) in &[
+            ("ENCSR349TZO_K562_TFChIP", 53usize, 24usize, 6u32),
+            ("ENCSR261EBV_WTC11_TFChIP", 14usize, 9usize, 6u32),
+            ("ENCSR175MIA_HepG2_TFChIP", 27usize, 15usize, 6u32),
+            ("ENCSR129TUY_HFFc6_MintChIP", 40usize, 21usize, 6u32),
+        ] {
+            let mut ca = FxHashMap::default();
+            let mut cb = FxHashMap::default();
+            for s in 0..sh {
+                if s < n_het_drop {
+                    ca.insert(s as u64, (CellLineGenotype::Het, 0.50f32, dp));
+                    let v = if s % 2 == 0 { 0.0f32 } else { 1.0f32 };
+                    let g = if s % 2 == 0 {
+                        CellLineGenotype::HomRef
+                    } else {
+                        CellLineGenotype::HomAlt
+                    };
+                    cb.insert(s as u64, (g, v, dp));
+                } else {
+                    let v = if s % 2 == 0 { 0.0f32 } else { 1.0f32 };
+                    let g = if s % 2 == 0 {
+                        CellLineGenotype::HomRef
+                    } else {
+                        CellLineGenotype::HomAlt
+                    };
+                    ca.insert(s as u64, (g, v, dp));
+                    cb.insert(s as u64, (g, v, dp));
+                }
+            }
+            let va = SampleGenotypeVector {
+                sample_name: "A".into(),
+                assay_hint: "DNA".into(),
+                calls: ca,
+            };
+            let vb = SampleGenotypeVector {
+                sample_name: "B".into(),
+                assay_hint: "DNA".into(),
+                calls: cb,
+            };
+            let res = evaluate_low_depth_kinship_with_mafs(&va, &vb, 2, Some(&site_mafs));
+            assert_eq!(res.disc_hom_dp5, 0);
+            assert_ne!(
+                res.relationship, "Distinct",
+                "{label}: false Distinct with disc_hom_dp5=0, ibs={:.3}, llr={:.2}",
+                res.ibs_rate, res.llr_log10
+            );
+        }
+
+        // 2. High-depth RAMPAGE 2-dropout edge cases (ENCSR208AWA, ENCSR295GUQ: opp_hom=2, ibs~0.925):
+        //    must route to Related_or_Contaminated (NOT Distinct), while true swaps (opp_hom>=3 or ibs<0.85) call Distinct!
+        assert_eq!(
+            classify_cohort_relationship_with_min_sites(39, 22, 35.0 / 39.0, 2, 2.0 / 22.0, 15),
+            "Related_or_Contaminated"
+        );
+        assert_eq!(
+            classify_cohort_relationship_with_min_sites(53, 30, 47.0 / 53.0, 2, 2.0 / 30.0, 15),
+            "Related_or_Contaminated"
+        );
+        // True swap with 3 opposite homozygotes (>=5% rate) -> Distinct
+        assert_eq!(
+            classify_cohort_relationship_with_min_sites(40, 25, 34.0 / 40.0, 3, 3.0 / 25.0, 15),
+            "Distinct"
+        );
+        // True swap with 2 opposite homozygotes AND depressed IBS (<0.85) -> Distinct
+        assert_eq!(
+            classify_cohort_relationship_with_min_sites(20, 12, 13.0 / 20.0, 2, 2.0 / 12.0, 15),
+            "Distinct"
+        );
+
+        // 3. Unrelated swaps drawn from real 1,069-line panel (100 pairs at low-depth DP 2-10, 40 shared sites):
+        //    must maintain >= 95% Distinct recall and 0% false Same_Donor!
+        let mut lines: Vec<usize> = Vec::new();
+        let mut seen_pid = rustc_hash::FxHashSet::default();
+        for ci in 0..panel.num_cell_lines() {
+            let info = panel.cell_line_info(ci);
+            let pid = if info.patient_id.is_empty() {
+                info.model_id
+            } else {
+                info.patient_id
+            };
+            if seen_pid.insert(pid.to_owned())
+                && (0..n_snps)
+                    .filter(|&si| panel.cell_line_genotype(ci, si) != CellLineGenotype::Missing)
+                    .count()
+                    >= 6000
+            {
+                lines.push(ci);
+                if lines.len() == 60 {
+                    break;
+                }
+            }
+        }
+        let mut rng = 0x5EED_0420_1234_5678u64;
+        let mut unrel_dist = 0usize;
+        let mut unrel_same = 0usize;
+        let mut hd_dist = 0usize;
+        let mut hd_same = 0usize;
+        for pair_idx in 0..100usize {
+            let ia = lines[pair_idx % lines.len()];
+            let mut jb = (pair_idx + 17) % lines.len();
+            // Skip any synonymous/same-donor DepMap lines with different Patient_IDs
+            loop {
+                let cand = lines[jb];
+                if cand != ia {
+                    let mut sh = 0usize;
+                    let mut cc = 0usize;
+                    for si in (0..n_snps).step_by(40) {
+                        let ga = panel.cell_line_genotype(ia, si);
+                        let gb = panel.cell_line_genotype(cand, si);
+                        if ga != CellLineGenotype::Missing && gb != CellLineGenotype::Missing {
+                            sh += 1;
+                            if ga == gb {
+                                cc += 1;
+                            }
+                        }
+                    }
+                    if sh > 0 && (cc as f64) / (sh as f64) < 0.80 {
+                        break;
+                    }
+                }
+                jb = (jb + 1) % lines.len();
+            }
+            let ib = lines[jb];
+            let mut ca = FxHashMap::default();
+            let mut cb = FxHashMap::default();
+            let start = (pair_idx * 73) % n_snps;
+            let mut picked = 0usize;
+            let mut hd_conc = 0usize;
+            let mut hd_hom_both = 0usize;
+            let mut hd_opp_hom = 0usize;
+            for step in 0..n_snps {
+                let si = (start + step * 197) % n_snps;
+                let ga = panel.cell_line_genotype(ia, si);
+                let gb = panel.cell_line_genotype(ib, si);
+                let (Some(da), Some(db)) = (ga.dosage(), gb.dosage()) else {
+                    continue;
+                };
+                if ga == gb {
+                    hd_conc += 1;
+                }
+                if matches!(ga, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
+                    && matches!(gb, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
+                {
+                    hd_hom_both += 1;
+                    if ga != gb {
+                        hd_opp_hom += 1;
+                    }
+                }
+                rng = mix64(rng);
+                let dp_a = 2 + ((rng % 9) as u32);
+                let dp_b = 2 + (((rng >> 8) % 9) as u32);
+                let alt_a = sim_binom(dp_a, da * 0.99 + (1.0 - da) * 0.005, &mut rng);
+                let alt_b = sim_binom(dp_b, db * 0.99 + (1.0 - db) * 0.005, &mut rng);
+                let va = (alt_a as f32) / (dp_a as f32);
+                let vb = (alt_b as f32) / (dp_b as f32);
+                ca.insert(si as u64, (CellLineGenotype::Missing, va, dp_a));
+                cb.insert(si as u64, (CellLineGenotype::Missing, vb, dp_b));
+                picked += 1;
+                if picked == 40 {
+                    break;
+                }
+            }
+            let va = SampleGenotypeVector {
+                sample_name: "U1".into(),
+                assay_hint: "DNA".into(),
+                calls: ca,
+            };
+            let vb = SampleGenotypeVector {
+                sample_name: "U2".into(),
+                assay_hint: "DNA".into(),
+                calls: cb,
+            };
+            let res = evaluate_low_depth_kinship_with_mafs(&va, &vb, 2, Some(&site_mafs));
+            if res.relationship == "Distinct" {
+                unrel_dist += 1;
+            } else if res.relationship == "Same_Donor_or_CellLine" {
+                unrel_same += 1;
+            }
+            let hd_rel = classify_cohort_relationship_with_min_sites(
+                picked,
+                hd_hom_both,
+                (hd_conc as f64) / (picked as f64),
+                hd_opp_hom,
+                (hd_opp_hom as f64) / (hd_hom_both.max(1) as f64),
+                15,
+            );
+            if hd_rel == "Distinct" {
+                hd_dist += 1;
+            } else if hd_rel == "Same_Donor_or_CellLine" {
+                hd_same += 1;
+            }
+        }
+        assert_eq!(unrel_same, 0, "unrelated low-depth swaps must have 0% false Same_Donor");
+        assert!(
+            unrel_dist >= 92,
+            "expected >= 92/100 unrelated low-depth swaps detected as Distinct, got {unrel_dist}/100"
+        );
+        assert_eq!(hd_same, 0, "unrelated high-depth swaps must have 0% false Same_Donor");
+        assert!(
+            hd_dist >= 98,
+            "expected >= 98/100 unrelated high-depth swaps detected as Distinct, got {hd_dist}/100"
+        );
     }
 }

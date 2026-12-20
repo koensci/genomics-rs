@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 rust-version = "1.87"
 license = "MIT"
@@ -33,9 +33,9 @@ thiserror = "2.0"
 tempfile = "3.14"
 
 # Internal workspace crates
-genomics-core = { version = "0.4.1", path = "crates/genomics-core" }
-genomics-qc = { version = "0.4.1", path = "crates/genomics-qc" }
-genomics-anno = { version = "0.4.1", path = "crates/genomics-anno" }
+genomics-core = { version = "0.4.2", path = "crates/genomics-core" }
+genomics-qc = { version = "0.4.2", path = "crates/genomics-qc" }
+genomics-anno = { version = "0.4.2", path = "crates/genomics-anno" }
 
 [profile.release]
 lto = "thin"

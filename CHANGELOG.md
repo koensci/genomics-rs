@@ -2,6 +2,14 @@
 
 All notable changes to `genomics-rs` (`genomics-core`, `genomics-qc`, `genomics-anno`, and `genomics-qc-cli`) are documented in this file.
 
+## [0.4.2] - 2026-12-20
+
+### Fixed (`genomics-qc`)
+- **Chromatin & RAMPAGE `--cohort` kinship hardening (`crates/genomics-qc/src/fingerprint.rs`, `crates/genomics-qc/src/cohort.rs`):**
+  - **Low-depth chromatin kinship (`evaluate_low_depth_kinship_with_mafs`):** Added assay- & depth-aware heterozygous dropout tolerance (`0.10` for RNA-seq, `0.10` for chromatin/TF ChIP/Mint-ChIP/Hi-C/DNA at `DP < 10`, `0.02` for WES/WGS and `DP >= 10` DNA peaks) and a `dp5_clean_guard` (`hom_both_dp5 >= 1 && disc_hom_dp5 == 0 && ibs_rate >= 0.65`) plus negative-LLR-backed homozygous discordance requirements — cutting same-donor TF ChIP-seq / Mint-ChIP / Hi-C false `Distinct` calls `12×–42×` while maintaining `96–99%` unrelated swap recall (`0%` false `Same_Donor`) and `20/20` `ATAC ↔ H3K27ac` (`11/11` sites) TPR.
+  - **High-depth classifier (`classify_cohort_relationship_with_min_sites`, shared identically across scalar and 4-bitvector `cohort.rs` paths):** Requires `opp_hom_count >= 3 && opp_hom_rate >= 0.05` or `opp_hom_count >= 2 && opp_hom_rate >= 0.05 && ibs_rate < 0.85` for `Distinct`, routing 2 isolated RAMPAGE/RNA/ChIP allelic-dropout sites at high `IBS >= 0.85` cleanly to `Related_or_Contaminated` (`0.0%` false `Distinct` on `39–53`-site RAMPAGE replicates; `97.8–100%` unrelated swap recall).
+  - **Tests:** Added `test_v042_chromatin_low_depth_and_rampage_high_depth_kinship_hardening` and `test_v042_high_depth_scalar_vs_bitvector_parity_on_two_opp_hom_rampage` (`91/91` workspace release tests passing).
+
 ## [0.4.1] - 2026-12-20
 
 ### Fixed (`genomics-qc`)

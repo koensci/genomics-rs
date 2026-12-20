@@ -1718,4 +1718,71 @@ mod tests {
         assert_eq!(bv_row.discordant_hom, ref_row.opp_hom_count);
         assert_eq!(bv_row.relationship, ref_row.relationship);
     }
+
+    #[test]
+    fn test_v042_high_depth_scalar_vs_bitvector_parity_on_two_opp_hom_rampage() {
+        // Construct exact RAMPAGE-like replicate pair: 40 shared sites, 22 hom_both, 2 isolated
+        // opposite-hom dropouts, 2 single-rep het->hom dropouts -> conc=36/40, ibs=0.925, phi=+0.33.
+        let mut calls_a = FxHashMap::default();
+        let mut calls_b = FxHashMap::default();
+        for s in 0..40u64 {
+            let (ga, gb) = if s < 2 {
+                // 2 isolated opposite-hom dropouts
+                (CellLineGenotype::HomRef, CellLineGenotype::HomAlt)
+            } else if s < 4 {
+                // 2 het->hom single-rep dropouts
+                (CellLineGenotype::Het, CellLineGenotype::HomRef)
+            } else if s < 24 {
+                // 20 matched homozygotes (so hom_both = 22, opp_hom_rate = 2/22 = 9.09% >= 5%)
+                let g = if s % 2 == 0 {
+                    CellLineGenotype::HomRef
+                } else {
+                    CellLineGenotype::HomAlt
+                };
+                (g, g)
+            } else {
+                // 16 matched hets
+                (CellLineGenotype::Het, CellLineGenotype::Het)
+            };
+            let v = |g: CellLineGenotype| match g {
+                CellLineGenotype::HomRef => 0.01f32,
+                CellLineGenotype::Het => 0.50f32,
+                CellLineGenotype::HomAlt => 0.99f32,
+                CellLineGenotype::Missing => 0.0f32,
+            };
+            calls_a.insert(s, (ga, v(ga), 30));
+            calls_b.insert(s, (gb, v(gb), 30));
+        }
+        let s_a = SampleGenotypeVector {
+            sample_name: "RAMPAGE_Rep1".into(),
+            assay_hint: "RNA".into(),
+            calls: calls_a,
+        };
+        let s_b = SampleGenotypeVector {
+            sample_name: "RAMPAGE_Rep2".into(),
+            assay_hint: "RNA".into(),
+            calls: calls_b,
+        };
+        let samples = vec![s_a, s_b];
+        let scalar_row =
+            &crate::fingerprint::compute_cohort_pairwise_kinship_with_min_sites(&samples, 15)[0];
+        let packed = pack_bit_genotypes(&samples);
+        let empty_mafs = FxHashMap::default();
+        let cfg = CohortQcConfig {
+            min_shared_sites: 15,
+            enable_low_depth_kinship: false,
+            ..CohortQcConfig::default()
+        };
+        let bv_row = compute_pair_kinship_row(0, 1, &samples, &samples, &packed, &empty_mafs, &cfg);
+
+        assert_eq!(bv_row.shared_sites, 40);
+        assert_eq!(bv_row.discordant_hom, 2);
+        assert!((bv_row.ibs_rate - 0.925).abs() < 1e-6);
+        assert!(bv_row.kinship_phi > 0.20);
+        assert_eq!(scalar_row.relationship, "Related_or_Contaminated");
+        assert_eq!(
+            bv_row.relationship, scalar_row.relationship,
+            "4-bitvector fast path MUST match scalar classifier 100% on 2-opp-hom RAMPAGE edge case"
+        );
+    }
 }
