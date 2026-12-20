@@ -25,4 +25,5 @@ genomics-qc.workspace = true
 rayon.workspace = true
 
 [dev-dependencies]
+flate2.workspace = true
 tempfile.workspace = true

@@ -11,13 +11,15 @@
 
 use crate::error::{QcError, Result};
 use crate::fingerprint::{
-    compute_cohort_pairwise_kinship_with_min_sites, evaluate_low_depth_kinship,
-    read_fp_sites_tsv_gz, PairwiseKinshipRow, SampleGenotypeVector,
+    builtin_depmap_panel, classify_cohort_relationship_with_min_sites,
+    evaluate_low_depth_kinship_with_mafs, read_fp_sites_all_dp_tsv_gz, FingerprintPanel,
+    SampleGenotypeVector,
 };
+use genomics_core::seq::canonical_chrom_bare;
 use genomics_core::types::CellLineGenotype;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -296,14 +298,46 @@ pub fn discover_cohort_samples(inputs: &[PathBuf]) -> Result<Vec<CohortSampleInp
     Ok(out)
 }
 
+/// Parse a 2-column expected-donor mapping TSV (`Sample\tDonor`, ignoring blank/comment/header lines).
+pub fn parse_expected_donors_tsv(path: &Path) -> Result<BTreeMap<String, String>> {
+    let f = File::open(path).map_err(|e| QcError::io_path(path, e))?;
+    let mut map = BTreeMap::new();
+    for (li, line_res) in BufReader::new(f).lines().enumerate() {
+        let raw = line_res.map_err(|e| QcError::io_path(path, e))?;
+        let s = raw.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        let mut it = s.split('\t');
+        let (Some(sample), Some(donor)) = (it.next(), it.next()) else {
+            continue;
+        };
+        let sample = sample.trim();
+        let donor = donor.trim();
+        if li == 0
+            && (sample.eq_ignore_ascii_case("sample") || sample.eq_ignore_ascii_case("sample_id"))
+            && (donor.eq_ignore_ascii_case("donor")
+                || donor.eq_ignore_ascii_case("donor_id")
+                || donor.eq_ignore_ascii_case("expected_donor"))
+        {
+            continue;
+        }
+        if !sample.is_empty() && !donor.is_empty() {
+            map.insert(sample.to_owned(), donor.to_owned());
+        }
+    }
+    Ok(map)
+}
+
 /// Run unified cross-assay cohort QC & pairwise sample-swap kinship across any mix of RNA-seq
 /// (Loris), WES/DNA (Spurfowl), and Chromatin/Hi-C (Drongo) sample outputs.
 ///
-/// Emits three deterministic TSV reports:
+/// Emits four deterministic TSV reports:
 /// - `<out_prefix>.cohort_qc.tsv` (10 [`CANONICAL_QC_COLUMNS`] + `Assay` + `FP_Sites_Loaded`)
-/// - `<out_prefix>.cohort_kinship.tsv` (`Sample_A`, `Sample_B`, `Shared_Sites`, `Discordant_Hom`,
-///   `Concordant_Sites`, `IBS_Rate`, `Kinship_Phi`, `Relationship`)
+/// - `<out_prefix>.cohort_kinship.tsv` (streamed row-block by row-block via bitvector $O(N^2)$
+///   popcnt IBS/KING-Phi + panel-MAF low-depth LLR fallback)
 /// - `<out_prefix>.cohort_swaps.tsv` (flagged identity matches / swap alerts with `Flag_Reason`)
+/// - `<out_prefix>.cohort_clusters.tsv` (connected donor clusters via Union-Find on `Same_Donor_or_CellLine`)
 pub fn run_cohort_qc(
     inputs: &[PathBuf],
     out_prefix: &Path,
@@ -323,6 +357,26 @@ pub fn run_cohort_qc(
     }
 
     let mut chrom_intern: FxHashMap<String, u32> = FxHashMap::default();
+    // Pre-populate per-site panel MAFs from the built-in GRCh38 fingerprinting panel so
+    // low-depth Beta-Binomial LLR uses exact per-SNP MAFs (falling back to 0.42 only if unindexed).
+    let mut site_mafs: FxHashMap<u64, f32> = FxHashMap::default();
+    {
+        let panel = builtin_depmap_panel();
+        for si in 0..panel.num_snps() {
+            let (chrom, pos) = panel.snp_chrom_pos(si);
+            let canon = canonical_chrom_bare(chrom);
+            let cid = if let Some(&id) = chrom_intern.get(&canon) {
+                id
+            } else {
+                let id = chrom_intern.len() as u32;
+                chrom_intern.insert(canon, id);
+                id
+            };
+            let key = ((cid as u64) << 32) | (pos as u64);
+            site_mafs.insert(key, panel.snp_maf(si));
+        }
+    }
+
     let mut gt_vecs: Vec<SampleGenotypeVector> = Vec::with_capacity(discovered.len());
     let mut all_dp_vecs: Vec<SampleGenotypeVector> = Vec::with_capacity(discovered.len());
     let mut qc_rows: Vec<(String, String, BTreeMap<String, String>, usize)> =
@@ -350,26 +404,23 @@ pub fn run_cohort_qc(
             } else {
                 cfg.min_dp
             };
-            let gv_all = read_fp_sites_tsv_gz(
+            let gv_all = read_fp_sites_all_dp_tsv_gz(
                 fp_path,
                 &sample.sample_name,
                 &assay,
                 &mut chrom_intern,
                 load_min_dp,
             )?;
-            let gv_hi = if load_min_dp < cfg.min_dp {
-                SampleGenotypeVector {
-                    sample_name: gv_all.sample_name.clone(),
-                    assay_hint: gv_all.assay_hint.clone(),
-                    calls: gv_all
-                        .calls
-                        .iter()
-                        .filter(|&(_, &(_, _, dp))| dp >= cfg.min_dp)
-                        .map(|(&k, &v)| (k, v))
-                        .collect(),
-                }
-            } else {
-                gv_all.clone()
+            // High-depth hard-call vector strictly skips grey-zone `GT = "."` (`Missing`) sites.
+            let gv_hi = SampleGenotypeVector {
+                sample_name: gv_all.sample_name.clone(),
+                assay_hint: gv_all.assay_hint.clone(),
+                calls: gv_all
+                    .calls
+                    .iter()
+                    .filter(|&(_, &(gt, _, dp))| gt != CellLineGenotype::Missing && dp >= cfg.min_dp)
+                    .map(|(&k, &v)| (k, v))
+                    .collect(),
             };
             let n = gv_hi.calls.len();
             gt_vecs.push(gv_hi);
@@ -412,265 +463,434 @@ pub fn run_cohort_qc(
         w.flush()?;
     }
 
-    // 2. Compute pairwise kinship via `fingerprint::compute_cohort_pairwise_kinship_with_min_sites`,
-    //    enrich with IBS_Rate and KING-robust Kinship_Phi, and apply low-depth Beta-Binomial LLR
-    //    fallback when high-depth overlap is insufficient.
-    let base_rows = compute_cohort_pairwise_kinship_with_min_sites(&gt_vecs, cfg.min_shared_sites);
-    let enriched_rows = enrich_kinship_rows(&gt_vecs, &all_dp_vecs, &base_rows, cfg);
-
-    // 3. Emit `<out_prefix>.cohort_kinship.tsv`
+    // 2. Pack high-depth genotypes into 4 bitvectors per sample for instant bitwise O(N^2)
+    //    IBS & KING-robust Kinship_Phi, streaming `<out_prefix>.cohort_kinship.tsv` in row blocks
+    //    so large cohorts never materialize O(N^2) rows in RAM.
+    let packed = pack_bit_genotypes(&gt_vecs);
+    let n = gt_vecs.len();
     let kin_out = append_path_suffix(out_prefix, ".cohort_kinship.tsv");
-    write_cohort_kinship_tsv(&kin_out, &enriched_rows)?;
+    let kin_f = File::create(&kin_out).map_err(|e| QcError::io_path(&kin_out, e))?;
+    let mut kin_w = BufWriter::with_capacity(256 * 1024, kin_f);
+    writeln!(
+        kin_w,
+        "Sample_A\tSample_B\tShared_Sites\tDiscordant_Hom\tConcordant_Sites\tIBS_Rate\tKinship_Phi\tRelationship"
+    )?;
 
-    // 4. Emit `<out_prefix>.cohort_swaps.tsv`
+    let mut num_pairs_tested = 0usize;
+    let mut num_same_donor_pairs = 0usize;
+    let mut flagged_owned: Vec<(CohortKinshipRow, &'static str)> = Vec::new();
+    let mut uf = UnionFind::new(n);
+
+    const ROW_BLOCK: usize = 64;
+    let mut row_start = 0usize;
+    while row_start < n {
+        let row_end = (row_start + ROW_BLOCK).min(n);
+        let block_rows: Vec<(usize, Vec<(usize, CohortKinshipRow)>)> = (row_start..row_end)
+            .into_par_iter()
+            .map(|i| {
+                let mut local = Vec::with_capacity(n.saturating_sub(i + 1));
+                for j in (i + 1)..n {
+                    let row = compute_pair_kinship_row(
+                        i,
+                        j,
+                        &gt_vecs,
+                        &all_dp_vecs,
+                        &packed,
+                        &site_mafs,
+                        cfg,
+                    );
+                    local.push((j, row));
+                }
+                (i, local)
+            })
+            .collect();
+
+        for (i, pairs) in block_rows {
+            for (j, row) in pairs {
+                writeln!(
+                    kin_w,
+                    "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{}",
+                    row.sample_a,
+                    row.sample_b,
+                    row.shared_sites,
+                    row.discordant_hom,
+                    row.concordant_sites,
+                    row.ibs_rate,
+                    row.kinship_phi,
+                    row.relationship
+                )?;
+                num_pairs_tested += 1;
+                if row.relationship == "Same_Donor_or_CellLine" {
+                    num_same_donor_pairs += 1;
+                    uf.union(i, j);
+                }
+                if let Some(reason) = flag_reason_for_row(&row, cfg.expected_donor_map.as_ref()) {
+                    flagged_owned.push((row, reason));
+                }
+            }
+        }
+        row_start = row_end;
+    }
+    kin_w.flush()?;
+
+    // 3. Emit `<out_prefix>.cohort_swaps.tsv`
     let swaps_out = append_path_suffix(out_prefix, ".cohort_swaps.tsv");
-    let flagged = select_flagged_swaps(&enriched_rows, cfg.expected_donor_map.as_ref());
-    write_cohort_swaps_tsv(&swaps_out, &flagged)?;
-
-    let num_same_donor_pairs = enriched_rows
+    let flagged_refs: Vec<(&CohortKinshipRow, &str)> = flagged_owned
         .iter()
-        .filter(|r| r.relationship == "Same_Donor_or_CellLine")
-        .count();
+        .map(|(r, reason)| (r, *reason))
+        .collect();
+    write_cohort_swaps_tsv(&swaps_out, &flagged_refs)?;
+
+    // 4. Emit `<out_prefix>.cohort_clusters.tsv` (connected donor clusters via Union-Find)
+    let clusters_out = append_path_suffix(out_prefix, ".cohort_clusters.tsv");
+    write_cohort_clusters_tsv(&clusters_out, &gt_vecs, &mut uf, cfg.expected_donor_map.as_ref())?;
 
     Ok(CohortQcStats {
         num_samples: qc_rows.len(),
         num_fp_samples: gt_vecs.len(),
-        num_pairs_tested: enriched_rows.len(),
+        num_pairs_tested,
         num_same_donor_pairs,
-        num_flagged_swaps: flagged.len(),
+        num_flagged_swaps: flagged_owned.len(),
     })
 }
 
-fn enrich_kinship_rows(
-    samples: &[SampleGenotypeVector],
-    all_dp_samples: &[SampleGenotypeVector],
-    base_rows: &[PairwiseKinshipRow],
-    cfg: &CohortQcConfig,
-) -> Vec<CohortKinshipRow> {
-    let n = samples.len();
-    let mut row_offsets = Vec::with_capacity(n);
-    let mut off = 0usize;
-    for i in 0..n {
-        row_offsets.push(off);
-        off += n.saturating_sub(i + 1);
-    }
+/// 4-bitvector packed representation of high-depth genotypes for bitwise $O(N^2)$ IBS/KING-Phi.
+struct PackedSampleBits {
+    valid: Vec<u64>,
+    hom_ref: Vec<u64>,
+    het: Vec<u64>,
+    hom_alt: Vec<u64>,
+}
 
-    // Per-sample mean site depth across all loaded sites (used to detect ultra-shallow
-    // chromatin/Hi-C libraries where hard genotype calls suffer heterozygous allelic dropout).
-    let sample_mean_dp: Vec<f64> = all_dp_samples
+fn pack_bit_genotypes(samples: &[SampleGenotypeVector]) -> Vec<PackedSampleBits> {
+    let mut keys: Vec<u64> = Vec::new();
+    {
+        let mut seen: FxHashSet<u64> = FxHashSet::default();
+        for s in samples {
+            for (&k, &(gt, _, _)) in &s.calls {
+                if gt != CellLineGenotype::Missing && seen.insert(k) {
+                    keys.push(k);
+                }
+            }
+        }
+    }
+    keys.sort_unstable();
+    let mut key_to_idx: FxHashMap<u64, usize> =
+        FxHashMap::with_capacity_and_hasher(keys.len(), Default::default());
+    for (idx, &k) in keys.iter().enumerate() {
+        key_to_idx.insert(k, idx);
+    }
+    let n_words = keys.len().div_ceil(64);
+    samples
         .iter()
         .map(|s| {
-            if s.calls.is_empty() {
-                0.0
-            } else {
-                let sum: u64 = s.calls.values().map(|&(_, _, dp)| dp as u64).sum();
-                (sum as f64) / (s.calls.len() as f64)
+            let mut valid = vec![0u64; n_words];
+            let mut hom_ref = vec![0u64; n_words];
+            let mut het = vec![0u64; n_words];
+            let mut hom_alt = vec![0u64; n_words];
+            for (&k, &(gt, _, _)) in &s.calls {
+                if gt == CellLineGenotype::Missing {
+                    continue;
+                }
+                if let Some(&idx) = key_to_idx.get(&k) {
+                    let w = idx >> 6;
+                    let bit = 1u64 << (idx & 63);
+                    valid[w] |= bit;
+                    match gt {
+                        CellLineGenotype::HomRef => hom_ref[w] |= bit,
+                        CellLineGenotype::Het => het[w] |= bit,
+                        CellLineGenotype::HomAlt => hom_alt[w] |= bit,
+                        CellLineGenotype::Missing => {}
+                    }
+                }
+            }
+            PackedSampleBits {
+                valid,
+                hom_ref,
+                het,
+                hom_alt,
             }
         })
-        .collect();
-
-    (0..n)
-        .into_par_iter()
-        .map(|i| {
-            let a = &samples[i];
-            let base_start = row_offsets[i];
-            let mut local = Vec::with_capacity(n.saturating_sub(i + 1));
-            for (j_rel, b) in samples[i + 1..].iter().enumerate() {
-                let j = i + 1 + j_rel;
-                let base = &base_rows[base_start + j_rel];
-
-                let (small, large) = if a.calls.len() <= b.calls.len() {
-                    (&a.calls, &b.calls)
-                } else {
-                    (&b.calls, &a.calls)
-                };
-
-                // Compute median shared-site min-depth for the base hard-call overlap so shallow
-                // pairs (e.g. chromatin-chromatin at FP_Mean_DP 1.4-2.6x or `--kinship-min-dp 2`)
-                // are routed through the depth-aware Beta-Binomial LLR scorer rather than
-                // hard-call KING-robust `Kinship_Phi`.
-                let mut shared_min_dps: Vec<u32> = Vec::new();
-                if base.relationship != "Insufficient_Overlap" {
-                    shared_min_dps.reserve(base.shared_sites);
-                    for (&k, &(ga, _, dp_a)) in small {
-                        let Some(&(gb, _, dp_b)) = large.get(&k) else {
-                            continue;
-                        };
-                        if ga != CellLineGenotype::Missing && gb != CellLineGenotype::Missing {
-                            shared_min_dps.push(dp_a.min(dp_b));
-                        }
-                    }
-                }
-                let median_shared_dp = if shared_min_dps.is_empty() {
-                    0u32
-                } else {
-                    let mid = shared_min_dps.len() / 2;
-                    let (_, med, _) = shared_min_dps.select_nth_unstable(mid);
-                    *med
-                };
-
-                let is_shallow_pair = (sample_mean_dp[i] > 0.0 && sample_mean_dp[i] < 3.5)
-                    || (sample_mean_dp[j] > 0.0 && sample_mean_dp[j] < 3.5)
-                    || (base.relationship != "Insufficient_Overlap" && median_shared_dp < 5);
-
-                if cfg.enable_low_depth_kinship
-                    && (base.relationship == "Insufficient_Overlap" || is_shallow_pair)
-                {
-                    let ld = evaluate_low_depth_kinship(
-                        &all_dp_samples[i],
-                        &all_dp_samples[j],
-                        cfg.low_dp_min,
-                    );
-                    if ld.relationship != "Insufficient_Overlap" || is_shallow_pair {
-                        let disc_hom = if ld.hom_both_dp5 > 0 {
-                            ld.disc_hom_dp5
-                        } else {
-                            ld.disc_allele_dp2
-                        };
-                        local.push(CohortKinshipRow {
-                            sample_a: base.sample_a.clone(),
-                            sample_b: base.sample_b.clone(),
-                            shared_sites: ld.shared_sites,
-                            discordant_hom: disc_hom,
-                            concordant_sites: ld.concordant_sites,
-                            ibs_rate: ld.ibs_rate,
-                            kinship_phi: ld.kinship_phi,
-                            relationship: ld.relationship,
-                        });
-                        continue;
-                    }
-                }
-
-                let mut n_shared = 0usize;
-                let mut n_ibs2 = 0usize;
-                let mut n_ibs0 = 0usize;
-                let mut n_het_both = 0usize;
-                let mut n_het_a = 0usize;
-                let mut n_het_b = 0usize;
-
-                for (&k, &(ga, _, _)) in small {
-                    let Some(&(gb, _, _)) = large.get(&k) else {
-                        continue;
-                    };
-                    if ga == CellLineGenotype::Missing || gb == CellLineGenotype::Missing {
-                        continue;
-                    }
-                    n_shared += 1;
-                    if ga == gb {
-                        n_ibs2 += 1;
-                    } else if matches!(ga, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
-                        && matches!(gb, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
-                    {
-                        n_ibs0 += 1;
-                    }
-                    let ha = ga == CellLineGenotype::Het;
-                    let hb = gb == CellLineGenotype::Het;
-                    if ha {
-                        n_het_a += 1;
-                    }
-                    if hb {
-                        n_het_b += 1;
-                    }
-                    if ha && hb {
-                        n_het_both += 1;
-                    }
-                }
-
-                let n_ibs1 = n_shared.saturating_sub(n_ibs2 + n_ibs0);
-                let ibs_rate = if n_shared > 0 {
-                    ((2 * n_ibs2 + n_ibs1) as f64) / ((2 * n_shared) as f64)
-                } else {
-                    0.0
-                };
-                // KING-robust kinship estimator phi = (N_11 - 2 * N_02) / (N_1. + N_.1),
-                // with hom-only fallback when neither sample has shared heterozygous calls.
-                let het_denom = n_het_a + n_het_b;
-                let kinship_phi = if het_denom > 0 {
-                    ((n_het_both as f64) - 2.0 * (n_ibs0 as f64)) / (het_denom as f64)
-                } else if n_shared > 0 {
-                    0.5 - (n_ibs0 as f64) / (n_shared as f64)
-                } else {
-                    0.0
-                };
-
-                let relationship = if base.relationship == "Same_Donor_or_CellLine"
-                    && ibs_rate < cfg.same_donor_ibs_thresh
-                {
-                    "Related_or_Contaminated"
-                } else {
-                    base.relationship
-                };
-
-                local.push(CohortKinshipRow {
-                    sample_a: base.sample_a.clone(),
-                    sample_b: base.sample_b.clone(),
-                    shared_sites: base.shared_sites,
-                    discordant_hom: base.opp_hom_count,
-                    concordant_sites: base.concordant_sites,
-                    ibs_rate,
-                    kinship_phi,
-                    relationship,
-                });
-            }
-            local
-        })
-        .collect::<Vec<Vec<CohortKinshipRow>>>()
-        .into_iter()
-        .flatten()
         .collect()
 }
 
-fn select_flagged_swaps<'a>(
-    rows: &'a [CohortKinshipRow],
-    expected_donor_map: Option<&BTreeMap<String, String>>,
-) -> Vec<(&'a CohortKinshipRow, &'static str)> {
-    let mut flagged = Vec::new();
-    for r in rows {
-        if let Some(dmap) = expected_donor_map {
-            let da = dmap.get(&r.sample_a);
-            let db = dmap.get(&r.sample_b);
-            match (da, db) {
-                (Some(a), Some(b)) if a == b => {
-                    if r.relationship == "Distinct" {
-                        flagged.push((r, "Expected_Same_Donor_Mismatch"));
-                    }
-                }
-                _ => {
-                    if r.relationship == "Same_Donor_or_CellLine" {
-                        flagged.push((r, "Unexpected_Same_Donor"));
-                    } else if r.relationship == "Related_or_Contaminated" {
-                        flagged.push((r, "Related_or_Contaminated"));
-                    }
+fn compute_pair_kinship_row(
+    i: usize,
+    j: usize,
+    samples: &[SampleGenotypeVector],
+    all_dp_samples: &[SampleGenotypeVector],
+    packed: &[PackedSampleBits],
+    site_mafs: &FxHashMap<u64, f32>,
+    cfg: &CohortQcConfig,
+) -> CohortKinshipRow {
+    let a = &samples[i];
+    let b = &samples[j];
+    let pa = &packed[i];
+    let pb = &packed[j];
+
+    let mut n_shared = 0usize;
+    let mut n_ibs2 = 0usize;
+    let mut n_ibs0 = 0usize;
+    let mut hom_both = 0usize;
+    let mut n_het_a = 0usize;
+    let mut n_het_b = 0usize;
+    let mut n_het_both = 0usize;
+
+    for w in 0..pa.valid.len() {
+        let bv = pa.valid[w] & pb.valid[w];
+        if bv == 0 {
+            continue;
+        }
+        let ar = pa.hom_ref[w];
+        let ah = pa.het[w];
+        let aa = pa.hom_alt[w];
+        let br = pb.hom_ref[w];
+        let bh = pb.het[w];
+        let ba = pb.hom_alt[w];
+
+        n_shared += bv.count_ones() as usize;
+        n_ibs2 += ((ar & br) | (ah & bh) | (aa & ba)).count_ones() as usize;
+        n_ibs0 += ((ar & ba) | (aa & br)).count_ones() as usize;
+        hom_both += ((ar | aa) & (br | ba)).count_ones() as usize;
+        n_het_a += (ah & pb.valid[w]).count_ones() as usize;
+        n_het_b += (bh & pa.valid[w]).count_ones() as usize;
+        n_het_both += (ah & bh).count_ones() as usize;
+    }
+
+    let concordance = if n_shared > 0 {
+        (n_ibs2 as f64) / (n_shared as f64)
+    } else {
+        0.0
+    };
+    let opp_hom_rate = if hom_both > 0 {
+        (n_ibs0 as f64) / (hom_both as f64)
+    } else {
+        0.0
+    };
+    let base_rel = classify_cohort_relationship_with_min_sites(
+        n_shared,
+        hom_both,
+        concordance,
+        n_ibs0,
+        opp_hom_rate,
+        cfg.min_shared_sites,
+    );
+
+    // Only compute median shared DP when `base_rel != "Insufficient_Overlap"` and `cfg.min_dp < 5`
+    // (if `cfg.min_dp >= 5`, every shared high-depth site already has `dp >= 5`).
+    let shallow_shared_dp = if base_rel != "Insufficient_Overlap" && cfg.min_dp < 5 {
+        let (small, large) = if a.calls.len() <= b.calls.len() {
+            (&a.calls, &b.calls)
+        } else {
+            (&b.calls, &a.calls)
+        };
+        let mut dps = Vec::with_capacity(n_shared);
+        for (&k, &(ga, _, dp_a)) in small {
+            if ga == CellLineGenotype::Missing {
+                continue;
+            }
+            if let Some(&(gb, _, dp_b)) = large.get(&k) {
+                if gb != CellLineGenotype::Missing {
+                    dps.push(dp_a.min(dp_b));
                 }
             }
-        } else if r.relationship == "Same_Donor_or_CellLine" {
-            flagged.push((r, "Same_Donor_or_CellLine"));
-        } else if r.relationship == "Related_or_Contaminated" {
-            flagged.push((r, "Related_or_Contaminated"));
+        }
+        if dps.is_empty() {
+            false
+        } else {
+            let mid = dps.len() / 2;
+            let (_, med, _) = dps.select_nth_unstable(mid);
+            *med < 5
+        }
+    } else {
+        false
+    };
+
+    // Route to low-depth Beta-Binomial LLR ONLY when `base_rel == "Insufficient_Overlap"` or
+    // `median_shared_dp < 5`, and NEVER overwrite a valid high-depth call with `Insufficient_Overlap`.
+    if cfg.enable_low_depth_kinship && (base_rel == "Insufficient_Overlap" || shallow_shared_dp) {
+        let ld = evaluate_low_depth_kinship_with_mafs(
+            &all_dp_samples[i],
+            &all_dp_samples[j],
+            cfg.low_dp_min,
+            Some(site_mafs),
+        );
+        if ld.relationship != "Insufficient_Overlap" {
+            let disc_hom = if ld.hom_both_dp5 > 0 {
+                ld.disc_hom_dp5
+            } else {
+                ld.disc_allele_dp2
+            };
+            return CohortKinshipRow {
+                sample_a: a.sample_name.clone(),
+                sample_b: b.sample_name.clone(),
+                shared_sites: ld.shared_sites,
+                discordant_hom: disc_hom,
+                concordant_sites: ld.concordant_sites,
+                ibs_rate: ld.ibs_rate,
+                kinship_phi: ld.kinship_phi,
+                relationship: ld.relationship,
+            };
         }
     }
-    flagged
+
+    let n_ibs1 = n_shared.saturating_sub(n_ibs2 + n_ibs0);
+    let ibs_rate = if n_shared > 0 {
+        ((2 * n_ibs2 + n_ibs1) as f64) / ((2 * n_shared) as f64)
+    } else {
+        0.0
+    };
+    let het_denom = n_het_a + n_het_b;
+    let kinship_phi = if het_denom > 0 {
+        ((n_het_both as f64) - 2.0 * (n_ibs0 as f64)) / (het_denom as f64)
+    } else if n_shared > 0 {
+        0.5 - (n_ibs0 as f64) / (n_shared as f64)
+    } else {
+        0.0
+    };
+
+    let relationship = if base_rel == "Same_Donor_or_CellLine"
+        && ibs_rate < cfg.same_donor_ibs_thresh
+    {
+        "Related_or_Contaminated"
+    } else {
+        base_rel
+    };
+
+    CohortKinshipRow {
+        sample_a: a.sample_name.clone(),
+        sample_b: b.sample_name.clone(),
+        shared_sites: n_shared,
+        discordant_hom: n_ibs0,
+        concordant_sites: n_ibs2,
+        ibs_rate,
+        kinship_phi,
+        relationship,
+    }
 }
 
-fn write_cohort_kinship_tsv(path: &Path, rows: &[CohortKinshipRow]) -> Result<()> {
+fn flag_reason_for_row(
+    r: &CohortKinshipRow,
+    expected_donor_map: Option<&BTreeMap<String, String>>,
+) -> Option<&'static str> {
+    if let Some(dmap) = expected_donor_map {
+        let da = dmap.get(&r.sample_a);
+        let db = dmap.get(&r.sample_b);
+        match (da, db) {
+            (Some(a), Some(b)) if a == b => {
+                if r.relationship == "Distinct" {
+                    Some("Expected_Same_Donor_Mismatch")
+                } else {
+                    None
+                }
+            }
+            _ => {
+                if r.relationship == "Same_Donor_or_CellLine" {
+                    Some("Unexpected_Same_Donor")
+                } else if r.relationship == "Related_or_Contaminated" {
+                    Some("Related_or_Contaminated")
+                } else {
+                    None
+                }
+            }
+        }
+    } else if r.relationship == "Same_Donor_or_CellLine" {
+        Some("Same_Donor_or_CellLine")
+    } else if r.relationship == "Related_or_Contaminated" {
+        Some("Related_or_Contaminated")
+    } else {
+        None
+    }
+}
+
+struct UnionFind {
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+        }
+    }
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            let gp = self.parent[self.parent[x]];
+            self.parent[x] = gp;
+            x = gp;
+        }
+        x
+    }
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            if ra < rb {
+                self.parent[rb] = ra;
+            } else {
+                self.parent[ra] = rb;
+            }
+        }
+    }
+}
+
+fn write_cohort_clusters_tsv(
+    path: &Path,
+    samples: &[SampleGenotypeVector],
+    uf: &mut UnionFind,
+    expected_donor_map: Option<&BTreeMap<String, String>>,
+) -> Result<()> {
+    let mut groups: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for (i, s) in samples.iter().enumerate() {
+        let root = uf.find(i);
+        groups.entry(root).or_default().push(s.sample_name.clone());
+    }
+    let mut clusters: Vec<Vec<String>> = groups
+        .into_values()
+        .map(|mut members| {
+            members.sort();
+            members
+        })
+        .collect();
+    clusters.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
     let f = File::create(path).map_err(|e| QcError::io_path(path, e))?;
     let mut w = BufWriter::new(f);
     writeln!(
         w,
-        "Sample_A\tSample_B\tShared_Sites\tDiscordant_Hom\tConcordant_Sites\tIBS_Rate\tKinship_Phi\tRelationship"
+        "Cluster_ID\tSize\tMembers\tExpected_Donors\tConcordant_With_Expected"
     )?;
-    for r in rows {
+    for (idx, members) in clusters.iter().enumerate() {
+        let cid = format!("C{:04}", idx + 1);
+        let (donors_str, concordant) = if let Some(dmap) = expected_donor_map {
+            let mut dset: BTreeSet<&str> = BTreeSet::new();
+            let mut all_present = true;
+            for m in members {
+                if let Some(d) = dmap.get(m) {
+                    dset.insert(d.as_str());
+                } else {
+                    all_present = false;
+                }
+            }
+            if dset.is_empty() {
+                (".".to_owned(), "NA")
+            } else {
+                let s = dset.iter().copied().collect::<Vec<_>>().join(",");
+                let ok = if dset.len() == 1 && all_present {
+                    "Yes"
+                } else {
+                    "No"
+                };
+                (s, ok)
+            }
+        } else {
+            (".".to_owned(), "NA")
+        };
         writeln!(
             w,
-            "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{}",
-            r.sample_a,
-            r.sample_b,
-            r.shared_sites,
-            r.discordant_hom,
-            r.concordant_sites,
-            r.ibs_rate,
-            r.kinship_phi,
-            r.relationship
+            "{cid}\t{}\t{}\t{donors_str}\t{concordant}",
+            members.len(),
+            members.join(",")
         )?;
     }
     w.flush()?;
@@ -715,6 +935,7 @@ fn strip_known_sample_suffix(path: &Path) -> Option<PathBuf> {
     if fname.ends_with(".cohort_qc.tsv")
         || fname.ends_with(".cohort_kinship.tsv")
         || fname.ends_with(".cohort_swaps.tsv")
+        || fname.ends_with(".cohort_clusters.tsv")
         || fname.ends_with(".cohort_summary.tsv")
     {
         return None;
@@ -1230,7 +1451,7 @@ mod tests {
         let in_dir = dir.path().join("compat");
         std::fs::create_dir_all(&in_dir).unwrap();
         let panel = builtin_depmap_panel();
-        assert_eq!(panel.num_snps(), 4000);
+        assert_eq!(panel.num_snps(), 8000);
 
         let norm = |s: &str| {
             s.chars()
@@ -1413,5 +1634,88 @@ mod tests {
             assert_eq!(find_rel("K562_ATAC_A", "THP1_ChIP_A"), "Distinct");
             assert_eq!(find_rel("K562_ChIP_B", "THP1_ATAC_B"), "Distinct");
         }
+    }
+
+    #[test]
+    fn test_p0_p1_bitvector_kinship_clusters_expected_donors_and_no_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let in_dir = dir.path().join("samples");
+        std::fs::create_dir_all(&in_dir).unwrap();
+
+        // 3 samples of Donor A (forming one 3-node cluster) + 1 sample of Donor B (singleton cluster)
+        let donor_a: Vec<u8> = (0..40).map(|i| (i % 3) as u8).collect();
+        let donor_b: Vec<u8> = (0..40).map(|i| 2 - (i % 3) as u8).collect();
+        write_synthetic_fp_sites(&in_dir.join("A1.fp_sites.tsv.gz"), "chr", &donor_a);
+        write_synthetic_fp_sites(&in_dir.join("A2.fp_sites.tsv.gz"), "chr", &donor_a);
+        write_synthetic_fp_sites(&in_dir.join("A3.fp_sites.tsv.gz"), "chr", &donor_a);
+        write_synthetic_fp_sites(&in_dir.join("B1.fp_sites.tsv.gz"), "chr", &donor_b);
+
+        // Expected donors TSV with intentional mislabeling (A3 labeled DONOR_B)
+        let exp_path = dir.path().join("expected.tsv");
+        std::fs::write(
+            &exp_path,
+            "Sample\tDonor\nA1\tDONOR_A\nA2\tDONOR_A\nA3\tDONOR_B\nB1\tDONOR_B\n",
+        )
+        .unwrap();
+        let exp_map = parse_expected_donors_tsv(&exp_path).unwrap();
+        assert_eq!(exp_map.get("A3").map(String::as_str), Some("DONOR_B"));
+
+        let out = dir.path().join("out/cohort");
+        let stats = run_cohort_qc(
+            &[in_dir],
+            &out,
+            &CohortQcConfig {
+                expected_donor_map: Some(exp_map),
+                ..CohortQcConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(stats.num_samples, 4);
+        assert_eq!(stats.num_same_donor_pairs, 3); // (A1,A2), (A1,A3), (A2,A3)
+        // Unexpected same-donor pairs (A1-A3, A2-A3) + expected-same mismatch (A3-B1) = 3 swaps
+        assert_eq!(stats.num_flagged_swaps, 3);
+
+        // Verify connected-component cluster TSV (`A1,A2,A3` size 3 discordant with expected + `B1` size 1 concordant)
+        let cl_txt =
+            std::fs::read_to_string(append_path_suffix(&out, ".cohort_clusters.tsv")).unwrap();
+        assert!(cl_txt.starts_with(
+            "Cluster_ID\tSize\tMembers\tExpected_Donors\tConcordant_With_Expected\n"
+        ));
+        assert!(cl_txt.contains("C0001\t3\tA1,A2,A3\tDONOR_A,DONOR_B\tNo\n"));
+        assert!(cl_txt.contains("C0002\t1\tB1\tDONOR_B\tYes\n"));
+
+        // Verify bitvector high-depth kinship exact parity against pairwise HashMap kinship
+        let mut intern = FxHashMap::default();
+        let s_a = crate::fingerprint::read_fp_sites_tsv_gz(
+            &dir.path().join("samples/A1.fp_sites.tsv.gz"),
+            "A1",
+            "DNA_WES",
+            &mut intern,
+            10,
+        )
+        .unwrap();
+        let s_b = crate::fingerprint::read_fp_sites_tsv_gz(
+            &dir.path().join("samples/B1.fp_sites.tsv.gz"),
+            "B1",
+            "DNA_WES",
+            &mut intern,
+            10,
+        )
+        .unwrap();
+        let samples = vec![s_a, s_b];
+        let ref_rows = crate::fingerprint::compute_cohort_pairwise_kinship(&samples);
+        let ref_row = &ref_rows[0];
+        let packed = pack_bit_genotypes(&samples);
+        let empty_mafs = FxHashMap::default();
+        let cfg = CohortQcConfig {
+            min_shared_sites: 15,
+            enable_low_depth_kinship: false,
+            ..CohortQcConfig::default()
+        };
+        let bv_row = compute_pair_kinship_row(0, 1, &samples, &samples, &packed, &empty_mafs, &cfg);
+        assert_eq!(bv_row.shared_sites, ref_row.shared_sites);
+        assert_eq!(bv_row.concordant_sites, ref_row.concordant_sites);
+        assert_eq!(bv_row.discordant_hom, ref_row.opp_hom_count);
+        assert_eq!(bv_row.relationship, ref_row.relationship);
     }
 }

@@ -669,7 +669,9 @@ pub fn ln_choose(n: u32, k: u32) -> f64 {
     if k == 0 || k == n {
         return 0.0;
     }
-    ln_gamma((n + 1) as f64) - ln_gamma((k + 1) as f64) - ln_gamma((n - k + 1) as f64)
+    ln_gamma((n as f64) + 1.0)
+        - ln_gamma((k as f64) + 1.0)
+        - ln_gamma(((n - k) as f64) + 1.0)
 }
 
 /// Log-PMF of `Binomial(n, p)` evaluated at `k` successes.
@@ -678,28 +680,29 @@ pub fn log_binomial_pmf(k: u32, n: u32, p: f64) -> f64 {
     if k > n {
         return f64::NEG_INFINITY;
     }
+    if !p.is_finite() {
+        return f64::NAN;
+    }
     let pc = p.clamp(1e-12, 1.0 - 1e-12);
     ln_choose(n, k) + (k as f64) * pc.ln() + ((n - k) as f64) * (1.0 - pc).ln()
 }
 
-/// Exact lower-tail CDF `P(X <= k_max)` for `X ~ Binomial(n, p)`.
+/// Exact $O(1)$ lower-tail CDF `P(X <= k_max)` for `X ~ Binomial(n, p)` via
+/// `I_{1 - p}(n - k_max, k_max + 1)` ([`regularized_beta`]).
 #[inline]
 pub fn binomial_cdf(n: u32, k_max: u32, p: f64) -> f64 {
+    if !p.is_finite() {
+        return f64::NAN;
+    }
     if k_max >= n {
         return 1.0;
     }
     let pc = p.clamp(1e-12, 1.0 - 1e-12);
-    let lp = pc.ln();
-    let lq = (1.0 - pc).ln();
-    let mut s = 0.0f64;
-    for k in 0..=k_max {
-        let v = (ln_choose(n, k) + (k as f64) * lp + ((n - k) as f64) * lq).exp();
-        s += v;
-        if s >= 1.0 {
-            return 1.0;
-        }
+    let cdf = regularized_beta(1.0 - pc, (n - k_max) as f64, (k_max as f64) + 1.0);
+    if !cdf.is_finite() {
+        return 1e-15;
     }
-    s.clamp(1e-15, 1.0)
+    cdf.clamp(1e-15, 1.0)
 }
 
 /// Exact Beta-Binomial log-PMF parameterized by mean `mu` in `(0, 1)` and overdispersion
@@ -1146,5 +1149,36 @@ mod tests {
         assert!(beta_inverse_cdf(0.5, 0.0, 3.0).is_nan());
         assert!(beta_inverse_cdf(0.5, 2.0, -1.0).is_nan());
         assert!(beta_inverse_cdf(f64::NAN, 2.0, 3.0).is_nan());
+    }
+
+    #[test]
+    fn test_ln_choose_u32_max_and_binomial_cdf_o1_parity() {
+        // u32::MAX must not overflow when computing n + 1
+        let lc_max = ln_choose(u32::MAX, 1);
+        assert!(lc_max.is_finite());
+        assert!(
+            (lc_max - (u32::MAX as f64).ln()).abs() < 1e-6,
+            "ln_choose(u32::MAX, 1) = {lc_max}"
+        );
+        assert_eq!(ln_choose(u32::MAX, 0), 0.0);
+        assert_eq!(ln_choose(u32::MAX, u32::MAX), 0.0);
+
+        // O(1) regularized_beta binomial_cdf must match direct PMF summation across n=10, 50, 300
+        for &(n, p) in &[(10u32, 0.05), (10, 0.5), (50, 0.25), (300, 0.15), (300, 0.5)] {
+            let mut direct_sum = 0.0f64;
+            for k in 0..=n {
+                direct_sum += log_binomial_pmf(k, n, p).exp();
+                if k == 0 || k == n / 4 || k == n / 2 || k == n {
+                    let expected = direct_sum.clamp(1e-15, 1.0);
+                    let got = binomial_cdf(n, k, p);
+                    assert!(
+                        (got - expected).abs() < 1e-11,
+                        "binomial_cdf(n={n}, k={k}, p={p}): got={got}, direct={expected}"
+                    );
+                }
+            }
+        }
+        assert!(binomial_cdf(20, 5, f64::NAN).is_nan());
+        assert!(log_binomial_pmf(5, 20, f64::NAN).is_nan());
     }
 }

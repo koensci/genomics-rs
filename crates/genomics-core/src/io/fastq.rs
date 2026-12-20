@@ -235,13 +235,14 @@ impl PairedSeqChunk {
     }
 }
 
-/// Split a comma-separated FASTQ path specification (preserving `-` for stdin).
+/// Split a comma-separated FASTQ path specification (preserving `-` for stdin and any existing
+/// filesystem path that legitimately contains a literal comma).
 pub fn split_lane_paths(path: &Path) -> Vec<PathBuf> {
     let s = path.to_string_lossy();
     if s == "-" {
         return vec![PathBuf::from("-")];
     }
-    if s.contains(',') {
+    if s.contains(',') && !path.exists() {
         s.split(',')
             .map(str::trim)
             .filter(|p| !p.is_empty())
@@ -335,10 +336,18 @@ impl FastqReader {
 
     fn read_line_into_scratch(&mut self, allow_next_lane: bool) -> Result<bool> {
         loop {
-            let reader = match self.current.as_mut() {
-                Some(r) => r,
-                None => return Ok(false),
-            };
+            if self.current.is_none() {
+                if allow_next_lane {
+                    if let Some(next_path) = self.pending.pop_front() {
+                        self.current = Some(open_fastq_stream(&next_path, self.force_gz)?);
+                    } else {
+                        return Ok(false);
+                    }
+                } else {
+                    return Ok(false);
+                }
+            }
+            let reader = self.current.as_mut().unwrap();
             self.line_buf.clear();
             let n = reader.read_until(b'\n', &mut self.line_buf)?;
             if n == 0 {
@@ -370,10 +379,18 @@ impl FastqReader {
         allow_next_lane: bool,
     ) -> Result<Option<RecordKind>> {
         loop {
-            let reader = match self.current.as_mut() {
-                Some(r) => r,
-                None => return Ok(None),
-            };
+            if self.current.is_none() {
+                if allow_next_lane {
+                    if let Some(next_path) = self.pending.pop_front() {
+                        self.current = Some(open_fastq_stream(&next_path, self.force_gz)?);
+                    } else {
+                        return Ok(None);
+                    }
+                } else {
+                    return Ok(None);
+                }
+            }
+            let reader = self.current.as_mut().unwrap();
             let avail = reader.fill_buf()?;
             if avail.is_empty() {
                 if allow_next_lane {
@@ -1919,5 +1936,46 @@ mod tests {
                 (b"TGCATGCA".to_vec(), Vec::new()),
             ]
         );
+    }
+
+    #[test]
+    fn test_multilane_fasta_lane2_and_comma_in_existing_filename() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Multi-lane FASTA (lane 2+ must NOT get dropped at EOF of lane 1)
+        let fa_l1 = dir.path().join("lane1.fa");
+        let fa_l2 = dir.path().join("lane2.fa");
+        std::fs::write(&fa_l1, ">R1\nACGTACGT\n>R2\nTTTTAAAA\n").unwrap();
+        std::fs::write(&fa_l2, ">R3\nCCCCGGGG\n>R4\nGGCCAATT\n").unwrap();
+        let multi_spec = PathBuf::from(format!("{},{}", fa_l1.display(), fa_l2.display()));
+
+        let mut rdr = FastqReader::open(&multi_spec, UmiMode::None).unwrap();
+        let mut ch = QualFastqChunk::with_capacity(16, false);
+        let mut seqs = Vec::new();
+        while rdr.fill_chunk(&mut ch, 16).unwrap() {
+            for i in 0..ch.len() {
+                seqs.push(ch.seq(i).to_vec());
+            }
+        }
+        assert_eq!(
+            seqs,
+            vec![
+                b"ACGTACGT".to_vec(),
+                b"TTTTAAAA".to_vec(),
+                b"CCCCGGGG".to_vec(),
+                b"GGCCAATT".to_vec(),
+            ]
+        );
+
+        // 2. Existing filename containing a literal comma must NOT be split as multi-lane
+        let comma_path = dir.path().join("sample,1_R1.fq");
+        std::fs::write(&comma_path, "@C1\nACGTACGT\n+\nIIIIIIII\n").unwrap();
+        let split = split_lane_paths(&comma_path);
+        assert_eq!(split.len(), 1);
+        assert_eq!(split[0], comma_path);
+        let mut rdr_c = FastqReader::open(&comma_path, UmiMode::None).unwrap();
+        assert!(rdr_c.fill_chunk(&mut ch, 4).unwrap());
+        assert_eq!(ch.len(), 1);
+        assert_eq!(ch.seq(0), b"ACGTACGT");
     }
 }

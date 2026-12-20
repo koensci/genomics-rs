@@ -58,8 +58,10 @@ const GQPRB_VERSION: u32 = 1;
 const PROBE_K: usize = 25;
 const K25_MASK: u64 = (1u64 << 50) - 1;
 const K21_MASK: u64 = (1u64 << 42) - 1;
-/// 8,192 u64 words = 64 KiB L1-resident Bloom filter (~68 bits/key for 7,694 probes, FPR ~2e-6).
-const PROBE_BLOOM_WORDS: usize = 8_192;
+/// Base Bloom filter words (`8,192` u64 = 64 KiB L1-resident for <= 12k probes; dynamically
+/// scales to `16,384` u64 = 128 KiB for larger 8k-SNP panels to keep Bloom FPR ~1e-5).
+const PROBE_BLOOM_WORDS_BASE: usize = 8_192;
+const PROBE_BLOOM_WORDS_LARGE: usize = 16_384;
 
 /// Probe category for assay-aware sex & normalization k-mers embedded in `builtin_kmer_qc_probes.bin.gz`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -109,7 +111,7 @@ impl ProbeClass {
 pub struct SnpKmerProbe {
     /// Canonical 2-bit encoded 25-mer (`fwd.min(rc)`).
     pub canon_kmer: u64,
-    /// Index into `builtin_depmap_panel().fp_snps()` (`0..4000`).
+    /// Index into `builtin_depmap_panel().fp_snps()` (`0..8000`).
     pub snp_idx: u16,
     /// 0-based position of the SNP base within the genomic `+` orientation 25-mer (`0..25`).
     pub snp_offset: u8,
@@ -547,6 +549,16 @@ impl<'a> FastqQcScanner<'a> {
         let use_external_fp = panels
             .fp_panel
             .is_some_and(|ext| ext.num_snps() >= builtin_fp.num_snps());
+        if let Some(ext) = panels.fp_panel {
+            if !use_external_fp {
+                eprintln!(
+                    "[genomics-qc] warning: external FP panel has {} SNPs (< built-in {} SNPs); \
+                     retaining richer built-in panel for SNP authentication while honoring external microbial DB",
+                    ext.num_snps(),
+                    builtin_fp.num_snps()
+                );
+            }
+        }
         let fp_panel: &'a dyn FingerprintPanel = if use_external_fp {
             panels.fp_panel.unwrap()
         } else {
@@ -591,8 +603,13 @@ impl<'a> FastqQcScanner<'a> {
             }
         }
 
-        let mut probe_bloom = BlockedBloom5::with_words(PROBE_BLOOM_WORDS);
         let total_entries = probes.snp_probes.len() + probes.sex_probes.len();
+        let bloom_words = if total_entries > 12_000 {
+            PROBE_BLOOM_WORDS_LARGE
+        } else {
+            PROBE_BLOOM_WORDS_BASE
+        };
+        let mut probe_bloom = BlockedBloom5::with_words(bloom_words);
         let mut probe_map = FxHashMap::with_capacity_and_hasher(total_entries, Default::default());
         let mut mapped_snp_probes = 0usize;
 
@@ -901,7 +918,7 @@ impl<'a> FastqQcScanner<'a> {
             }
         }
 
-        let assay_inferred = infer_assay(
+        let mut assay_inferred = infer_assay(
             cfg.assay,
             &acc.sex_class_frags,
             &class_distinct,
@@ -912,8 +929,9 @@ impl<'a> FastqQcScanner<'a> {
         // Promoter-enriched chromatin libraries (ATAC-seq, H3K27ac ChIP-seq, CUT&Tag) can
         // exceed the exonic/genomic enrichment ratio of `DnaWes` while remaining sparse at
         // individual SNPs (`mean_dp ~ 1–3×`). Fall back to `AssayProfile::Chromatin` (which
-        // enables shallow-depth relaxation down to `min_dp = 1`) whenever a `DnaWes`-classified
-        // library has shallow per-site depth (`mean_dp < 4.0`) or `< 30` sites at `DP >= 5`.
+        // enables shallow-depth relaxation down to `min_dp = 1`) AND update `assay_inferred`
+        // to `InferredAssay::Dna` whenever a `DnaWes`-classified library has shallow per-site
+        // depth (`mean_dp < 4.0`) or `< 30` sites at `DP >= 5`.
         if assay_inferred == InferredAssay::DnaWes {
             let mut dp5_sites = 0usize;
             let mut cov_sites = 0usize;
@@ -933,8 +951,9 @@ impl<'a> FastqQcScanner<'a> {
             } else {
                 0.0
             };
-            if dp5_sites < fp_cfg.min_sites_for_call.max(30) || (cov_sites > 0 && mean_dp < 4.0) {
+            if cov_sites > 0 && (dp5_sites < fp_cfg.min_sites_for_call.max(30) || mean_dp < 4.0) {
                 fp_cfg = FingerprintConfig::for_profile(AssayProfile::Chromatin);
+                assay_inferred = InferredAssay::Dna;
             }
         }
         let fingerprint = authenticate_sample(self.fp_panel, &acc.site_counts, &fp_cfg, None);
@@ -985,16 +1004,7 @@ impl<'a> FastqQcScanner<'a> {
             u64::MAX,
         );
 
-        let contam = &fingerprint.ref_free_contam;
-        let contam_status = if contam.hom_sites_tested < 15 {
-            "Insufficient"
-        } else if contam.estimated_alpha >= 0.05 {
-            "Contaminated"
-        } else if contam.estimated_alpha >= 0.02 {
-            "Low_Trace"
-        } else {
-            "Clean"
-        };
+        let contam_status = fingerprint.ref_free_contam.status;
 
         // Vector & top microbial summary telemetry
         let mut top_vec: Option<(&str, f64)> = None;
@@ -1156,7 +1166,7 @@ fn classify_sex_from_probes(
         // Guard against 1-2% flowcell index-hopping triggering false Ambiguous_XX_XY on a
         // strongly single-sex RNA-seq sample (e.g. XIST=660 RPM with 8-12 RPM male bleed).
         let male_y_strong = chry_rna_frags >= 15
-            && chry_rna_distinct >= 5
+            && chry_rna_distinct >= 8
             && chry_rpm >= 20.0
             && chry_rpm >= 0.05 * xist_rpm;
         let female_xist_strong = xist_frags >= 15
@@ -1175,11 +1185,15 @@ fn classify_sex_from_probes(
                 "Male"
             }
         } else if male_y {
-            "Male"
+            if female_x_het {
+                "Ambiguous_XX_XY"
+            } else {
+                "Male"
+            }
         } else if female_xist || female_x_het {
             "Female"
-        } else if hk_frags >= 2_000 && chry_rna_frags == 0 && chrx_het_snps >= 1 {
-            // XIST-silenced female line with absent chrY at high depth and chrX het support
+        } else if hk_frags >= 2_000 && chry_rpm < 2.0 && chrx_het_snps >= 2 {
+            // XIST-silenced female line with negligible chrY (< 2 RPM) at high depth and >= 2 chrX hets
             "Female"
         } else {
             "Uncertain"
@@ -1271,15 +1285,25 @@ fn classify_sex_from_probes(
 
 /// Run the full alignment-free single-pass forensic QC scan over a FASTQ/FASTA input stream.
 ///
-/// Guarantees strict bit-identical results across thread counts (`-t 1 == -t 4 == -t 8`) by
-/// partitioning every wave into fixed-size deterministic sub-chunks and merging worker
-/// accumulators in chunk order.
+/// Guarantees strict bit-identical results across thread counts (`-t 1 == -t 4 == -t 8`) using
+/// persistent per-slot accumulators merged once at EOF and double-buffered I/O overlapping
+/// gzip/FASTQ reading with parallel Rayon scanning.
 pub fn scan_fastq_qc(
     input: &FastqQcInput,
     cfg: &FastqQcConfig,
     panels: FastqQcExternalPanels<'_>,
 ) -> Result<FastqQcReport> {
     let scanner = FastqQcScanner::new(panels, cfg.min_bq);
+    scan_fastq_qc_with_scanner(&scanner, input, cfg)
+}
+
+/// Run a forensic QC scan reusing an already-constructed [`FastqQcScanner`] (zero panel or Bloom
+/// filter rebuild overhead across samples in `--batch` mode).
+pub fn scan_fastq_qc_with_scanner(
+    scanner: &FastqQcScanner<'_>,
+    input: &FastqQcInput,
+    cfg: &FastqQcConfig,
+) -> Result<FastqQcReport> {
     let threads = cfg.threads.max(1);
     let wave_chunks = 8usize;
     let sub_chunk_size = (cfg.wave_size.max(64) / wave_chunks).max(64);
@@ -1289,16 +1313,12 @@ pub fn scan_fastq_qc(
         cfg.max_reads
     };
 
-    let pool = if threads > 1 {
-        Some(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .map_err(|e| QcError::InvalidParam(format!("failed to build rayon pool: {e}")))?,
-        )
-    } else {
-        None
-    };
+    // Always build a bounded pool sized to `threads` so both scanning AND `scanner.finalize(...)`
+    // strictly honor `-t/--threads` (including `-t 1` in library callers!).
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(|e| QcError::InvalidParam(format!("failed to build rayon pool: {e}")))?;
 
     let mut total_acc = scanner.new_accum();
     let is_paired = !matches!(input, FastqQcInput::SingleEnd(_));
@@ -1307,122 +1327,105 @@ pub fn scan_fastq_qc(
     match input {
         FastqQcInput::SingleEnd(path) => {
             let mut reader = FastqReader::open(path, UmiMode::None)?;
-            let mut chunks: Vec<QualFastqChunk> = (0..wave_chunks)
-                .map(|_| QualFastqChunk::with_capacity(sub_chunk_size, false))
-                .collect();
-            let mut remaining = max_reads;
-
-            while remaining > 0 {
-                let mut filled = 0usize;
-                for slot in &mut chunks {
-                    if remaining == 0 {
-                        break;
-                    }
-                    let take = remaining.min(sub_chunk_size);
-                    if !reader.fill_chunk(slot, take)? {
-                        break;
-                    }
-                    remaining -= slot.len();
-                    filled += 1;
-                }
-                if filled == 0 {
-                    break;
-                }
-                process_se_wave(&scanner, &chunks[..filled], pool.as_ref(), &mut total_acc);
-            }
-        }
-        FastqQcInput::PairedEnd { r1, r2 } => {
-            let mut reader = PairedFastqReader::open_separate(r1, r2, UmiMode::None)?;
-            scan_paired_reader(
-                &scanner,
+            scan_se_reader(
+                scanner,
                 &mut reader,
                 wave_chunks,
                 sub_chunk_size,
                 max_reads,
-                pool.as_ref(),
+                threads,
+                &pool,
+                &mut total_acc,
+            )?;
+        }
+        FastqQcInput::PairedEnd { r1, r2 } => {
+            let mut reader = PairedFastqReader::open_separate(r1, r2, UmiMode::None)?;
+            scan_paired_reader(
+                scanner,
+                &mut reader,
+                wave_chunks,
+                sub_chunk_size,
+                max_reads,
+                threads,
+                &pool,
                 &mut total_acc,
             )?;
         }
         FastqQcInput::Interleaved(path) => {
             let mut reader = InterleavedResyncReader::open(path, UmiMode::None)?;
             scan_interleaved_resync_reader(
-                &scanner,
+                scanner,
                 &mut reader,
                 wave_chunks,
                 sub_chunk_size,
                 max_reads,
-                pool.as_ref(),
+                threads,
+                &pool,
                 &mut total_acc,
             )?;
             singletons_resynced = reader.singletons_resynced();
         }
     }
 
-    let mut report = scanner.finalize(total_acc, cfg, is_paired);
+    let mut report = pool.install(|| scanner.finalize(total_acc, cfg, is_paired));
     report.singletons_resynced = singletons_resynced;
     Ok(report)
 }
 
-fn process_se_wave(
+fn process_se_wave_into(
     scanner: &FastqQcScanner<'_>,
     chunks: &[QualFastqChunk],
-    pool: Option<&rayon::ThreadPool>,
-    total_acc: &mut FastqQcAccum,
+    threads: usize,
+    pool: &rayon::ThreadPool,
+    slot_accs: &mut [FastqQcAccum],
 ) {
-    if let Some(p) = pool {
-        let partials: Vec<FastqQcAccum> = p.install(|| {
+    if threads > 1 {
+        pool.install(|| {
             chunks
                 .par_iter()
-                .map(|chunk| {
-                    let mut local = scanner.new_accum();
+                .zip(slot_accs.par_iter_mut())
+                .for_each(|(chunk, acc)| {
                     for i in 0..chunk.len() {
-                        scanner.scan_pair_into(chunk.seq(i), chunk.qual(i), &[], &[], &mut local);
+                        scanner.scan_pair_into(chunk.seq(i), chunk.qual(i), &[], &[], acc);
                     }
-                    local
-                })
-                .collect()
+                });
         });
-        for part in partials {
-            total_acc.merge_from(part);
-        }
     } else {
+        let acc = &mut slot_accs[0];
         for chunk in chunks {
             for i in 0..chunk.len() {
-                scanner.scan_pair_into(chunk.seq(i), chunk.qual(i), &[], &[], total_acc);
+                scanner.scan_pair_into(chunk.seq(i), chunk.qual(i), &[], &[], acc);
             }
         }
     }
 }
 
-fn process_pe_wave(
+fn process_pe_wave_into(
     scanner: &FastqQcScanner<'_>,
     chunks: &[PairedQualChunk],
-    pool: Option<&rayon::ThreadPool>,
-    total_acc: &mut FastqQcAccum,
+    threads: usize,
+    pool: &rayon::ThreadPool,
+    slot_accs: &mut [FastqQcAccum],
 ) {
-    if let Some(p) = pool {
-        let partials: Vec<FastqQcAccum> = p.install(|| {
+    if threads > 1 {
+        pool.install(|| {
             chunks
                 .par_iter()
-                .map(|chunk| {
-                    let mut local = scanner.new_accum();
+                .zip(slot_accs.par_iter_mut())
+                .for_each(|(chunk, acc)| {
                     for i in 0..chunk.len() {
                         scanner.scan_pair_into(
                             chunk.r1.seq(i),
                             chunk.r1.qual(i),
                             chunk.r2.seq(i),
                             chunk.r2.qual(i),
-                            &mut local,
+                            acc,
                         );
                     }
-                    local
-                })
-                .collect()
+                });
         });
-        for part in partials {
-            total_acc.merge_from(part);
-        }
     } else {
+        let acc = &mut slot_accs[0];
         for chunk in chunks {
             for i in 0..chunk.len() {
                 scanner.scan_pair_into(
@@ -1430,113 +1433,297 @@ fn process_pe_wave(
                     chunk.r1.qual(i),
                     chunk.r2.seq(i),
                     chunk.r2.qual(i),
-                    total_acc,
+                    acc,
                 );
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn scan_se_reader(
+    scanner: &FastqQcScanner<'_>,
+    reader: &mut FastqReader,
+    wave_chunks: usize,
+    sub_chunk_size: usize,
+    max_reads: usize,
+    threads: usize,
+    pool: &rayon::ThreadPool,
+    total_acc: &mut FastqQcAccum,
+) -> Result<()> {
+    let mut slot_accs: Vec<FastqQcAccum> = (0..if threads > 1 { wave_chunks } else { 1 })
+        .map(|_| scanner.new_accum())
+        .collect();
+    let mut wave_a: Vec<QualFastqChunk> = (0..wave_chunks)
+        .map(|_| QualFastqChunk::with_capacity(sub_chunk_size, false))
+        .collect();
+    let mut wave_b: Vec<QualFastqChunk> = if threads > 1 {
+        (0..wave_chunks)
+            .map(|_| QualFastqChunk::with_capacity(sub_chunk_size, false))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut remaining = max_reads;
+
+    let fill_se = |rdr: &mut FastqReader,
+                   buf: &mut [QualFastqChunk],
+                   rem: &mut usize|
+     -> Result<usize> {
+        let mut filled = 0usize;
+        for slot in buf.iter_mut() {
+            if *rem == 0 {
+                break;
+            }
+            let take = (*rem).min(sub_chunk_size);
+            if !rdr.fill_chunk(slot, take)? {
+                break;
+            }
+            *rem -= slot.len();
+            filled += 1;
+        }
+        Ok(filled)
+    };
+
+    if threads <= 1 {
+        while remaining > 0 {
+            let filled = fill_se(reader, &mut wave_a, &mut remaining)?;
+            if filled == 0 {
+                break;
+            }
+            process_se_wave_into(scanner, &wave_a[..filled], 1, pool, &mut slot_accs);
+        }
+    } else {
+        let mut filled_a = fill_se(reader, &mut wave_a, &mut remaining)?;
+        while filled_a > 0 {
+            let mut next_res: Result<usize> = Ok(0);
+            std::thread::scope(|s| {
+                let scan_handle = s.spawn(|| {
+                    process_se_wave_into(
+                        scanner,
+                        &wave_a[..filled_a],
+                        threads,
+                        pool,
+                        &mut slot_accs[..filled_a],
+                    );
+                });
+                next_res = if remaining > 0 {
+                    fill_se(reader, &mut wave_b, &mut remaining)
+                } else {
+                    Ok(0)
+                };
+                scan_handle.join().expect("SE wave scan thread panicked");
+            });
+            filled_a = next_res?;
+            std::mem::swap(&mut wave_a, &mut wave_b);
+        }
+    }
+
+    for part in slot_accs {
+        total_acc.merge_from(part);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan_paired_reader(
     scanner: &FastqQcScanner<'_>,
     reader: &mut PairedFastqReader,
     wave_chunks: usize,
     sub_chunk_size: usize,
     max_reads: usize,
-    pool: Option<&rayon::ThreadPool>,
+    threads: usize,
+    pool: &rayon::ThreadPool,
     total_acc: &mut FastqQcAccum,
 ) -> Result<()> {
-    let mut chunks: Vec<PairedQualChunk> = (0..wave_chunks)
+    let mut slot_accs: Vec<FastqQcAccum> = (0..if threads > 1 { wave_chunks } else { 1 })
+        .map(|_| scanner.new_accum())
+        .collect();
+    let mut wave_a: Vec<PairedQualChunk> = (0..wave_chunks)
         .map(|_| PairedQualChunk::with_capacity(sub_chunk_size, false))
         .collect();
+    let mut wave_b: Vec<PairedQualChunk> = if threads > 1 {
+        (0..wave_chunks)
+            .map(|_| PairedQualChunk::with_capacity(sub_chunk_size, false))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut chunk_id = 0u64;
     let mut remaining = max_reads;
     let wave_cap = wave_chunks * sub_chunk_size;
 
-    while remaining > 0 {
-        let filled = if remaining >= wave_cap {
-            if pool.is_some() {
-                reader.fill_wave(&mut chunks, &mut chunk_id, sub_chunk_size)?
+    let fill_pe = |rdr: &mut PairedFastqReader,
+                   buf: &mut [PairedQualChunk],
+                   cid: &mut u64,
+                   rem: &mut usize,
+                   parallel_io: bool|
+     -> Result<usize> {
+        if *rem == 0 {
+            return Ok(0);
+        }
+        let filled = if *rem >= wave_cap {
+            if parallel_io {
+                rdr.fill_wave(buf, cid, sub_chunk_size)?
             } else {
                 let mut n = 0usize;
-                for slot in &mut chunks {
-                    if !reader.fill_chunk_single_thread(slot, chunk_id, sub_chunk_size)? {
+                for slot in buf.iter_mut() {
+                    if !rdr.fill_chunk_single_thread(slot, *cid, sub_chunk_size)? {
                         break;
                     }
-                    chunk_id += 1;
+                    *cid += 1;
                     n += 1;
                 }
                 n
             }
         } else {
             let mut n = 0usize;
-            let mut rem_wave = remaining;
-            for slot in &mut chunks {
+            let mut rem_wave = *rem;
+            for slot in buf.iter_mut() {
                 if rem_wave == 0 {
                     break;
                 }
                 let take = rem_wave.min(sub_chunk_size);
-                let ok = if pool.is_some() {
-                    reader.fill_chunk(slot, chunk_id, take)?
+                let ok = if parallel_io {
+                    rdr.fill_chunk(slot, *cid, take)?
                 } else {
-                    reader.fill_chunk_single_thread(slot, chunk_id, take)?
+                    rdr.fill_chunk_single_thread(slot, *cid, take)?
                 };
                 if !ok {
                     break;
                 }
-                chunk_id += 1;
+                *cid += 1;
                 rem_wave -= slot.len();
                 n += 1;
             }
             n
         };
+        let wave_pairs: usize = buf[..filled].iter().map(PairedQualChunk::len).sum();
+        *rem = rem.saturating_sub(wave_pairs);
+        Ok(filled)
+    };
 
-        if filled == 0 {
-            break;
+    if threads <= 1 {
+        while remaining > 0 {
+            let filled = fill_pe(reader, &mut wave_a, &mut chunk_id, &mut remaining, false)?;
+            if filled == 0 {
+                break;
+            }
+            process_pe_wave_into(scanner, &wave_a[..filled], 1, pool, &mut slot_accs);
         }
-        let wave_pairs: usize = chunks[..filled].iter().map(PairedQualChunk::len).sum();
-        remaining = remaining.saturating_sub(wave_pairs);
-        process_pe_wave(scanner, &chunks[..filled], pool, total_acc);
+    } else {
+        let mut filled_a = fill_pe(reader, &mut wave_a, &mut chunk_id, &mut remaining, true)?;
+        while filled_a > 0 {
+            let mut next_res: Result<usize> = Ok(0);
+            std::thread::scope(|s| {
+                let scan_handle = s.spawn(|| {
+                    process_pe_wave_into(
+                        scanner,
+                        &wave_a[..filled_a],
+                        threads,
+                        pool,
+                        &mut slot_accs[..filled_a],
+                    );
+                });
+                next_res = fill_pe(reader, &mut wave_b, &mut chunk_id, &mut remaining, true);
+                scan_handle.join().expect("PE wave scan thread panicked");
+            });
+            filled_a = next_res?;
+            std::mem::swap(&mut wave_a, &mut wave_b);
+        }
     }
 
+    for part in slot_accs {
+        total_acc.merge_from(part);
+    }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_interleaved_resync_reader(
     scanner: &FastqQcScanner<'_>,
     reader: &mut InterleavedResyncReader,
     wave_chunks: usize,
     sub_chunk_size: usize,
     max_reads: usize,
-    pool: Option<&rayon::ThreadPool>,
+    threads: usize,
+    pool: &rayon::ThreadPool,
     total_acc: &mut FastqQcAccum,
 ) -> Result<()> {
-    let mut chunks: Vec<PairedQualChunk> = (0..wave_chunks)
+    let mut slot_accs: Vec<FastqQcAccum> = (0..if threads > 1 { wave_chunks } else { 1 })
+        .map(|_| scanner.new_accum())
+        .collect();
+    let mut wave_a: Vec<PairedQualChunk> = (0..wave_chunks)
         .map(|_| PairedQualChunk::with_capacity(sub_chunk_size, false))
         .collect();
+    let mut wave_b: Vec<PairedQualChunk> = if threads > 1 {
+        (0..wave_chunks)
+            .map(|_| PairedQualChunk::with_capacity(sub_chunk_size, false))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut chunk_id = 0u64;
     let mut remaining = max_reads;
 
-    while remaining > 0 {
+    let fill_il = |rdr: &mut InterleavedResyncReader,
+                   buf: &mut [PairedQualChunk],
+                   cid: &mut u64,
+                   rem: &mut usize|
+     -> Result<usize> {
         let mut filled = 0usize;
-        for slot in &mut chunks {
-            if remaining == 0 {
+        for slot in buf.iter_mut() {
+            if *rem == 0 {
                 break;
             }
-            let take = remaining.min(sub_chunk_size);
-            if !reader.fill_chunk(slot, chunk_id, take)? {
+            let take = (*rem).min(sub_chunk_size);
+            if !rdr.fill_chunk(slot, *cid, take)? {
                 break;
             }
-            chunk_id += 1;
-            remaining = remaining.saturating_sub(slot.len());
+            *cid += 1;
+            *rem = rem.saturating_sub(slot.len());
             filled += 1;
         }
-        if filled == 0 {
-            break;
+        Ok(filled)
+    };
+
+    if threads <= 1 {
+        while remaining > 0 {
+            let filled = fill_il(reader, &mut wave_a, &mut chunk_id, &mut remaining)?;
+            if filled == 0 {
+                break;
+            }
+            process_pe_wave_into(scanner, &wave_a[..filled], 1, pool, &mut slot_accs);
         }
-        process_pe_wave(scanner, &chunks[..filled], pool, total_acc);
+    } else {
+        let mut filled_a = fill_il(reader, &mut wave_a, &mut chunk_id, &mut remaining)?;
+        while filled_a > 0 {
+            let mut next_res: Result<usize> = Ok(0);
+            std::thread::scope(|s| {
+                let scan_handle = s.spawn(|| {
+                    process_pe_wave_into(
+                        scanner,
+                        &wave_a[..filled_a],
+                        threads,
+                        pool,
+                        &mut slot_accs[..filled_a],
+                    );
+                });
+                next_res = if remaining > 0 {
+                    fill_il(reader, &mut wave_b, &mut chunk_id, &mut remaining)
+                } else {
+                    Ok(0)
+                };
+                scan_handle.join().expect("interleaved wave scan thread panicked");
+            });
+            filled_a = next_res?;
+            std::mem::swap(&mut wave_a, &mut wave_b);
+        }
     }
 
+    for part in slot_accs {
+        total_acc.merge_from(part);
+    }
     Ok(())
 }
 
@@ -2578,7 +2765,7 @@ mod tests {
         // Construct a smaller 180-SNP external panel (mimicking legacy 180-SNP `.gann` DBs)
         // alongside a custom external microbial index.
         let builtin = builtin_depmap_panel();
-        assert_eq!(builtin.num_snps(), 4000);
+        assert_eq!(builtin.num_snps(), 8000);
         let snps: Vec<FpSnpMeta> = (0..180)
             .map(|i| {
                 let (c, p) = builtin.snp_chrom_pos(i);

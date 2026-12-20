@@ -1045,7 +1045,7 @@ pub fn summarize_microbial(
                 MicrobialCategory::Virus => {
                     let is_immort = is_immortalization_vector_taxon(&t.name);
                     let st = if (reads >= 10 && uk >= 10 && rpm >= 0.5)
-                        || (rpm >= 5.0 && uk >= 10)
+                        || (reads >= 5 && rpm >= 5.0 && uk >= 10)
                     {
                         if is_immort {
                             immort_vec_hits.push((t.name.clone(), reads, rpm));
@@ -1209,6 +1209,32 @@ pub fn summarize_microbial(
     };
 
     let myco_rpm = 1e6 * (myco_reads as f64) / denom;
+    let shared_myco_reads = accum.shared_reads[MicrobialCategory::Mycoplasma.lca_bucket()];
+    let shared_myco_uk = accum.shared_unique_kmers[MicrobialCategory::Mycoplasma.lca_bucket()].len();
+    if shared_myco_uk >= 150 && myco_rpm >= 100.0 {
+        has_broad_myco_contam = true;
+        if best_myco_sp.is_none() {
+            best_myco_sp = Some((
+                "Mycoplasma_spp_conserved".to_owned(),
+                shared_myco_reads,
+                shared_myco_uk,
+            ));
+        }
+        all_detected.push(MicrobialTaxonSummary {
+            name: "Mycoplasma_spp_conserved".to_owned(),
+            role: "Contaminant",
+            category: MicrobialCategory::Mycoplasma.as_str(),
+            accession: "LCA_SHARED".to_owned(),
+            reads: shared_myco_reads,
+            unique_reads: shared_myco_reads,
+            rpm: 1e6 * (shared_myco_reads as f64) / denom,
+            unique_kmers: shared_myco_uk,
+            indexed_kmers: 0,
+            breadth_pct: 0.0,
+            status: "Contaminated",
+        });
+        all_detected.sort_unstable_by(|a, b| b.reads.cmp(&a.reads).then_with(|| a.name.cmp(&b.name)));
+    }
     let mycoplasma_status = if myco_rpm >= 100.0 && myco_uk >= 100 && has_broad_myco_contam {
         "Contaminated"
     } else if myco_rpm >= 10.0 && myco_uk >= 25 && has_broad_myco_trace {
@@ -1784,5 +1810,67 @@ mod tests {
         assert!(rep_both
             .immortalization_vector_hits_summary
             .contains("Ad5(180,180.0RPM)"));
+    }
+
+    #[test]
+    fn test_p0_viral_min_reads_floor_and_shared_mycoplasma_conserved() {
+        // 1. Viral `reads >= 5` floor on the high-RPM branch: 4 reads at high RPM stays Trace,
+        //    while 5 reads with >= 10 unique k-mers at >= 5 RPM is Detected.
+        let v_panel = MicrobialPanelView {
+            k: 25,
+            stride_shift: 5,
+            taxa: vec![MicrobialTaxonInfo {
+                name: "EBV".to_owned(),
+                accession: "NC_007605.1".to_owned(),
+                category: MicrobialCategory::Virus,
+                indexed_kmers: 5_000,
+            }],
+            kmers: &[],
+        };
+        let v_screen = MicrobialScreenIndex::new(Some(v_panel), |_, _| None);
+
+        let mut acc4 = MicrobialAccum::new(1);
+        acc4.taxon_reads[0] = 4;
+        for k in 0..15u32 {
+            acc4.taxon_unique_kmers[0].insert(k);
+        }
+        // 4 reads / 100k pairs = 40 RPM (>= 5.0), uk=15 (>= 10), but reads=4 < 5 -> Trace!
+        let rep4 = summarize_microbial(&v_screen, &acc4, 100_000, SpikeInSpecies::None, 500);
+        assert_eq!(rep4.viral_hits_summary, "None");
+        assert_eq!(rep4.all_detected[0].status, "Trace");
+
+        let mut acc5 = acc4;
+        acc5.taxon_reads[0] = 5;
+        let rep5 = summarize_microbial(&v_screen, &acc5, 100_000, SpikeInSpecies::None, 500);
+        assert!(rep5.viral_hits_summary.contains("EBV(5,50.0RPM)"));
+        assert_eq!(rep5.all_detected[0].status, "Detected");
+
+        // 2. Shared LCA Mycoplasma conserved k-mers (>= 150 unique k-mers & >= 100 RPM)
+        //    must trigger Contaminated + emit Mycoplasma_spp_conserved even with 0 taxon-specific hits.
+        let m_panel = MicrobialPanelView {
+            k: 25,
+            stride_shift: 5,
+            taxa: vec![MicrobialTaxonInfo {
+                name: "Mycoplasma_hyorhinis".to_owned(),
+                accession: "NC_014448".to_owned(),
+                category: MicrobialCategory::Mycoplasma,
+                indexed_kmers: 10_000,
+            }],
+            kmers: &[],
+        };
+        let m_screen = MicrobialScreenIndex::new(Some(m_panel), |_, _| None);
+        let mut acc_lca = MicrobialAccum::new(1);
+        let bucket = MicrobialCategory::Mycoplasma.lca_bucket();
+        acc_lca.shared_reads[bucket] = 250; // 250 / 1M = 250 RPM >= 100
+        for k in 0..160u32 {
+            acc_lca.shared_unique_kmers[bucket].insert(k);
+        }
+        let rep_lca = summarize_microbial(&m_screen, &acc_lca, 1_000_000, SpikeInSpecies::None, 500);
+        assert_eq!(rep_lca.mycoplasma_status, "Contaminated");
+        assert_eq!(rep_lca.top_mycoplasma_species, "Mycoplasma_spp_conserved");
+        assert!(rep_lca
+            .all_detected
+            .iter()
+            .any(|r| r.name == "Mycoplasma_spp_conserved" && r.status == "Contaminated"));
     }
 }

@@ -2,6 +2,28 @@
 
 All notable changes to `genomics-rs` (`genomics-core`, `genomics-qc`, `genomics-anno`, and `genomics-qc-cli`) are documented in this file.
 
+## [0.4.0] - 2026-12-20
+
+### Added & Upgraded (`genomics-qc`, `genomics-qc-cli`, `genomics-core`)
+- **Expanded built-in GRCh38 fingerprinting panel (`4,000 → 8,000` SNPs × `1,067 → 1,069` cell lines):**
+  - Preserves slots `0..4000` verbatim and appends `+4,000` GRCh38 `k = 25`-unique Affy6 transitions (`+2,900` ENCODE V3 cCRE / Meuleman 733-biosample DHS open-chromatin/enhancer SNPs + `+1,100` GENCODE v50 protein-coding exon/3'-UTR SNPs + `63` new spliced exon-junction probe pairs → `16,250` total SNP probes covering `7,998/8,000` SNPs + `127` spliced junction pairs + `3,600` sex/auto probes), cross-validated to `0` opposite homozygotes across `K-562`, `HCT 116`, `A-673`, and `NCI-H2228`.
+  - Adds canonical human iPSC lines **`WTC11`** (`CVCL_Y803`) and **`GM23338` / `PGP1`** (`CVCL_F182`) with zero pairwise collisions across all `1,069` lines (`builtin_depmap_grch38.fpdb.gz` `1.78 MiB`, `builtin_kmer_qc_probes.bin.gz` `102 KiB`, total `genomics-qc` crate `4.3 MiB`).
+- **2-line mixture solver acceleration & HWE-marginalized specificity (`fingerprint.rs`):**
+  - Precomputes coarse `[ll_db0, ll_db1, ll_db2, ll_missing]` lookup tables per `(coarse_alpha, site)`, refines only top-24 distinct-donor candidates on the fine grid, hoists single-line `ll_s`, scales the pure-line early-exit bypass with covered homozygous sites, and evaluates symmetric 3-genotype HWE-marginalized nulls (`H0_unlisted_A` and `H0_unlisted_B`) in Gate (b) — eliminating the 8k-SNP CPU cliff while maintaining `0/30` false positives on unlisted multi-donor and 1-listed+unlisted negative controls.
+- **Lossless grey-zone `.fp_sites.tsv.gz` emission & rescore parity (`fingerprint.rs`):**
+  - Emits `GT = "."` with `:.6` VAF for grey-zone sites (`VAF ∈ (0.10, 0.20) ∪ (0.80, 0.85)`) so hard-call readers keep skipping `"."` while `read_fp_sites_all_dp_tsv_gz` and `--fp-sites` offline re-scoring achieve 100% lossless parity with live FASTQ scanning.
+- **Reference-free contamination & statistical math hardening (`fingerprint.rs`, `stats.rs`):**
+  - Folded-MAF symmetrized Stage 1 priors, severe `HOM_BAND` depletion Stage 2 trigger (`all_sites >= 20 && n_tested < 10`), continuous Stage 1→2 blend, smooth `rho_hm`/`rho_hh` interpolation from `RHO_PURE`, per-site DP cap `<= 300`, `min_dp = 6` shallow fallback when `< 30` sites reach `min_dp`, unified `Contam_Status` (`Insufficient` at `< 15`, `Clean`, `Low_Trace`, `Contaminated`), $O(1)$ `stats::binomial_cdf` via `regularized_beta`, and `u32::MAX`-safe `stats::ln_choose`.
+- **Fast streaming cohort kinship, donor clustering & low-depth hardening (`cohort.rs`, `fingerprint.rs`):**
+  - 4-bitvector packed popcnt $O(N^2)$ high-depth kinship, streamed `.cohort_kinship.tsv`, Union-Find `<out>.cohort_clusters.tsv`, and `--expected-donors` / `--ref-bank` CLI support.
+  - Routes to low-depth Beta-Binomial LLR (`evaluate_low_depth_kinship_with_mafs` with panel MAFs, assay-aware `het_dropout`, DP cap `<= 50`, and 1% outlier floor at `dp >= 8`) only on `Insufficient_Overlap` or `median_shared_dp < 5`, never overwriting a non-`Insufficient_Overlap` high-depth call.
+- **Scanner throughput & CLI automation (`fastq_qc.rs`, `microbial.rs`, `fastq.rs`, `genomics-qc-cli`):**
+  - Persistent 8-slot `FastqQcAccum`, double-buffered chunk I/O, and dynamic `128 KiB` Bloom filter sizing (`5–13%` faster than `v0.3.3` on Apple Silicon across all 7 K-562 modalities despite doubling to 8,000 SNPs, with `-t 1 == -t 4 == -t 8 == stdin-gzip` SHA-256 bit-identity).
+  - Global Rayon thread pool wired cleanly to `-t/--threads` (including `scanner.finalize(...)`).
+  - New CLI flags: `--batch <manifest.tsv>` (scanner initialized once), `--json` (with nested panel provenance), `--expect-line`, `--expect-sex`, `--fail-on-hold` (exit code `2` on `HOLD`), `--expected-donors`, and `--ref-bank`.
+  - Viral `reads >= 5` high-RPM floor, LCA conserved `Mycoplasma_spp_conserved` escalation (`shared_unique_kmers >= 150 && myco_rpm >= 100.0`), RNA sex calibration (`male_y_strong >= 8`, mixed-sex XIST-silenced `Ambiguous_XX_XY`), multi-lane FASTA lane 2+ fix, comma-in-existing-filename guard in `split_lane_paths`, `NaN` MAF/VAF sanitization, and stderr notice when `-d` external FP panel has `< 8,000` SNPs.
+- **Tests:** Added unit and CLI integration tests across all 4 crates (`88/88` release tests passing, `0` clippy/MSRV/rustdoc warnings).
+
 ## [0.3.3] - 2026-12-20
 
 ### Fixed (`genomics-qc`)

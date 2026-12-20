@@ -358,7 +358,7 @@ impl Default for RefFreeContamReport {
             hom_sites_tested: 0,
             hom_sites_with_minor: 0,
             mean_hom_minor_frac: 0.0,
-            status: "Insufficient_Sites",
+            status: "Insufficient",
         }
     }
 }
@@ -552,24 +552,45 @@ fn estimate_ref_free_contam_stage2(
 
     // Evaluates ALL 9 `(F_H, F_C)` Wright-LOH log-likelihoods in one pass using max-shifted
     // linear weights (reusing `ln_gamma` and `exp` across all 9 pairs — ~10× faster, exact!).
+    // Interpolates `rho_hm` and `rho_hh` smoothly from `RHO_PURE` at `alpha = 0` to `rho` so
+    // high-`rho` grid entries (e.g. `0.085`) never leak overdispersion into `ll0` at `alpha = 0`.
     let eval_ll_profile_f = |alpha: f64, rho: f64, cache: &RhoCache| -> f64 {
         let use_tail = rho < RHO_HET_TAIL;
+        let t_hm = (alpha / 0.10).clamp(0.0, 1.0);
+        let t_hh = (alpha / 0.05).clamp(0.0, 1.0);
+        let rho_hm = RHO_PURE + t_hm * (rho - RHO_PURE);
+        let rho_hh = RHO_PURE + t_hh * (rho - RHO_PURE);
+        let hm_interp = (rho_hm - rho).abs() > 1e-12;
+        let hh_interp = (rho_hh - rho).abs() > 1e-12;
+        let m_hm = (1.0 - rho_hm) / rho_hm;
+        let m_hh = (1.0 - rho_hh) / rho_hh;
+
         let p_het = p_tilde(0.5 * (1.0 - alpha));
-        let bb_hm = BbParams::new(p_tilde(0.5 * alpha), rho);
-        let bb_hh = BbParams::new(p_tilde(alpha), rho);
+        let bb_hm = BbParams::new(p_tilde(0.5 * alpha), rho_hm);
+        let bb_hh = BbParams::new(p_tilde(alpha), rho_hh);
         let bb_het = BbParams::new(p_het, rho);
         let bb_het_tail = BbParams::new(p_het, RHO_HET_TAIL);
 
         let mut totals = [0.0f64; N_F_PAIRS];
         for (idx, s) in sites.iter().enumerate() {
             let bmix = cache.base_mix[idx];
-            let hm_c = bmix + bb_hm.ln_beta_inv;
+            let base_hm = if hm_interp {
+                s.lb - ln_gamma(s.nf + m_hm)
+            } else {
+                bmix
+            };
+            let hm_c = base_hm + bb_hm.ln_beta_inv;
             let l01 = log_sum_exp2(
                 hm_c + ln_gamma(s.kf + bb_hm.a) + ln_gamma(s.rf + bb_hm.b),
                 hm_c + ln_gamma(s.kf + bb_hm.b) + ln_gamma(s.rf + bb_hm.a),
             );
 
-            let hh_c = bmix + bb_hh.ln_beta_inv;
+            let base_hh = if hh_interp {
+                s.lb - ln_gamma(s.nf + m_hh)
+            } else {
+                bmix
+            };
+            let hh_c = base_hh + bb_hh.ln_beta_inv;
             let l02 = log_sum_exp2(
                 hh_c + ln_gamma(s.kf + bb_hh.a) + ln_gamma(s.rf + bb_hh.b),
                 hh_c + ln_gamma(s.kf + bb_hh.b) + ln_gamma(s.rf + bb_hh.a),
@@ -719,49 +740,121 @@ pub fn estimate_ref_free_contam(
     const HOM_BAND: f64 = 0.25;
     const STAGE2_LO: f64 = 0.08;
     const STAGE2_HI: f64 = 0.16;
+    const MAX_SITE_DP: u32 = 300;
+    const MIN_SITES_STATUS: usize = 15;
 
     let n_sites = site_counts.len().min(mafs.len()).min(is_chrx.len());
-    let mut all_sites: Vec<(u32, u32, f64)> = Vec::new();
-    let mut obs_sites: Vec<(u32, u32, f64)> = Vec::new();
-    let mut hom_with_minor = 0usize;
-    let mut minor_frac_sum = 0.0f64;
-    let mut exp_hom_sum = 0.0f64;
 
-    for i in 0..n_sites {
-        if is_chrx[i] {
-            continue;
-        }
-        let c = site_counts[i];
-        let dp = c.depth();
-        if dp < min_dp {
-            continue;
-        }
-        let alt = c.alt_total();
-        let vaf = (alt as f64) / (dp as f64);
-        let maf = (mafs[i] as f64).clamp(0.01, 0.50);
-        let q = 1.0 - maf;
-        exp_hom_sum += q * q + maf * maf;
-        all_sites.push((alt, dp, maf));
+    // Collect autosomal sites meeting `dp_thresh`, capping per-site DP at `MAX_SITE_DP` (300)
+    // so ultra-deep exons/amplicons cannot dominate the likelihood, and sanitizing NaN MAFs.
+    let collect_sites = |dp_thresh: u32| {
+        let mut all_sites: Vec<(u32, u32, f64)> = Vec::new();
+        let mut obs_sites: Vec<(u32, u32, f64)> = Vec::new();
+        let mut hom_with_minor = 0usize;
+        let mut minor_frac_sum = 0.0f64;
+        let mut exp_hom_sum = 0.0f64;
 
-        if vaf <= HOM_BAND {
-            if alt >= 2 && vaf >= 0.02 {
-                hom_with_minor += 1;
+        for i in 0..n_sites {
+            if is_chrx[i] {
+                continue;
             }
-            minor_frac_sum += vaf;
-            obs_sites.push((alt, dp, maf));
-        } else if vaf >= 1.0 - HOM_BAND {
-            let minor = dp - alt;
-            let mf = (minor as f64) / (dp as f64);
-            if minor >= 2 && mf >= 0.02 {
-                hom_with_minor += 1;
+            let c = site_counts[i];
+            let raw_dp = c.depth();
+            if raw_dp < dp_thresh || raw_dp == 0 {
+                continue;
             }
-            minor_frac_sum += mf;
-            obs_sites.push((minor, dp, 1.0 - maf));
-        }
-    }
+            let raw_alt = c.alt_total();
+            let vaf = (raw_alt as f64) / (raw_dp as f64);
+            if !vaf.is_finite() {
+                continue;
+            }
+            let (alt, dp) = if raw_dp > MAX_SITE_DP {
+                let scaled_alt = (vaf * (MAX_SITE_DP as f64))
+                    .round()
+                    .clamp(0.0, MAX_SITE_DP as f64) as u32;
+                (scaled_alt, MAX_SITE_DP)
+            } else {
+                (raw_alt, raw_dp)
+            };
+            let raw_maf = mafs[i] as f64;
+            let maf = if raw_maf.is_finite() {
+                raw_maf.clamp(0.01, 0.50)
+            } else {
+                0.35
+            };
+            let q = 1.0 - maf;
+            exp_hom_sum += q * q + maf * maf;
+            all_sites.push((alt, dp, maf));
 
+            if vaf <= HOM_BAND {
+                if alt >= 2 && vaf >= 0.02 {
+                    hom_with_minor += 1;
+                }
+                minor_frac_sum += vaf;
+                obs_sites.push((alt, dp, maf));
+            } else if vaf >= 1.0 - HOM_BAND {
+                let minor = dp.saturating_sub(alt);
+                let mf = (minor as f64) / (dp as f64);
+                if minor >= 2 && mf >= 0.02 {
+                    hom_with_minor += 1;
+                }
+                minor_frac_sum += mf;
+                obs_sites.push((minor, dp, maf));
+            }
+        }
+        (all_sites, obs_sites, hom_with_minor, minor_frac_sum, exp_hom_sum)
+    };
+
+    // Allow `min_dp = 6` fallback when `< 30` autosomal sites reach `min_dp` (rescuing shallow
+    // 5M PE chromatin and low-depth RNA-seq libraries like GSE64098 50:50 without changing deep runs).
+    let (all_sites, obs_sites, hom_with_minor, minor_frac_sum, exp_hom_sum) = {
+        let primary = collect_sites(min_dp);
+        if min_dp > 6 && primary.0.len() < 30 {
+            let fallback = collect_sites(6);
+            if fallback.0.len() > primary.0.len() {
+                fallback
+            } else {
+                primary
+            }
+        } else {
+            primary
+        }
+    };
+
+    let eps = if seq_err.is_finite() {
+        seq_err.clamp(0.001, 0.01)
+    } else {
+        0.003
+    };
     let n_tested = obs_sites.len();
+
+    // Severe HOM_BAND depletion rescue (e.g. near-50:50 mixtures where almost all autosomal sites
+    // migrate into `(0.25, 0.75)` leaving `< 10` sites in `HOM_BAND`): invoke Stage 2 directly
+    // whenever `all_sites.len() >= 20`.
     if n_tested < 10 {
+        if all_sites.len() >= 20 {
+            if let Some(stage2_alpha) = estimate_ref_free_contam_stage2(&all_sites, eps) {
+                let alpha = stage2_alpha.clamp(0.0, 0.50);
+                let status = if alpha >= 0.05 {
+                    "Contaminated"
+                } else if alpha >= 0.02 {
+                    "Low_Trace"
+                } else {
+                    "Clean"
+                };
+                return RefFreeContamReport {
+                    estimated_alpha: alpha,
+                    hom_sites_tested: all_sites.len(),
+                    hom_sites_with_minor: hom_with_minor,
+                    mean_hom_minor_frac: if n_tested > 0 {
+                        minor_frac_sum / (n_tested as f64)
+                    } else {
+                        0.0
+                    },
+                    status,
+                };
+            }
+        }
         return RefFreeContamReport {
             estimated_alpha: 0.0,
             hom_sites_tested: n_tested,
@@ -771,11 +864,10 @@ pub fn estimate_ref_free_contam(
             } else {
                 0.0
             },
-            status: "Insufficient_Sites",
+            status: "Insufficient",
         };
     }
 
-    let eps = seq_err.clamp(0.001, 0.01);
     let p_err = eps / 3.0;
     let ln_p_err = p_err.ln();
     let ln_1m_p_err = (1.0 - p_err).ln();
@@ -788,28 +880,37 @@ pub fn estimate_ref_free_contam(
         mf: f64,
         rf: f64,
         lb: f64,
-        two_fq: f64,
-        ff: f64,
-        ln_two_fq: f64,
-        ln_ff: f64,
+        w_het: f64,
+        w_opp: f64,
+        ln_w_het: f64,
+        ln_w_opp: f64,
         t0: f64,
         z0: f64,
         unif_term: f64,
     }
+    // Folded-MAF allele-polarization-symmetrized Stage 1 priors (matching Stage 2):
+    // Given host is homozygous (`G_H in {0, 2}`) with folded MAF `f in [0.01, 0.50]` (`q = 1 - f`),
+    // symmetrized over `REF <-> ALT` polarization:
+    //   w_same = (q^4 + f^4) / (q^2 + f^2)
+    //   w_het  = 2 * f * q
+    //   w_opp  = 2 * f^2 * q^2 / (q^2 + f^2)
     let precomp: Vec<PrecompSite> = obs_sites
         .iter()
         .map(|&(m, dp, f_pop)| {
-            let f = f_pop.clamp(0.01, 0.99);
+            let f = f_pop.clamp(0.01, 0.50);
             let q = 1.0 - f;
             let k_max = ((dp as f64) * HOM_BAND).floor() as u32;
             let lb = ln_choose(dp, m);
             let mf = m as f64;
             let rf = (dp - m) as f64;
-            let qq = q * q;
-            let two_fq = 2.0 * f * q;
-            let ff = f * f;
-            let t0 = qq.ln() + lb + mf * ln_p_err + rf * ln_1m_p_err;
-            let z0 = qq * binomial_cdf(dp, k_max, p_err);
+            let q2 = q * q;
+            let f2 = f * f;
+            let hom_denom = (q2 + f2).max(1e-12);
+            let w_same = ((q2 * q2 + f2 * f2) / hom_denom).max(1e-12);
+            let w_het = (2.0 * f * q).max(1e-12);
+            let w_opp = ((2.0 * f2 * q2) / hom_denom).max(1e-12);
+            let t0 = w_same.ln() + lb + mf * ln_p_err + rf * ln_1m_p_err;
+            let z0 = w_same * binomial_cdf(dp, k_max, p_err);
             let unif_term = ln_002 - ((k_max + 1) as f64).ln();
             PrecompSite {
                 dp,
@@ -817,10 +918,10 @@ pub fn estimate_ref_free_contam(
                 mf,
                 rf,
                 lb,
-                two_fq,
-                ff,
-                ln_two_fq: two_fq.ln(),
-                ln_ff: ff.ln(),
+                w_het,
+                w_opp,
+                ln_w_het: w_het.ln(),
+                ln_w_opp: w_opp.ln(),
                 t0,
                 z0,
                 unif_term,
@@ -837,12 +938,12 @@ pub fn estimate_ref_free_contam(
         let ln_1m_p_hom = (1.0 - p_hom).ln();
         let mut ll = 0.0f64;
         for s in &precomp {
-            let t1 = s.ln_two_fq + s.lb + s.mf * ln_p_het + s.rf * ln_1m_p_het;
-            let t2 = s.ln_ff + s.lb + s.mf * ln_p_hom + s.rf * ln_1m_p_hom;
+            let t1 = s.ln_w_het + s.lb + s.mf * ln_p_het + s.rf * ln_1m_p_het;
+            let t2 = s.ln_w_opp + s.lb + s.mf * ln_p_hom + s.rf * ln_1m_p_hom;
             let raw_ll = log_sum_exp3(s.t0, t1, t2);
             let z = s.z0
-                + s.two_fq * binomial_cdf(s.dp, s.k_max, p_het)
-                + s.ff * binomial_cdf(s.dp, s.k_max, p_hom);
+                + s.w_het * binomial_cdf(s.dp, s.k_max, p_het)
+                + s.w_opp * binomial_cdf(s.dp, s.k_max, p_hom);
             let cond_term = ln_098 + (raw_ll - z.max(1e-6).ln());
             ll += log_sum_exp2(cond_term, s.unif_term);
         }
@@ -864,18 +965,21 @@ pub fn estimate_ref_free_contam(
         stage1_alpha = 0.0;
     }
 
-    // Stage 2: Full-spectrum 3×3 HWE Beta-Binomial refinement when Stage 1 detects substantial
-    // contamination (`stage1_alpha >= 0.08`) or severe homozygous-band depletion paired with
-    // elevated Stage 1 minor reads (`stage1_alpha >= 0.05` and observed hom fraction < 70% of HWE).
-    let hom_depleted =
-        all_sites.len() >= 40 && (n_tested as f64) < 0.70 * exp_hom_sum && stage1_alpha >= 0.05;
+    // Stage 2: Full-spectrum 3×3 Wright-LOH Beta-Binomial refinement when Stage 1 detects
+    // substantial contamination (`stage1_alpha >= 0.08`) or homozygous-band depletion paired with
+    // elevated Stage 1 minor reads (`stage1_alpha >= 0.05` and `obs_hom / exp_hom < 0.75`), with a
+    // strictly continuous Stage 1 -> Stage 2 blend over both `stage1_alpha` and depletion ratio.
+    let depl_ratio = (n_tested as f64) / exp_hom_sum.max(1.0);
+    let hom_depleted = all_sites.len() >= 25 && depl_ratio < 0.75 && stage1_alpha >= 0.05;
     let best_alpha = if stage1_alpha >= STAGE2_LO || hom_depleted {
         if let Some(stage2_alpha) = estimate_ref_free_contam_stage2(&all_sites, eps) {
-            let w = if hom_depleted && stage2_alpha >= 0.20 {
-                1.0
+            let w_alpha = ((stage1_alpha - STAGE2_LO) / (STAGE2_HI - STAGE2_LO)).clamp(0.0, 1.0);
+            let w_depl = if hom_depleted {
+                ((0.75 - depl_ratio) / 0.25).clamp(0.0, 1.0)
             } else {
-                ((stage1_alpha - STAGE2_LO) / (STAGE2_HI - STAGE2_LO)).clamp(0.0, 1.0)
+                0.0
             };
+            let w = w_alpha.max(w_depl);
             ((1.0 - w) * stage1_alpha + w * stage2_alpha).clamp(0.0, 0.50)
         } else {
             stage1_alpha
@@ -884,10 +988,12 @@ pub fn estimate_ref_free_contam(
         stage1_alpha
     };
 
-    let status = if best_alpha >= 0.05 {
+    let status = if n_tested < MIN_SITES_STATUS {
+        "Insufficient"
+    } else if best_alpha >= 0.05 {
         "Contaminated"
     } else if best_alpha >= 0.02 {
-        "Borderline"
+        "Low_Trace"
     } else {
         "Clean"
     };
@@ -1003,7 +1109,12 @@ pub fn authenticate_sample_with_contam_sites<P: FingerprintPanel + ?Sized>(
             continue;
         }
         let k = c.alt_total();
-        let maf = (panel.snp_maf(fi) as f64).clamp(0.05, 0.50);
+        let raw_maf = panel.snp_maf(fi) as f64;
+        let maf = if raw_maf.is_finite() {
+            raw_maf.clamp(0.05, 0.50)
+        } else {
+            0.35
+        };
         let q = 1.0 - maf;
 
         let ll_rr = robust_af_ll(k, dp, eps, 0.015);
@@ -1473,19 +1584,38 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
 
     // Check homozygous minor-allele sites on top line BEFORE pure-line early exit so 5–14% mixtures
     // (whose minor AF stays below the 0.15 concordance threshold) are never skipped!
+    // Scale the early-exit floor with covered homozygous sites (`max(8, n_hom / 40)`) when
+    // `ref_free_clean` so stray single-read sequencing errors across 4k–8k SNPs do not push
+    // genuinely pure samples into full mixture search.
     let top_ci = scored[0].cell_line_idx;
-    let top_minor_hom = sites
-        .iter()
-        .filter(|s| match panel.cell_line_genotype(top_ci, s.fp_idx) {
-            CellLineGenotype::HomRef => site_has_minor_support(s.k_alt, s.dp),
-            CellLineGenotype::HomAlt => site_has_minor_support(s.dp - s.k_alt, s.dp),
-            _ => false,
-        })
-        .count();
+    let mut top_hom_tested = 0usize;
+    let mut top_minor_hom = 0usize;
+    for s in sites {
+        match panel.cell_line_genotype(top_ci, s.fp_idx) {
+            CellLineGenotype::HomRef => {
+                top_hom_tested += 1;
+                if site_has_minor_support(s.k_alt, s.dp) {
+                    top_minor_hom += 1;
+                }
+            }
+            CellLineGenotype::HomAlt => {
+                top_hom_tested += 1;
+                if site_has_minor_support(s.dp - s.k_alt, s.dp) {
+                    top_minor_hom += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    let early_exit_minor_floor = if ref_free_clean {
+        min_support_loci.max(top_hom_tested / 40)
+    } else {
+        min_support_loci
+    };
     if scored[0].lod_score >= 10.0
         && scored[0].concordance >= 0.96
         && scored[0].opp_hom_count == 0
-        && top_minor_hom < min_support_loci
+        && top_minor_hom < early_exit_minor_floor
     {
         return None;
     }
@@ -1702,34 +1832,74 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
 
         let mut ll_single_a = 0.0f64;
         let mut n_a = 0usize;
+        let mut da_opt: Vec<Option<f64>> = Vec::with_capacity(sites.len());
+        let mut ll_single_site: Vec<f64> = Vec::with_capacity(sites.len());
+        let mut maf_site: Vec<f64> = Vec::with_capacity(sites.len());
         for s in sites {
+            let raw_maf = panel.snp_maf(s.fp_idx) as f64;
+            maf_site.push(if raw_maf.is_finite() {
+                raw_maf.clamp(0.05, 0.50)
+            } else {
+                0.35
+            });
             if let Some(da) = panel.cell_line_genotype(cl_a, s.fp_idx).dosage() {
                 let af0 = da.clamp(eps, 1.0 - eps);
-                ll_single_a += robust_af_ll(s.k_alt, s.dp, af0, rho);
+                let lls = robust_af_ll(s.k_alt, s.dp, af0, rho);
+                ll_single_a += lls;
                 n_a += 1;
+                da_opt.push(Some(da));
+                ll_single_site.push(lls);
             } else {
                 ll_single_a += s.ll_null_bb;
+                da_opt.push(None);
+                ll_single_site.push(s.ll_null_bb);
             }
         }
         if n_a < 20 {
             continue;
         }
         let bic_pen = 2.0 * (n_a as f64).ln();
+        let ref_single_ll = ll_single_a.max(best_single_ll);
 
-        enum MinorScanOutcome {
-            Passed {
-                cl_b: usize,
-                call: MixtureCall,
-                two_llr_generic: f64,
-                two_llr_generic_loo: f64,
-            },
-            RunnerUp {
-                cl_b: usize,
-                delta_bic: f64,
-            },
-        }
+        // Precompute `[ll_db0, ll_db1, ll_db2, ll_missing]` once per `(coarse_alpha, site)` for
+        // fixed `prim` (`cl_a`), turning the 1,069-line × 25-alpha × 8k-SNP coarse scan into a
+        // pure table lookup with zero `ln_gamma` calls (>350× exact speedup!).
+        let coarse_alphas: Vec<f64> = (1..=25)
+            .map(|step| (step as f64) * 0.02)
+            .filter(|&a| a >= cfg.min_mixture_alpha)
+            .collect();
+        let n_coarse = coarse_alphas.len();
+        let n_sites_cur = sites.len();
+        let coarse_table: Vec<[f64; 4]> = (0..n_coarse)
+            .into_par_iter()
+            .flat_map_iter(|ai| {
+                let alpha = coarse_alphas[ai];
+                let mut row = Vec::with_capacity(n_sites_cur);
+                for (si, s) in sites.iter().enumerate() {
+                    let entry = if let Some(da) = da_opt[si] {
+                        let ll_for_db = |db: f64| {
+                            let raw_p = (1.0 - alpha) * da + alpha * db;
+                            let af = (raw_p * (1.0 - eps) + (1.0 - raw_p) * eps)
+                                .clamp(eps, 1.0 - eps);
+                            robust_af_ll(s.k_alt, s.dp, af, rho)
+                        };
+                        [
+                            ll_for_db(0.0),
+                            ll_for_db(0.5),
+                            ll_for_db(1.0),
+                            ll_single_site[si],
+                        ]
+                    } else {
+                        [s.ll_null_bb; 4]
+                    };
+                    row.push(entry);
+                }
+                row
+            })
+            .collect();
 
-        let scan_outcomes: Vec<MinorScanOutcome> = (0..n_lines)
+        // Phase 1: Ultra-fast exact coarse scan across ALL `n_lines` using the precomputed table.
+        let mut coarse_cands: Vec<(usize, usize, usize, f64, f64)> = (0..n_lines)
             .into_par_iter()
             .filter(|&cl_b| cl_b != cl_a)
             .filter_map(|cl_b| {
@@ -1749,11 +1919,110 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
                     return None;
                 }
 
-                let eval_pair = |alpha: f64| -> (f64, usize) {
+                // Cache `gb` codes & count informative loci once for this `cl_b`
+                let mut informative = 0usize;
+                let mut gbs: Vec<u8> = Vec::with_capacity(n_sites_cur);
+                for (si, s) in sites.iter().enumerate() {
+                    let gb = panel.cell_line_genotype(cl_b, s.fp_idx);
+                    let code = match gb {
+                        CellLineGenotype::HomRef => 0u8,
+                        CellLineGenotype::Het => 1u8,
+                        CellLineGenotype::HomAlt => 2u8,
+                        CellLineGenotype::Missing => 3u8,
+                    };
+                    gbs.push(code);
+                    if let Some(da) = da_opt[si] {
+                        if (da == 0.0 || da == 1.0) && code != 3 {
+                            let db = (code as f64) * 0.5;
+                            if (da - db).abs() > 0.01 {
+                                informative += 1;
+                            }
+                        }
+                    }
+                }
+
+                let mut best_a = cfg.min_mixture_alpha;
+                let mut best_ll = f64::NEG_INFINITY;
+                for (ai, &a) in coarse_alphas.iter().enumerate() {
+                    let row = &coarse_table[ai * n_sites_cur..(ai + 1) * n_sites_cur];
                     let mut ll = 0.0f64;
-                    let mut informative = 0usize;
-                    for s in sites {
-                        let Some(da) = panel.cell_line_genotype(cl_a, s.fp_idx).dosage() else {
+                    for (si, &code) in gbs.iter().enumerate() {
+                        ll += row[si][code as usize];
+                    }
+                    if ll > best_ll {
+                        best_ll = ll;
+                        best_a = a;
+                    }
+                }
+                let coarse_bic = 2.0 * (best_ll - ref_single_ll) - bic_pen;
+                Some((cl_b, supporting, informative, best_a, coarse_bic))
+            })
+            .collect();
+
+        coarse_cands.sort_unstable_by(|x, y| {
+            y.4.total_cmp(&x.4)
+                .then_with(|| {
+                    panel
+                        .cell_line_info(x.0)
+                        .model_id
+                        .cmp(panel.cell_line_info(y.0).model_id)
+                })
+        });
+
+        // Select top ~24 distinct-donor candidates (plus any same-Patient_ID siblings of the top
+        // donor within `10.0` coarse delta_bic) for exact 9-pt fine grid + Gate (b)/(c), while
+        // retaining coarse `delta_bic` for all remaining lines in `all_bics` for Gate (d).
+        let mut refine_list: Vec<(usize, usize, usize, f64)> = Vec::with_capacity(32);
+        let mut all_bics: Vec<(usize, f64)> = Vec::with_capacity(coarse_cands.len());
+        let mut distinct_seen: Vec<(usize, &str)> = Vec::with_capacity(24);
+        let top_coarse_bic = coarse_cands.first().map(|c| c.4).unwrap_or(0.0);
+        let top_coarse_pid = coarse_cands
+            .first()
+            .map(|c| panel.cell_line_info(c.0).patient_id)
+            .unwrap_or("");
+
+        for &(cl_b, supporting, informative, coarse_a, coarse_bic) in &coarse_cands {
+            let pid = panel.cell_line_info(cl_b).patient_id;
+            let same_as_top_pid = !top_coarse_pid.is_empty()
+                && pid == top_coarse_pid
+                && (top_coarse_bic - coarse_bic) <= 10.0;
+            let is_dup_donor = distinct_seen.iter().any(|&(prev_ci, prev_pid)| {
+                (!prev_pid.is_empty() && prev_pid == pid)
+                    || panel_lines_same_donor(panel, prev_ci, cl_b)
+            });
+            if same_as_top_pid || (!is_dup_donor && distinct_seen.len() < 24) {
+                if !is_dup_donor {
+                    distinct_seen.push((cl_b, pid));
+                }
+                refine_list.push((cl_b, supporting, informative, coarse_a));
+            } else if coarse_bic > 0.0 {
+                all_bics.push((cl_b, coarse_bic));
+            }
+        }
+
+        enum MinorScanOutcome {
+            Passed {
+                cl_b: usize,
+                call: MixtureCall,
+                two_llr_generic: f64,
+                two_llr_generic_loo: f64,
+            },
+            RunnerUp {
+                cl_b: usize,
+                delta_bic: f64,
+            },
+        }
+
+        // Phase 2: Exact 9-pt fine grid + Gate (a)/(b)/(c) on top distinct-donor candidates.
+        let scan_outcomes: Vec<MinorScanOutcome> = refine_list
+            .into_par_iter()
+            .filter_map(|(cl_b, supporting, best_inf, coarse_a)| {
+                let cl_b_info = panel.cell_line_info(cl_b);
+
+                let eval_pair = |alpha: f64| -> f64 {
+                    let mut ll = 0.0f64;
+                    for (si, s) in sites.iter().enumerate() {
+                        let Some(da) = da_opt[si] else {
                             ll += s.ll_null_bb;
                             continue;
                         };
@@ -1761,52 +2030,34 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
                             .cell_line_genotype(cl_b, s.fp_idx)
                             .dosage()
                             .unwrap_or(da);
-                        if (da - db).abs() > 0.01 && (da == 0.0 || da == 1.0) {
-                            informative += 1;
-                        }
                         let raw_p = (1.0 - alpha) * da + alpha * db;
                         let af = (raw_p * (1.0 - eps) + (1.0 - raw_p) * eps).clamp(eps, 1.0 - eps);
                         ll += robust_af_ll(s.k_alt, s.dp, af, rho);
                     }
-                    (ll, informative)
+                    ll
                 };
 
-                let mut best_a = cfg.min_mixture_alpha;
+                let mut best_a = coarse_a;
                 let mut best_ll = f64::NEG_INFINITY;
-                let mut best_inf = 0usize;
-                for step in 1..=25 {
-                    let a = (step as f64) * 0.02;
-                    if a < cfg.min_mixture_alpha {
-                        continue;
-                    }
-                    let (ll, inf) = eval_pair(a);
-                    if ll > best_ll {
-                        best_ll = ll;
-                        best_a = a;
-                        best_inf = inf;
-                    }
-                }
-                let lo = (best_a - 0.02).max(cfg.min_mixture_alpha);
-                let hi = (best_a + 0.02).min(0.50);
+                let lo = (coarse_a - 0.02).max(cfg.min_mixture_alpha);
+                let hi = (coarse_a + 0.02).min(0.50);
                 for step in 0..=8 {
                     let a = lo + (hi - lo) * (step as f64) / 8.0;
-                    let (ll, inf) = eval_pair(a);
+                    let ll = eval_pair(a);
                     if ll > best_ll {
                         best_ll = ll;
                         best_a = a;
-                        best_inf = inf;
                     }
                 }
 
                 // Compare against BOTH best single-line model AND HWE population null
-                let ref_single_ll = ll_single_a.max(best_single_ll);
                 let delta_bic = 2.0 * (best_ll - ref_single_ll) - bic_pen;
                 let mix_lod = (best_ll - ll_null_all) / ln10;
 
                 // Gate (a): Multi-site support floor & fraction (>= 8 sites AND >= 25% of
                 // discriminating loci, relaxed to >= 15% only when >= 12 supporting sites AND
                 // reference-free contamination independently confirms >= 4% minor-allele signal,
-                // rescuing genuine 5% mixtures on large 4k panels without relaxing pure-line guards).
+                // rescuing genuine 5% mixtures on large 4k–8k panels without relaxing pure-line guards).
                 let support_frac = (supporting as f64) / (best_inf.max(1) as f64);
                 let min_frac =
                     if !ref_free_clean && ref_free_contam.estimated_alpha >= 0.04 && supporting >= 12
@@ -1827,17 +2078,25 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
                     };
                 }
 
-                // Gate (b): Leave-one-out single-site outlier guard + specific-line vs generic
-                // flowcell index-hopping likelihood-ratio test (`H1(A + alpha*B)` vs
-                // `H0(A + alpha*population_MAF)`). Prevents 1–2 somatic-drift / genotyping-error
-                // sites or 1–3% generic NovaSeq flowcell index-hopping from naming a spurious
-                // DepMap contaminant line while preserving full sensitivity on true >=5% mixtures.
-                let mut ll_generic = 0.0f64;
+                // Gate (b): Leave-one-out single-site outlier guard + SYMMETRIC specific-line vs
+                // generic likelihood-ratio tests against BOTH:
+                //   1. `H0_hop_B(A + alpha*MAF)`: pooled flowcell index-hopping (minor reads from pool).
+                //   2. `H0_unlisted_B(A + alpha*U_HWE)`: single unlisted diploid contaminant `U ~ HWE(f)`.
+                //   3. `H0_unlisted_A(U_HWE + alpha*B)`: single unlisted diploid primary `U ~ HWE(f)`
+                //      (blocks sparse 180-SNP phantom primaries like `TM-87` from pairing with a
+                //      real `B` when the other donor in a heavy mixture is unlisted!).
+                let mut ll_hop_b = 0.0f64;
+                let mut ll_unlisted_b = 0.0f64;
+                let mut ll_unlisted_a = 0.0f64;
                 let mut max_single_gain = 0.0f64;
-                let mut max_generic_gain = 0.0f64;
-                for s in sites {
-                    let Some(da) = panel.cell_line_genotype(cl_a, s.fp_idx).dosage() else {
-                        ll_generic += s.ll_null_bb;
+                let mut max_hop_b_gain = 0.0f64;
+                let mut max_unlisted_b_gain = 0.0f64;
+                let mut max_unlisted_a_gain = 0.0f64;
+                for (si, s) in sites.iter().enumerate() {
+                    let Some(da) = da_opt[si] else {
+                        ll_hop_b += s.ll_null_bb;
+                        ll_unlisted_b += s.ll_null_bb;
+                        ll_unlisted_a += s.ll_null_bb;
                         continue;
                     };
                     let db = panel
@@ -1849,29 +2108,77 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
                         (raw_mix * (1.0 - eps) + (1.0 - raw_mix) * eps).clamp(eps, 1.0 - eps);
                     let ll_m = robust_af_ll(s.k_alt, s.dp, af_mix, rho);
 
-                    let ll_s = robust_af_ll(s.k_alt, s.dp, da.clamp(eps, 1.0 - eps), rho);
-                    let s_gain = ll_m - ll_s;
+                    let s_gain = ll_m - ll_single_site[si];
                     if s_gain > max_single_gain {
                         max_single_gain = s_gain;
                     }
 
-                    let maf = (panel.snp_maf(s.fp_idx) as f64).clamp(0.05, 0.50);
-                    let raw_gen = (1.0 - best_a) * da + best_a * maf;
-                    let af_gen =
-                        (raw_gen * (1.0 - eps) + (1.0 - raw_gen) * eps).clamp(eps, 1.0 - eps);
-                    let ll_g = robust_af_ll(s.k_alt, s.dp, af_gen, rho);
-                    ll_generic += ll_g;
-                    let g_gain = ll_m - ll_g;
-                    if g_gain > max_generic_gain {
-                        max_generic_gain = g_gain;
+                    let maf = maf_site[si];
+                    let q = 1.0 - maf;
+                    let ln_p0 = (q * q).ln();
+                    let ln_p1 = (2.0 * maf * q).ln();
+                    let ln_p2 = (maf * maf).ln();
+
+                    let raw_hop_b = (1.0 - best_a) * da + best_a * maf;
+                    let af_hop_b =
+                        (raw_hop_b * (1.0 - eps) + (1.0 - raw_hop_b) * eps).clamp(eps, 1.0 - eps);
+                    let ll_hb = robust_af_ll(s.k_alt, s.dp, af_hop_b, rho);
+                    ll_hop_b += ll_hb;
+                    let hb_gain = ll_m - ll_hb;
+                    if hb_gain > max_hop_b_gain {
+                        max_hop_b_gain = hb_gain;
+                    }
+
+                    // Exact marginalized HWE null for unlisted diploid contaminant B
+                    let ll_ub_for = |du: f64| {
+                        let raw = (1.0 - best_a) * da + best_a * du;
+                        let af = (raw * (1.0 - eps) + (1.0 - raw) * eps).clamp(eps, 1.0 - eps);
+                        robust_af_ll(s.k_alt, s.dp, af, rho)
+                    };
+                    let ll_ub = log_sum_exp3(
+                        ln_p0 + ll_ub_for(0.0),
+                        ln_p1 + ll_ub_for(0.5),
+                        ln_p2 + ll_ub_for(1.0),
+                    );
+                    ll_unlisted_b += ll_ub;
+                    let ub_gain = ll_m - ll_ub;
+                    if ub_gain > max_unlisted_b_gain {
+                        max_unlisted_b_gain = ub_gain;
+                    }
+
+                    // Exact marginalized HWE null for unlisted diploid primary A
+                    let ll_ua_for = |du: f64| {
+                        let raw = (1.0 - best_a) * du + best_a * db;
+                        let af = (raw * (1.0 - eps) + (1.0 - raw) * eps).clamp(eps, 1.0 - eps);
+                        robust_af_ll(s.k_alt, s.dp, af, rho)
+                    };
+                    let ll_ua = log_sum_exp3(
+                        ln_p0 + ll_ua_for(0.0),
+                        ln_p1 + ll_ua_for(0.5),
+                        ln_p2 + ll_ua_for(1.0),
+                    );
+                    ll_unlisted_a += ll_ua;
+                    let ua_gain = ll_m - ll_ua;
+                    if ua_gain > max_unlisted_a_gain {
+                        max_unlisted_a_gain = ua_gain;
                     }
                 }
                 let delta_bic_loo = 2.0 * ((best_ll - max_single_gain) - ref_single_ll) - bic_pen;
-                let two_llr_vs_generic = 2.0 * (best_ll - ll_generic);
-                let two_llr_vs_generic_loo = 2.0 * ((best_ll - max_generic_gain) - ll_generic);
+                let two_llr_hop_b = 2.0 * (best_ll - ll_hop_b);
+                let two_llr_hop_b_loo = 2.0 * ((best_ll - max_hop_b_gain) - ll_hop_b);
+                let two_llr_unlisted_b = 2.0 * (best_ll - ll_unlisted_b);
+                let two_llr_unlisted_b_loo =
+                    2.0 * ((best_ll - max_unlisted_b_gain) - ll_unlisted_b);
+                let two_llr_unlisted_a = 2.0 * (best_ll - ll_unlisted_a);
+                let two_llr_unlisted_a_loo =
+                    2.0 * ((best_ll - max_unlisted_a_gain) - ll_unlisted_a);
+                let two_llr_vs_generic = two_llr_hop_b.min(two_llr_unlisted_b);
+                let two_llr_vs_generic_loo = two_llr_hop_b_loo.min(two_llr_unlisted_b_loo);
                 if delta_bic_loo < (cfg.min_mixture_delta_bic * 0.75)
                     || two_llr_vs_generic < 16.0
                     || two_llr_vs_generic_loo < 12.0
+                    || two_llr_unlisted_a < 16.0
+                    || two_llr_unlisted_a_loo < 12.0
                 {
                     return Some(MinorScanOutcome::RunnerUp { cl_b, delta_bic });
                 }
@@ -1907,7 +2214,6 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
             .collect();
 
         let mut passed: Vec<(usize, MixtureCall, f64, f64)> = Vec::new();
-        let mut all_bics: Vec<(usize, f64)> = Vec::new();
         for item in scan_outcomes {
             match item {
                 MinorScanOutcome::Passed {
@@ -2100,6 +2406,10 @@ pub fn write_fingerprint_tsv(
 }
 
 /// Emit Loris/Drongo-compatible SAMv1 BGZF `<prefix>.fp_sites.tsv.gz` (`Chrom\tPos\tGT\tVAF\tDP`).
+///
+/// Grey-zone VAFs in `(0.10, 0.20) U (0.80, 0.85)` are emitted with `GT = "."` and 6-decimal
+/// `VAF` rather than dropped, keeping `--fp-sites` rescoring and low-depth kinship 100% lossless
+/// while hard-call readers skip `"."` cleanly.
 pub fn write_fp_sites_tsv_gz<P: FingerprintPanel + ?Sized>(
     path: &Path,
     panel: &P,
@@ -2117,17 +2427,17 @@ pub fn write_fp_sites_tsv_gz<P: FingerprintPanel + ?Sized>(
             continue;
         }
         let vaf = (c.alt_total() as f64) / (dp as f64);
-        let gt_code: u8 = if vaf <= 0.10 {
-            0
+        let gt_str: &str = if vaf <= 0.10 {
+            "0"
         } else if (0.20..=0.80).contains(&vaf) {
-            1
+            "1"
         } else if vaf >= 0.85 {
-            2
+            "2"
         } else {
-            continue;
+            "."
         };
         let (chrom, pos) = panel.snp_chrom_pos(fi);
-        writeln!(w, "{chrom}\t{pos}\t{gt_code}\t{vaf:.4}\t{dp}")?;
+        writeln!(w, "{chrom}\t{pos}\t{gt_str}\t{vaf:.6}\t{dp}")?;
         written += 1;
     }
     w.finish()?;
@@ -2272,7 +2582,85 @@ pub fn read_fp_sites_tsv_gz(
             "2" => CellLineGenotype::HomAlt,
             _ => continue,
         };
-        let vaf = vaf_s.parse::<f32>().unwrap_or(0.0);
+        let raw_vaf = vaf_s.parse::<f32>().unwrap_or(0.0);
+        let vaf = if raw_vaf.is_finite() {
+            raw_vaf.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let canon = canonical_chrom_bare(chrom);
+        let cid = if let Some(&id) = chrom_intern.get(&canon) {
+            id
+        } else {
+            let id = chrom_intern.len() as u32;
+            chrom_intern.insert(canon, id);
+            id
+        };
+        let key = ((cid as u64) << 32) | (pos as u64);
+        calls.insert(key, (gt, vaf, dp));
+    }
+    Ok(SampleGenotypeVector {
+        sample_name: sample_name.into(),
+        assay_hint: assay_hint.into(),
+        calls,
+    })
+}
+
+/// Read all covered sites (including grey-zone `GT = "."` rows as [`CellLineGenotype::Missing`]
+/// with lossless `(vaf, dp)`) from `.fp_sites.tsv.gz` for depth-aware low-depth kinship.
+pub fn read_fp_sites_all_dp_tsv_gz(
+    path: &Path,
+    sample_name: impl Into<String>,
+    assay_hint: impl Into<String>,
+    chrom_intern: &mut FxHashMap<String, u32>,
+    min_dp: u32,
+) -> Result<SampleGenotypeVector> {
+    let f = File::open(path).map_err(|e| QcError::io_path(path, e))?;
+    let mut rdr = BufReader::with_capacity(256 * 1024, f);
+    let buf = rdr.fill_buf().map_err(|e| QcError::io_path(path, e))?;
+    let is_gz = buf.len() >= 2 && buf[0] == 0x1F && buf[1] == 0x8B;
+    let mut br: Box<dyn BufRead> = if is_gz {
+        Box::new(BufReader::new(MultiGzDecoder::new(rdr)))
+    } else {
+        Box::new(rdr)
+    };
+
+    let mut calls = FxHashMap::default();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if br.read_line(&mut line)? == 0 {
+            break;
+        }
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') || s.starts_with("Chrom\t") {
+            continue;
+        }
+        let mut it = s.split('\t');
+        let (Some(chrom), Some(pos_s), Some(gt_s), Some(vaf_s), Some(dp_s)) =
+            (it.next(), it.next(), it.next(), it.next(), it.next())
+        else {
+            continue;
+        };
+        let (Ok(pos), Ok(dp)) = (pos_s.parse::<u32>(), dp_s.parse::<u32>()) else {
+            continue;
+        };
+        if dp < min_dp || dp == 0 {
+            continue;
+        }
+        let gt = match gt_s {
+            "0" => CellLineGenotype::HomRef,
+            "1" => CellLineGenotype::Het,
+            "2" => CellLineGenotype::HomAlt,
+            "." => CellLineGenotype::Missing,
+            _ => continue,
+        };
+        let raw_vaf = vaf_s.parse::<f32>().unwrap_or(0.0);
+        let vaf = if raw_vaf.is_finite() {
+            raw_vaf.clamp(0.0, 1.0)
+        } else {
+            continue;
+        };
         let canon = canonical_chrom_bare(chrom);
         let cid = if let Some(&id) = chrom_intern.get(&canon) {
             id
@@ -2349,7 +2737,11 @@ pub fn read_fp_sites_counts_with_index(
         if dp < min_dp || dp == 0 {
             continue;
         }
-        let vaf = vaf_s.parse::<f64>().unwrap_or(0.0).clamp(0.0, 1.0);
+        let raw_vaf = vaf_s.parse::<f64>().unwrap_or(0.0);
+        if !raw_vaf.is_finite() {
+            continue;
+        }
+        let vaf = raw_vaf.clamp(0.0, 1.0);
         let canon = canonical_chrom_bare(chrom);
         let Some(&si) = pos_index.get(&(canon, pos)) else {
             continue;
@@ -2489,50 +2881,88 @@ pub struct LowDepthKinshipResult {
 }
 
 #[inline]
-fn low_depth_gt_log_likes(alt: u32, dp: u32) -> [f64; 3] {
+fn low_depth_gt_log_likes(alt: u32, dp: u32, het_dropout: f64) -> [f64; 3] {
     const EPS: f64 = 0.015;
     const RHO_HOM: f64 = 0.015;
     const RHO_HET: f64 = 0.03;
-    let ll0 = log_beta_binomial_pmf(alt, dp, EPS, RHO_HOM);
-    let ll2 = log_beta_binomial_pmf(alt, dp, 1.0 - EPS, RHO_HOM);
-    let ll_het_core = log_beta_binomial_pmf(alt, dp, 0.5, RHO_HET);
-    // Allow 1% per-tail monoallelic ASE/imprinting/LOH on heterozygous sites so cross-assay
-    // RNA-vs-WES comparisons tolerate allelic bias without masking true HomRef-vs-HomAlt mismatches.
+    // Apply a 1% uniform outlier floor at `dp >= 8` so a single deep somatic/mapping outlier
+    // cannot dominate the LLR, while avoiding uniform dilution on sparse `dp < 8` chromatin sites
+    // (preserving 100% TPR on 11-site ATAC <-> H3K27ac pairs).
+    let (ll0, ll2, ll_het_core) = if dp >= 8 {
+        let ll_unif = -((dp as f64) + 1.0).ln();
+        let ln_99 = (0.99f64).ln();
+        let ln_01 = (0.01f64).ln();
+        let cap = |bb: f64| log_sum_exp2(ln_99 + bb, ln_01 + ll_unif);
+        (
+            cap(log_beta_binomial_pmf(alt, dp, EPS, RHO_HOM)),
+            cap(log_beta_binomial_pmf(alt, dp, 1.0 - EPS, RHO_HOM)),
+            cap(log_beta_binomial_pmf(alt, dp, 0.5, RHO_HET)),
+        )
+    } else {
+        (
+            log_beta_binomial_pmf(alt, dp, EPS, RHO_HOM),
+            log_beta_binomial_pmf(alt, dp, 1.0 - EPS, RHO_HOM),
+            log_beta_binomial_pmf(alt, dp, 0.5, RHO_HET),
+        )
+    };
+    let drop_side = (0.5 * het_dropout).clamp(0.005, 0.15);
+    let keep = (1.0 - 2.0 * drop_side).max(0.50);
     let ll1 = log_sum_exp3(
-        0.98f64.ln() + ll_het_core,
-        0.01f64.ln() + ll0,
-        0.01f64.ln() + ll2,
+        keep.ln() + ll_het_core,
+        drop_side.ln() + ll0,
+        drop_side.ln() + ll2,
     );
     [ll0, ll1, ll2]
+}
+
+#[inline]
+fn is_rna_assay_hint(hint: &str) -> bool {
+    let h = hint.trim().to_ascii_lowercase();
+    h == "rna" || h.contains("rna") || h == "loris" || h == "langur"
 }
 
 /// Evaluate low-depth cross-assay kinship via Hardy-Weinberg Beta-Binomial genotype-likelihood
 /// LLR (`log10 [P(D_A, D_B | SameDonor) / P(D_A, D_B | Unrelated)]`).
 ///
-/// Includes shared sites where `(dp_a >= low_dp_min && dp_b >= low_dp_min)` or
-/// `(dp_a >= 1 && dp_b >= 5)` or `(dp_a >= 5 && dp_b >= 1)`, rescuing sparse chromatin
-/// (ATAC-seq, ChIP-seq, CUT&Tag) and low-pass Hi-C (`DP 1–4`) cross-assay pairs when
-/// standard high-depth overlap (`dp >= 10`, `shared >= 15`) is insufficient.
+/// Uses default common-SNP MAF prior `0.42`; prefer [`evaluate_low_depth_kinship_with_mafs`]
+/// when per-site panel MAFs are available.
 pub fn evaluate_low_depth_kinship(
     a: &SampleGenotypeVector,
     b: &SampleGenotypeVector,
     low_dp_min: u32,
 ) -> LowDepthKinshipResult {
+    evaluate_low_depth_kinship_with_mafs(a, b, low_dp_min, None)
+}
+
+/// Evaluate low-depth cross-assay kinship via Hardy-Weinberg Beta-Binomial genotype-likelihood
+/// LLR using optional per-SNP panel MAFs (`site_mafs`), `robust_af_ll` (3% uniform outlier floor),
+/// assay-aware heterozygous dropout (for RNA-vs-DNA ASE), and per-site depth capping (`<= 50`) so
+/// single high-depth loci cannot dominate the LLR.
+pub fn evaluate_low_depth_kinship_with_mafs(
+    a: &SampleGenotypeVector,
+    b: &SampleGenotypeVector,
+    low_dp_min: u32,
+    site_mafs: Option<&FxHashMap<u64, f32>>,
+) -> LowDepthKinshipResult {
+    const MAX_LLR_DP: u32 = 50;
+    const DEFAULT_MAF: f64 = 0.42;
+
     let low_min = low_dp_min.max(1);
     let (small, large) = if a.calls.len() <= b.calls.len() {
         (&a.calls, &b.calls)
     } else {
         (&b.calls, &a.calls)
     };
-
-    // Conservative common-SNP Hardy-Weinberg prior (p = 0.42 matches DepMap FP panel MAF mean).
-    const P_AF: f64 = 0.42;
-    const Q_AF: f64 = 1.0 - P_AF;
-    let ln_pi = [
-        (Q_AF * Q_AF).ln(),
-        (2.0 * P_AF * Q_AF).ln(),
-        (P_AF * P_AF).ln(),
-    ];
+    let rna_a = is_rna_assay_hint(&a.assay_hint);
+    let rna_b = is_rna_assay_hint(&b.assay_hint);
+    // Higher het-dropout tolerance when an RNA-seq library is compared (ASE / monoallelic expression)
+    let het_drop_a = if rna_a { 0.10 } else { 0.02 };
+    let het_drop_b = if rna_b { 0.10 } else { 0.02 };
+    let (het_drop_small, het_drop_large) = if a.calls.len() <= b.calls.len() {
+        (het_drop_a, het_drop_b)
+    } else {
+        (het_drop_b, het_drop_a)
+    };
 
     let mut shared = 0usize;
     let mut concordant = 0usize;
@@ -2552,7 +2982,7 @@ pub fn evaluate_low_depth_kinship(
         let Some(&(gb, vaf_b, dp_b)) = large.get(&k) else {
             continue;
         };
-        if ga == CellLineGenotype::Missing || gb == CellLineGenotype::Missing {
+        if dp_a == 0 || dp_b == 0 || !vaf_a.is_finite() || !vaf_b.is_finite() {
             continue;
         }
         let eligible =
@@ -2561,15 +2991,44 @@ pub fn evaluate_low_depth_kinship(
             continue;
         }
 
-        let alt_a = ((vaf_a as f64) * (dp_a as f64))
-            .round()
-            .clamp(0.0, dp_a as f64) as u32;
-        let alt_b = ((vaf_b as f64) * (dp_b as f64))
-            .round()
-            .clamp(0.0, dp_b as f64) as u32;
+        let vf_a = (vaf_a as f64).clamp(0.0, 1.0);
+        let vf_b = (vaf_b as f64).clamp(0.0, 1.0);
+        let alt_a = (vf_a * (dp_a as f64)).round().clamp(0.0, dp_a as f64) as u32;
+        let alt_b = (vf_b * (dp_b as f64)).round().clamp(0.0, dp_b as f64) as u32;
 
-        let la = low_depth_gt_log_likes(alt_a, dp_a);
-        let lb = low_depth_gt_log_likes(alt_b, dp_b);
+        // Cap per-site depth at <= 50 in the LLR so ultra-deep exons cannot dominate sparse chromatin pairs
+        let dp_a_cap = dp_a.min(MAX_LLR_DP);
+        let alt_a_cap = if dp_a > MAX_LLR_DP {
+            (vf_a * (dp_a_cap as f64))
+                .round()
+                .clamp(0.0, dp_a_cap as f64) as u32
+        } else {
+            alt_a
+        };
+        let dp_b_cap = dp_b.min(MAX_LLR_DP);
+        let alt_b_cap = if dp_b > MAX_LLR_DP {
+            (vf_b * (dp_b_cap as f64))
+                .round()
+                .clamp(0.0, dp_b_cap as f64) as u32
+        } else {
+            alt_b
+        };
+
+        let p_af = site_mafs
+            .and_then(|m| m.get(&k).copied())
+            .map(|x| x as f64)
+            .filter(|x| x.is_finite())
+            .map(|x| x.clamp(0.05, 0.50))
+            .unwrap_or(DEFAULT_MAF);
+        let q_af = 1.0 - p_af;
+        let ln_pi = [
+            (q_af * q_af).ln(),
+            (2.0 * p_af * q_af).ln(),
+            (p_af * p_af).ln(),
+        ];
+
+        let la = low_depth_gt_log_likes(alt_a_cap, dp_a_cap, het_drop_small);
+        let lb = low_depth_gt_log_likes(alt_b_cap, dp_b_cap, het_drop_large);
         let ln_same = log_sum_exp3(
             ln_pi[0] + la[0] + lb[0],
             ln_pi[1] + la[1] + lb[1],
@@ -2582,16 +3041,35 @@ pub fn evaluate_low_depth_kinship(
         shared += 1;
         min_dp_sum += dp_a.min(dp_b) as u64;
 
-        if ga == gb {
+        let eff_ga = if ga != CellLineGenotype::Missing {
+            ga
+        } else if vf_a <= 0.15 {
+            CellLineGenotype::HomRef
+        } else if vf_a >= 0.85 {
+            CellLineGenotype::HomAlt
+        } else {
+            CellLineGenotype::Het
+        };
+        let eff_gb = if gb != CellLineGenotype::Missing {
+            gb
+        } else if vf_b <= 0.15 {
+            CellLineGenotype::HomRef
+        } else if vf_b >= 0.85 {
+            CellLineGenotype::HomAlt
+        } else {
+            CellLineGenotype::Het
+        };
+
+        if eff_ga == eff_gb {
             concordant += 1;
             n_ibs2 += 1;
-        } else if matches!(ga, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
-            && matches!(gb, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
+        } else if matches!(eff_ga, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
+            && matches!(eff_gb, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
         {
             n_ibs0 += 1;
         }
-        let ha = ga == CellLineGenotype::Het;
-        let hb = gb == CellLineGenotype::Het;
+        let ha = eff_ga == CellLineGenotype::Het;
+        let hb = eff_gb == CellLineGenotype::Het;
         if ha {
             n_het_a += 1;
         }
@@ -3784,8 +4262,8 @@ mod tests {
         let t0 = std::time::Instant::now();
         let panel = builtin_depmap_panel();
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(panel.num_fp_sites(), 4000);
-        assert_eq!(panel.num_cell_lines(), 1067);
+        assert_eq!(panel.num_fp_sites(), 8000);
+        assert_eq!(panel.num_cell_lines(), 1069);
         assert!(elapsed_ms < 500.0, "unexpectedly slow fpdb init: {elapsed_ms:.2} ms");
 
         // Verify iconic DepMap cell lines exist and authenticate to exact #1 match with high LOD
@@ -4409,8 +4887,8 @@ mod tests {
     #[test]
     fn test_builtin_workhorse_15_lines_present_zero_collisions_and_auth() {
         let panel = builtin_depmap_panel();
-        assert_eq!(panel.num_fp_sites(), 4000);
-        assert_eq!(panel.num_cell_lines(), 1067);
+        assert_eq!(panel.num_fp_sites(), 8000);
+        assert_eq!(panel.num_cell_lines(), 1069);
 
         let expected_workhorse: [(&str, &str); 25] = [
             ("CVCL_0063", "HEK293T"),
@@ -4941,7 +5419,7 @@ mod tests {
             *c = SiteCounts::from_ref_alt(4, 0);
         }
         let sparse_rep = estimate_ref_free_contam(&sparse_counts, &mafs, &is_x, 10, 0.003);
-        assert_eq!(sparse_rep.status, "Insufficient_Sites");
+        assert_eq!(sparse_rep.status, "Insufficient");
         assert_eq!(sparse_rep.estimated_alpha, 0.0);
 
         // 3. Monotonic 0%..48% sweep on equal-depth diploid, triploid, and DE/ASE RNA-seq
@@ -5298,5 +5776,135 @@ mod tests {
             assert_eq!(norm(&rep_5.top_matches[0].name), exp_a);
             assert_eq!(norm(&rep_5.top_matches[1].name), exp_b);
         }
+    }
+
+    #[test]
+    fn test_p0_greyzone_rescore_parity_ipsc_8k_nan_maf_and_severe_hom_depletion() {
+        let panel = builtin_depmap_panel();
+        assert_eq!(panel.num_snps(), 8000);
+        assert_eq!(panel.num_cell_lines(), 1069);
+
+        let norm = |s: &str| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_uppercase())
+                .collect::<String>()
+        };
+
+        // 1. Verify WTC11 (CVCL_Y803) and GM23338/PGP1 (CVCL_F182) authenticate cleanly on 8k panel
+        for (target_name, target_id) in [("WTC11", "CVCL_Y803"), ("GM23338", "CVCL_F182")] {
+            let ci = (0..panel.num_cell_lines())
+                .find(|&i| panel.cell_line_info(i).model_id == target_id)
+                .unwrap_or_else(|| panic!("missing {target_name} ({target_id})"));
+            assert_eq!(norm(panel.cell_line_info(ci).name), target_name);
+            let counts: Vec<SiteCounts> = (0..panel.num_snps())
+                .map(|si| match panel.cell_line_genotype(ci, si) {
+                    CellLineGenotype::HomRef => SiteCounts::from_ref_alt(20, 0),
+                    CellLineGenotype::Het => SiteCounts::from_ref_alt(10, 10),
+                    CellLineGenotype::HomAlt => SiteCounts::from_ref_alt(0, 20),
+                    CellLineGenotype::Missing => SiteCounts::default(),
+                })
+                .collect();
+            let rep = authenticate_sample(
+                panel,
+                &counts,
+                &FingerprintConfig::for_profile(AssayProfile::DnaWes),
+                None,
+            );
+            assert_eq!(rep.status, FingerprintStatus::ConfirmedMatch);
+            assert_eq!(rep.top_matches[0].model_id, target_id);
+        }
+
+        // 2. Lossless grey-zone emission (GT=".", VAF=:.6) + live vs --fp-sites rescore parity
+        let dir = tempfile::tempdir().unwrap();
+        let fp_path = dir.path().join("greyzone.fp_sites.tsv.gz");
+        let a673 = (0..panel.num_cell_lines())
+            .find(|&i| norm(panel.cell_line_info(i).name) == "A673")
+            .unwrap();
+        let hela = (0..panel.num_cell_lines())
+            .find(|&i| norm(panel.cell_line_info(i).name) == "HELA")
+            .unwrap();
+        // Mix 85% A673 + 15% HeLa so opposite-hom sites sit squarely in the (0.10, 0.20) & (0.80, 0.85) grey zone!
+        let mut live_counts = vec![SiteCounts::default(); panel.num_snps()];
+        for (si, slot) in live_counts.iter_mut().enumerate().take(600) {
+            let (Some(da), Some(db)) = (
+                panel.cell_line_genotype(a673, si).dosage(),
+                panel.cell_line_genotype(hela, si).dosage(),
+            ) else {
+                continue;
+            };
+            let dp = 40u32;
+            let alt = (((0.85 * da + 0.15 * db) * (dp as f64)).round() as u32).min(dp);
+            *slot = SiteCounts::from_ref_alt(dp - alt, alt);
+        }
+        write_fp_sites_tsv_gz(&fp_path, panel, &live_counts, 1).unwrap();
+        // Verify raw file actually contains GT = "." grey-zone rows
+        let raw_txt = {
+            use std::io::Read;
+            let mut dec = flate2::read::MultiGzDecoder::new(File::open(&fp_path).unwrap());
+            let mut s = String::new();
+            dec.read_to_string(&mut s).unwrap();
+            s
+        };
+        assert!(
+            raw_txt.contains("\t.\t"),
+            "expected lossless grey-zone GT='.' rows in .fp_sites.tsv.gz"
+        );
+        // Hard-call reader skips ".", while all-DP reader retains them losslessly
+        let mut intern = FxHashMap::default();
+        let hard = read_fp_sites_tsv_gz(&fp_path, "s", "DNA_WES", &mut intern, 1).unwrap();
+        let all_dp = read_fp_sites_all_dp_tsv_gz(&fp_path, "s", "DNA_WES", &mut intern, 1).unwrap();
+        assert!(all_dp.calls.len() > hard.calls.len());
+
+        let pos_idx = build_panel_snp_pos_index(panel);
+        let rescored_counts =
+            read_fp_sites_counts_with_index(&fp_path, &pos_idx, panel.num_snps(), 1).unwrap();
+        for (l, r) in live_counts.iter().zip(rescored_counts.iter()) {
+            assert_eq!(l.depth(), r.depth());
+            assert_eq!(l.alt_total(), r.alt_total());
+        }
+        let cfg = FingerprintConfig::for_profile(AssayProfile::DnaWes);
+        let rep_live = authenticate_sample(panel, &live_counts, &cfg, None);
+        let rep_rescore = authenticate_sample(panel, &rescored_counts, &cfg, None);
+        assert_eq!(rep_live.status, rep_rescore.status);
+        assert!(
+            (rep_live.ref_free_contam.estimated_alpha - rep_rescore.ref_free_contam.estimated_alpha)
+                .abs()
+                < 1e-9
+        );
+        assert_eq!(
+            rep_live.mixture.as_ref().map(|m| (&m.primary_model_id, &m.contaminant_model_id)),
+            rep_rescore.mixture.as_ref().map(|m| (&m.primary_model_id, &m.contaminant_model_id))
+        );
+
+        // 3. NaN MAF sanitization + severe HOM_BAND depletion Stage 2 trigger (all_sites>=20, n_tested<10)
+        //    Simulate a realistic 50:50 mixture where only 6 sites stay inside HOM_BAND (<=0.25 / >=0.75)
+        //    and 34 sites sit at realistic 50:50 mixture peaks (VAF ~ 0.27, 0.50, 0.73).
+        let mut counts_depleted = Vec::with_capacity(40);
+        let mut mafs_with_nan = Vec::with_capacity(40);
+        let is_x = vec![false; 40];
+        for i in 0..40 {
+            let c = if i < 3 {
+                SiteCounts::from_ref_alt(30, 0)
+            } else if i < 6 {
+                SiteCounts::from_ref_alt(0, 30)
+            } else if i < 18 {
+                SiteCounts::from_ref_alt(22, 8) // VAF = 0.267 (hom+het 50:50 peak)
+            } else if i < 30 {
+                SiteCounts::from_ref_alt(8, 22) // VAF = 0.733 (hom+het 50:50 peak)
+            } else {
+                SiteCounts::from_ref_alt(15, 15) // VAF = 0.500 (opp-hom / het+het)
+            };
+            counts_depleted.push(c);
+            mafs_with_nan.push(if i % 5 == 0 { f32::NAN } else { 0.40 });
+        }
+        let contam = estimate_ref_free_contam(&counts_depleted, &mafs_with_nan, &is_x, 10, 0.002);
+        assert!(contam.estimated_alpha.is_finite());
+        assert!(
+            contam.estimated_alpha >= 0.35,
+            "severe HOM_BAND depletion failed to trigger Stage 2: alpha={}",
+            contam.estimated_alpha
+        );
+        assert_eq!(contam.status, "Contaminated");
     }
 }

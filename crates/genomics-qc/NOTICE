@@ -10,10 +10,11 @@ See `../../LICENSE` in the repository root for the full license text.
    (`data/builtin_depmap_grch38.fpdb.gz`) — CC BY 4.0 / Public Domain
 ---------------------------------------------------------------------
 `data/builtin_depmap_grch38.fpdb.gz` contains a stratified GRCh38 cell-line
-authentication panel (4,000 fingerprinting SNPs across 1,067 human cell lines:
+authentication panel (8,000 fingerprinting SNPs across 1,069 human cell lines:
 1,042 DepMap/CCLE cancer cell lines, 15 canonical non-DepMap workhorse cell
-lines, and 10 net-new Ewing sarcoma cell lines, with `RH1` merged into `EW8`
-synonyms) derived from:
+lines, 10 net-new Ewing sarcoma cell lines [with `RH1` merged into `EW8`
+synonyms], and 2 canonical human iPSC lines [`WTC11`, `GM23338`/`PGP1`])
+derived from:
 
 - Broad Institute DepMap Public (`Model.csv` and public cell-line genotypes),
   licensed under Creative Commons Attribution 4.0 International (CC BY 4.0):
@@ -22,20 +23,30 @@ synonyms) derived from:
 
 - Broad Institute Cancer Cell Line Encyclopedia (CCLE) Legacy Affymetrix
   Genome-Wide Human SNP Array 6.0 Birdseed genotype calls
-  (`CCLE_SNP.Birdseed.Calls_2013-07-29.tar.gz`, 3,820 non-ambiguous A/G and
-  C/T transitions stratified across GENCODE v50 protein-coding exons,
-  promoter/TSS ±2.5 kb open-chromatin loci, and uniformly spaced autosomal
-  genome-wide loci), licensed under Creative Commons Attribution 4.0
-  International (CC BY 4.0):
+  (`CCLE_SNP.Birdseed.Calls_2013-07-29.tar.gz`, 7,820 non-ambiguous A/G and
+  C/T transitions stratified across GENCODE v50 protein-coding exons/3'-UTRs,
+  ENCODE V3 GRCh38 cCRE enhancers/promoters/CTCF sites ranked by Meuleman et al.
+  2020 733-biosample GRCh38 DHS ubiquity, promoter/TSS ±2.5 kb open-chromatin
+  loci, and uniformly spaced autosomal genome-wide loci), licensed under
+  Creative Commons Attribution 4.0 International (CC BY 4.0):
   https://data.broadinstitute.org/ccle_legacy_data/dna_copy_number/
   https://creativecommons.org/licenses/by/4.0/
 
+- ENCODE Registry of candidate Cis-Regulatory Elements (V3 `GRCh38-cCREs.bed`,
+  Weng Lab / ENCODE Consortium, open access) and Meuleman et al. (2020)
+  733-biosample GRCh38 DNase I Hypersensitive Site Index
+  (`DHS_Index_and_Vocabulary_hg38_WM20190703.txt.gz`, Zenodo 3838751, CC BY 4.0):
+  https://screen.encodeproject.org/
+  https://zenodo.org/records/3838751
+
 - 15 canonical non-DepMap workhorse cell lines (`HEK293T`, `HeLa`, `H9`,
   `MCF10A`, `hTERT-RPE1`, `H1`, `HAP1`, `IMR-90`, `GM12878`, `BEAS-2B`,
-  `HUDEP-2`, `HaCaT`, `MRC-5`, `SUM159PT`, `WI-38`) and 10 net-new Ewing
+  `HUDEP-2`, `HaCaT`, `MRC-5`, `SUM159PT`, `WI-38`), 10 net-new Ewing
   sarcoma cell lines (`CHLA-10`, `CHLA-25`, `TC-106`, `EW-1`, `EW-3`, `EW-7`,
-  `EW-22`, `EW-24`, `MIC`, `POE`; BioProject `PRJNA610192`), genotyped from
-  open-access public NCBI SRA / ENA sequencing data (Public Domain):
+  `EW-22`, `EW-24`, `MIC`, `POE`; BioProject `PRJNA610192`), and 2 canonical
+  human iPSC lines (`WTC11` [`CVCL_Y803`, `PRJNA1154251`], `GM23338`/`PGP1`
+  [`CVCL_F182`, `PRJNA734849`]), genotyped from open-access public NCBI SRA /
+  ENA sequencing data (Public Domain):
   https://www.ncbi.nlm.nih.gov/sra
   https://www.ncbi.nlm.nih.gov/bioproject/PRJNA610192
 
@@ -79,8 +90,8 @@ exon-junction & 3'-poly(A) + exact 1-bp Hamming subtracted) across 35 taxa:
    (`data/builtin_kmer_qc_probes.bin.gz`) — Public Domain / CC BY 4.0
 ---------------------------------------------------------------------
 `data/builtin_kmer_qc_probes.bin.gz` contains genome-wide uniqueness-verified
-canonical 25-mer probes (8,124 SNP REF/ALT probes covering 3,998/4,000
-stratified GRCh38 fingerprinting SNPs + 64 spliced exon-junction SNP flank
+canonical 25-mer probes (16,250 SNP REF/ALT probes covering 7,998/8,000
+stratified GRCh38 fingerprinting SNPs + 127 spliced exon-junction SNP flank
 pairs + 3,600 assay-aware sex and autosomal normalization probes) derived from:
 
 - Genome Reference Consortium Human Build 38 (GRCh38 / RefSeq, Public Domain):

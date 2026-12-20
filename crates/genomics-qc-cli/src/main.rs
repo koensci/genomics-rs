@@ -5,17 +5,21 @@
 use clap::Parser;
 use genomics_anno::ann::MmapAnn;
 use genomics_core::types::{CellLineGenotype, MicrobialCategory};
-use genomics_qc::cohort::{parse_qc_tsv, run_cohort_qc, CohortQcConfig};
+use genomics_qc::cohort::{
+    parse_expected_donors_tsv, parse_qc_tsv, run_cohort_qc, CohortQcConfig,
+};
 use genomics_qc::fastq_qc::{
-    scan_fastq_qc, write_fastq_qc_outputs, FastqQcConfig, FastqQcExternalPanels, FastqQcInput,
-    QcAssayMode,
+    builtin_kmer_qc_probes, scan_fastq_qc_with_scanner, write_fastq_qc_outputs, FastqQcConfig,
+    FastqQcExternalPanels, FastqQcInput, FastqQcReport, FastqQcScanner, QcAssayMode,
 };
 use genomics_qc::fingerprint::{
     authenticate_sample, build_panel_snp_pos_index, builtin_depmap_panel,
     read_fp_sites_counts_with_index, AssayProfile, CellLineInfo, FingerprintConfig,
-    FingerprintPanel,
+    FingerprintPanel, FingerprintStatus,
 };
-use genomics_qc::microbial::{MicrobialPanelView, MicrobialScreenIndex, MicrobialTaxonInfo};
+use genomics_qc::microbial::{
+    builtin_microbial_screen, MicrobialPanelView, MicrobialScreenIndex, MicrobialTaxonInfo,
+};
 use rayon::prelude::*;
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -24,8 +28,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-/// Fast, alignment-free, zero-index forensic QC for raw FASTQ/FASTA streams, offline
-/// `.fp_sites.tsv.gz` batch re-scoring (`--fp-sites`), and cross-assay cohort kinship (`--cohort`).
+/// Fast, alignment-free, zero-index forensic QC for raw FASTQ/FASTA streams, batch manifests
+/// (`--batch`), offline `.fp_sites.tsv.gz` re-scoring (`--fp-sites`), and cross-assay cohort
+/// kinship (`--cohort`).
 #[derive(Parser, Debug)]
 #[command(name = "genomics-qc", version, about)]
 struct Cli {
@@ -33,8 +38,8 @@ struct Cli {
     #[arg(
         short = '1',
         long = "r1",
-        required_unless_present_any = ["fp_sites", "cohort"],
-        conflicts_with_all = ["fp_sites", "cohort"]
+        required_unless_present_any = ["fp_sites", "cohort", "batch"],
+        conflicts_with_all = ["fp_sites", "cohort", "batch"]
     )]
     r1: Option<PathBuf>,
 
@@ -42,11 +47,11 @@ struct Cli {
     #[arg(
         short = '2',
         long = "r2",
-        conflicts_with_all = ["interleaved", "fp_sites", "cohort"]
+        conflicts_with_all = ["interleaved", "fp_sites", "cohort", "batch"]
     )]
     r2: Option<PathBuf>,
 
-    /// Treat `-1/--r1` as an interleaved paired-end stream (e.g. from `sracha get ... --split interleaved`).
+    /// Treat `-1/--r1` (or single-column `--batch` entries) as interleaved paired-end streams.
     #[arg(
         long = "interleaved",
         default_value_t = false,
@@ -54,26 +59,43 @@ struct Cli {
     )]
     interleaved: bool,
 
+    /// Batch FASTQ/FASTA manifest TSV (`sample\tr1[\tr2[\tout_prefix[\texpect_line[\texpect_sex]]]]`);
+    /// loads embedded panels and Bloom filter once across all N samples.
+    #[arg(
+        long = "batch",
+        value_name = "MANIFEST_TSV",
+        conflicts_with_all = ["r1", "r2", "fp_sites", "cohort"]
+    )]
+    batch: Option<PathBuf>,
+
     /// Offline batch re-scoring mode: one or more `.fp_sites.tsv.gz` files, directories containing
     /// `.fp_sites.tsv.gz`, or newline/tab manifest files of `.fp_sites.tsv.gz` paths.
     #[arg(
         long = "fp-sites",
         num_args = 1..,
         value_name = "PATH",
-        conflicts_with = "cohort"
+        conflicts_with_all = ["cohort", "batch"]
     )]
     fp_sites: Option<Vec<PathBuf>>,
 
     /// Cross-assay cohort QC & pairwise sample-swap kinship mode: one or more directories,
     /// sample prefixes, `.qc.tsv`, `.fp_sites.tsv.gz`, or manifest files (emits
-    /// `<out>.cohort_qc.tsv`, `<out>.cohort_kinship.tsv`, `<out>.cohort_swaps.tsv`).
+    /// `<out>.cohort_qc.tsv`, `<out>.cohort_kinship.tsv`, `<out>.cohort_swaps.tsv`, `<out>.cohort_clusters.tsv`).
     #[arg(
         long = "cohort",
         num_args = 1..,
         value_name = "PATH",
-        conflicts_with_all = ["r1", "r2", "interleaved", "fp_sites"]
+        conflicts_with_all = ["r1", "r2", "interleaved", "fp_sites", "batch"]
     )]
     cohort: Option<Vec<PathBuf>>,
+
+    /// Optional 2-column expected donor mapping TSV (`Sample\tDonor`) for `--cohort` swap verification.
+    #[arg(long = "expected-donors", value_name = "TSV")]
+    expected_donors: Option<PathBuf>,
+
+    /// Optional reference-bank directory of `.fp_sites.tsv.gz` / `.qc.tsv` profiles to include in `--cohort`.
+    #[arg(long = "ref-bank", value_name = "DIR")]
+    ref_bank: Option<Vec<PathBuf>>,
 
     /// Minimum site depth for pairwise kinship SNPs in `--cohort` mode (default 10).
     #[arg(long = "kinship-min-dp", default_value_t = 10)]
@@ -91,15 +113,29 @@ struct Cli {
     #[arg(short = 'd', long = "db")]
     db: Option<PathBuf>,
 
-    /// Output file prefix (writes `<out>.qc.tsv`, `<out>.fp_sites.tsv.gz`, `<out>.fingerprint.tsv`,
-    /// `<out>.microbial.tsv`; in `--fp-sites` mode writes `<out>` if ending in `.tsv`, else `<out>.rescore.tsv`;
-    /// in `--cohort` mode writes `<out>.cohort_qc.tsv`, `<out>.cohort_kinship.tsv`, `<out>.cohort_swaps.tsv`).
+    /// Output file prefix (or output directory prefix in `--batch` mode).
     #[arg(short = 'o', long = "out", required = true)]
     out: PathBuf,
 
     /// Sample name emitted in output tables (defaults to basename of `-o/--out`).
     #[arg(long = "sample-name")]
     sample_name: Option<String>,
+
+    /// Expected cell line name, ModelID, or Cellosaurus CVCL accession (triggers HOLD on mismatch).
+    #[arg(long = "expect-line", value_name = "NAME|CVCL")]
+    expect_line: Option<String>,
+
+    /// Expected genetic sex (`Female` or `Male`; triggers HOLD on mismatch).
+    #[arg(long = "expect-sex", value_name = "Female|Male")]
+    expect_sex: Option<String>,
+
+    /// Emit structured JSON provenance & QC verdict (`<out>.qc.json` or `<out>.batch.json`).
+    #[arg(long = "json", default_value_t = false)]
+    json: bool,
+
+    /// Exit with code `2` if any sample verdict is `HOLD` (exit code `1` remains reserved for I/O / CLI errors).
+    #[arg(long = "fail-on-hold", default_value_t = false)]
+    fail_on_hold: bool,
 
     /// Maximum reads (SE) or read pairs (PE/interleaved) to scan (`0` = unlimited).
     #[arg(long = "max-reads", default_value_t = 5_000_000)]
@@ -466,15 +502,7 @@ fn run_rescore_fp_sites(
             .unwrap_or_else(|| "None".to_owned());
 
         let contam = &rep.ref_free_contam;
-        let contam_status = if contam.hom_sites_tested < 15 {
-            "Insufficient"
-        } else if contam.estimated_alpha >= 0.05 {
-            "Contaminated"
-        } else if contam.estimated_alpha >= 0.02 {
-            "Low_Trace"
-        } else {
-            "Clean"
-        };
+        let contam_status = contam.status;
 
         Ok(RescoreRow {
             sample: item.sample_name.clone(),
@@ -549,24 +577,404 @@ fn run_rescore_fp_sites(
     Ok((out_path, rows.len()))
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+#[derive(Clone, Debug)]
+struct VerdictSummary {
+    verdict: &'static str,
+    holds: Vec<String>,
+    disclosures: Vec<String>,
+}
+
+fn norm_line_token(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+fn line_matches_expected(expected: &str, name: &str, model_id: &str, synonyms: &str) -> bool {
+    let exp = norm_line_token(expected);
+    if exp.is_empty() {
+        return true;
+    }
+    if norm_line_token(name) == exp || norm_line_token(model_id) == exp {
+        return true;
+    }
+    for syn in synonyms.split([';', ',', '|']) {
+        if !syn.trim().is_empty() && norm_line_token(syn) == exp {
+            return true;
+        }
+    }
+    false
+}
+
+fn norm_sex_token(s: &str) -> Option<&'static str> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "f" | "female" | "xx" | "xx_female" => Some("Female"),
+        "m" | "male" | "xy" | "xy_male" => Some("Male"),
+        _ => None,
+    }
+}
+
+fn evaluate_verdict(
+    report: &FastqQcReport,
+    expect_line: Option<&str>,
+    expect_sex: Option<&str>,
+) -> VerdictSummary {
+    let mut holds: Vec<String> = Vec::new();
+    let mut disclosures: Vec<String> = Vec::new();
+
+    if report.microbial.mycoplasma_status == "Contaminated" {
+        holds.push(format!(
+            "mycoplasma_contaminated:{}({:.1}RPM)",
+            report.microbial.top_mycoplasma_species, report.microbial.mycoplasma_rpm
+        ));
+    } else if report.microbial.mycoplasma_status == "Low_Trace" {
+        disclosures.push(format!(
+            "mycoplasma_low_trace:{}({:.1}RPM)",
+            report.microbial.top_mycoplasma_species, report.microbial.mycoplasma_rpm
+        ));
+    }
+
+    if report.fingerprint.status == FingerprintStatus::CrossContaminated {
+        let mix = report
+            .fingerprint
+            .mixture
+            .as_ref()
+            .map(|m| {
+                format!(
+                    "{}+{}({:.1}%)",
+                    m.primary_name,
+                    m.contaminant_name,
+                    m.alpha * 100.0
+                )
+            })
+            .unwrap_or_else(|| "Cross_Contaminated".to_owned());
+        holds.push(format!("cross_contaminated:{mix}"));
+    }
+    if report.contam_status == "Contaminated" {
+        holds.push(format!(
+            "ref_free_contaminated:alpha={:.4}",
+            report.fingerprint.ref_free_contam.estimated_alpha
+        ));
+    } else if report.contam_status == "Low_Trace" {
+        disclosures.push(format!(
+            "ref_free_low_trace:alpha={:.4}",
+            report.fingerprint.ref_free_contam.estimated_alpha
+        ));
+    }
+
+    for t in &report.microbial.all_detected {
+        if t.role == "CrossSpecies" && t.status == "Contaminated" {
+            holds.push(format!("cross_species_contaminated:{}({:.1}RPM)", t.name, t.rpm));
+        } else if t.role == "CrossSpecies" && t.status == "Low_Trace" {
+            disclosures.push(format!("cross_species_low_trace:{}({:.1}RPM)", t.name, t.rpm));
+        } else if t.role == "Virus" && t.status == "Detected" {
+            disclosures.push(format!("viral_hit:{}({:.1}RPM)", t.name, t.rpm));
+        } else if t.role == "Immortalization_Vector" && t.status == "Detected" {
+            disclosures.push(format!("immortalization_vector:{}({:.1}RPM)", t.name, t.rpm));
+        } else if t.role == "Vector" && t.status == "Detected" {
+            disclosures.push(format!("vector_cassette:{}({:.1}RPM)", t.name, t.rpm));
+        } else if (t.role == "Bacteria" || t.role == "Fungi") && t.status == "Detected" {
+            disclosures.push(format!("microbial_contaminant:{}({:.1}RPM)", t.name, t.rpm));
+        }
+    }
+
+    if let Some(exp_line) = expect_line.filter(|s| !s.trim().is_empty()) {
+        match report.fingerprint.status {
+            FingerprintStatus::ConfirmedMatch
+            | FingerprintStatus::SameDonorSubline
+            | FingerprintStatus::CrossContaminated => {
+                if let Some(top) = report.fingerprint.top_matches.first() {
+                    if !line_matches_expected(exp_line, &top.name, &top.model_id, &top.synonyms) {
+                        holds.push(format!(
+                            "expected_line_mismatch:expected={exp_line},observed={}({})",
+                            top.name, top.model_id
+                        ));
+                    }
+                }
+            }
+            FingerprintStatus::NovelOrUnlisted => {
+                disclosures.push(format!("expected_line_unlisted:expected={exp_line}"));
+            }
+            FingerprintStatus::InsufficientCoverage => {
+                disclosures.push(format!("expected_line_insufficient_coverage:expected={exp_line}"));
+            }
+        }
+    }
+
+    if let Some(exp_sex_raw) = expect_sex.filter(|s| !s.trim().is_empty()) {
+        if let Some(exp_sex) = norm_sex_token(exp_sex_raw) {
+            let obs_sex = report.sex.inferred_sex;
+            let obs_norm = norm_sex_token(obs_sex);
+            if obs_sex == "Ambiguous_XX_XY" {
+                holds.push(format!(
+                    "expected_sex_mismatch:expected={exp_sex},observed={obs_sex}"
+                ));
+            } else if let Some(on) = obs_norm {
+                if on != exp_sex {
+                    holds.push(format!(
+                        "expected_sex_mismatch:expected={exp_sex},observed={obs_sex}"
+                    ));
+                }
+            }
+        }
+    } else if report.sex.inferred_sex == "Ambiguous_XX_XY" {
+        disclosures.push("sex_ambiguous_xx_xy".to_owned());
+    }
+
+    let verdict = if !holds.is_empty() {
+        "HOLD"
+    } else if !disclosures.is_empty() {
+        "DISCLOSURE"
+    } else {
+        "PASS"
+    };
+
+    VerdictSummary {
+        verdict,
+        holds,
+        disclosures,
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_str_array(items: &[String]) -> String {
+    let inner: Vec<String> = items.iter().map(|s| json_escape(s)).collect();
+    format!("[{}]", inner.join(", "))
+}
+
+fn format_sample_json(
+    report: &FastqQcReport,
+    verdict: &VerdictSummary,
+    panel_snps: usize,
+    panel_lines: usize,
+    micro_taxa: usize,
+    external_db: Option<&Path>,
+) -> String {
+    let probes = builtin_kmer_qc_probes();
+    let top = report.fingerprint.top_matches.first();
+    let runner = report.fingerprint.top_matches.get(1);
+    let mix_json = match &report.fingerprint.mixture {
+        Some(m) => format!(
+            "{{\"primary\":{},\"primary_model_id\":{},\"contaminant\":{},\"contaminant_model_id\":{},\"alpha\":{:.4},\"delta_bic\":{:.2},\"lod\":{:.2},\"supporting_loci\":{},\"informative_loci\":{}}}",
+            json_escape(&m.primary_name),
+            json_escape(&m.primary_model_id),
+            json_escape(&m.contaminant_name),
+            json_escape(&m.contaminant_model_id),
+            m.alpha,
+            m.delta_bic,
+            m.mixture_lod,
+            m.supporting_loci,
+            m.informative_loci,
+        ),
+        None => "null".to_owned(),
+    };
+    let db_json = external_db
+        .map(|p| json_escape(&p.display().to_string()))
+        .unwrap_or_else(|| "null".to_owned());
+    let top_name = top.map(|m| m.name.as_str()).unwrap_or("None");
+    let top_mid = top.map(|m| m.model_id.as_str()).unwrap_or("None");
+    let top_lod = top
+        .map(|m| format!("{:.2}", m.lod_score))
+        .unwrap_or_else(|| "null".to_owned());
+    let runner_name = runner.map(|m| m.name.as_str()).unwrap_or("None");
+
+    format!(
+        "{{\n  \"tool\": \"genomics-qc\",\n  \"version\": {},\n  \"panel\": {{\"num_snps\": {}, \"num_cell_lines\": {}, \"num_snp_probes\": {}, \"num_sex_probes\": {}, \"num_microbial_taxa\": {}, \"external_db\": {}}},\n  \"sample\": {},\n  \"verdict\": {},\n  \"holds\": {},\n  \"disclosures\": {},\n  \"assay_inferred\": {},\n  \"reads_scanned\": {},\n  \"fingerprint\": {{\"status\": {}, \"covered_snps\": {}, \"mean_dp\": {:.2}, \"top_match\": {}, \"top_model_id\": {}, \"top_lod\": {}, \"runner_up\": {}, \"mixture\": {}}},\n  \"contamination\": {{\"alpha\": {:.4}, \"status\": {}, \"sites\": {}}},\n  \"sex\": {{\"inferred\": {}, \"xist_rpm\": {:.2}, \"chry_rpm\": {:.2}, \"chrx_auto_ratio\": {:.3}, \"chry_auto_ratio\": {:.3}, \"chrx_het_snps\": {}, \"chrx_covered_snps\": {}}},\n  \"microbial\": {{\"mycoplasma_status\": {}, \"mycoplasma_rpm\": {:.2}, \"top_mycoplasma\": {}, \"viral_hits\": {}, \"immortalization_vectors\": {}, \"cross_species_hits\": {}, \"vector_status\": {}, \"vector_top_hit\": {}, \"microbial_top_hit\": {}, \"mouse_pct\": {:.3}}}\n}}",
+        json_escape(env!("CARGO_PKG_VERSION")),
+        panel_snps,
+        panel_lines,
+        probes.snp_probes.len(),
+        probes.sex_probes.len(),
+        micro_taxa,
+        db_json,
+        json_escape(&report.sample_name),
+        json_escape(verdict.verdict),
+        json_str_array(&verdict.holds),
+        json_str_array(&verdict.disclosures),
+        json_escape(report.assay_inferred.as_str()),
+        report.reads_scanned,
+        json_escape(report.fingerprint.status.as_str()),
+        report.fp_covered_snps,
+        report.fp_mean_dp,
+        json_escape(top_name),
+        json_escape(top_mid),
+        top_lod,
+        json_escape(runner_name),
+        mix_json,
+        report.fingerprint.ref_free_contam.estimated_alpha,
+        json_escape(report.contam_status),
+        report.fingerprint.ref_free_contam.hom_sites_tested,
+        json_escape(report.sex.inferred_sex),
+        report.sex.xist_rpm,
+        report.sex.chry_rpm,
+        report.sex.chrx_auto_ratio,
+        report.sex.chry_auto_ratio,
+        report.sex.chrx_het_snps,
+        report.sex.chrx_covered_snps,
+        json_escape(report.microbial.mycoplasma_status),
+        report.microbial.mycoplasma_rpm,
+        json_escape(&report.microbial.top_mycoplasma_species),
+        json_escape(&report.microbial.viral_hits_summary),
+        json_escape(&report.microbial.immortalization_vector_hits_summary),
+        json_escape(&report.microbial.cross_species_hits_summary),
+        json_escape(report.vector_status),
+        json_escape(&report.vector_top_hit),
+        json_escape(&report.microbial_top_hit),
+        report.mouse_pct,
+    )
+}
+
+#[derive(Clone, Debug)]
+struct BatchJob {
+    sample_name: String,
+    input: FastqQcInput,
+    out_prefix: PathBuf,
+    expect_line: Option<String>,
+    expect_sex: Option<String>,
+}
+
+fn parse_batch_manifest(
+    manifest_path: &Path,
+    default_out_base: &Path,
+    default_interleaved: bool,
+    default_expect_line: Option<&str>,
+    default_expect_sex: Option<&str>,
+) -> Result<Vec<BatchJob>, Box<dyn std::error::Error>> {
+    let f = File::open(manifest_path)
+        .map_err(|e| format!("failed to open --batch manifest {}: {e}", manifest_path.display()))?;
+    let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new(""));
+    let mut jobs = Vec::new();
+
+    let resolve_rel = |raw: &str| -> PathBuf {
+        let p = PathBuf::from(raw);
+        if p.is_relative() && !p.exists() && !manifest_dir.as_os_str().is_empty() {
+            let joined = manifest_dir.join(&p);
+            if joined.exists() {
+                return joined;
+            }
+        }
+        p
+    };
+
+    for (li, line_res) in BufReader::new(f).lines().enumerate() {
+        let raw = line_res?;
+        let s = raw.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = s.split('\t').map(str::trim).collect();
+        if cols.len() < 2 {
+            return Err(format!(
+                "invalid --batch manifest row {} (expected at least 2 tab-separated columns: sample\\tr1): {s:?}",
+                li + 1
+            )
+            .into());
+        }
+        let c0 = cols[0].to_ascii_lowercase();
+        let c1 = cols[1].to_ascii_lowercase();
+        if li == 0
+            && (c0 == "sample" || c0 == "sample_name" || c0 == "id")
+            && (c1 == "r1" || c1 == "fastq" || c1 == "fastq_1" || c1 == "path" || c1 == "input")
+        {
+            continue;
+        }
+        let sample_name = cols[0].to_owned();
+        let r1_raw = cols[1];
+        let r2_opt = cols
+            .get(2)
+            .copied()
+            .filter(|v| !v.is_empty() && *v != "." && *v != "-");
+        let input = if let Some(il) = r1_raw.strip_prefix("interleaved:") {
+            FastqQcInput::Interleaved(resolve_rel(il))
+        } else if let Some(r2_str) = r2_opt {
+            FastqQcInput::PairedEnd {
+                r1: resolve_rel(r1_raw),
+                r2: resolve_rel(r2_str),
+            }
+        } else if default_interleaved {
+            FastqQcInput::Interleaved(resolve_rel(r1_raw))
+        } else {
+            FastqQcInput::SingleEnd(resolve_rel(r1_raw))
+        };
+
+        let out_prefix = cols
+            .get(3)
+            .copied()
+            .filter(|v| !v.is_empty() && *v != ".")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_out_base.join(&sample_name));
+        let expect_line = cols
+            .get(4)
+            .copied()
+            .filter(|v| !v.is_empty() && *v != ".")
+            .map(ToOwned::to_owned)
+            .or_else(|| default_expect_line.map(ToOwned::to_owned));
+        let expect_sex = cols
+            .get(5)
+            .copied()
+            .filter(|v| !v.is_empty() && *v != ".")
+            .map(ToOwned::to_owned)
+            .or_else(|| default_expect_sex.map(ToOwned::to_owned));
+
+        jobs.push(BatchJob {
+            sample_name,
+            input,
+            out_prefix,
+            expect_line,
+            expect_sex,
+        });
+    }
+    if jobs.is_empty() {
+        return Err("no samples found in --batch manifest".into());
+    }
+    Ok(jobs)
+}
+
+fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let t0 = Instant::now();
     let cli = Cli::parse();
+    let threads = cli.threads.max(1);
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build_global();
 
     // Cross-assay cohort QC & pairwise sample-swap kinship mode (`--cohort`)
     if let Some(cohort_inputs) = &cli.cohort {
+        let mut all_inputs = cohort_inputs.clone();
+        if let Some(ref_banks) = &cli.ref_bank {
+            all_inputs.extend(ref_banks.iter().cloned());
+        }
+        let expected_donor_map = match &cli.expected_donors {
+            Some(p) => Some(parse_expected_donors_tsv(p)?),
+            None => None,
+        };
         let cfg = CohortQcConfig {
             min_dp: cli.kinship_min_dp,
             min_shared_sites: cli.min_shared_sites,
+            expected_donor_map,
             ..CohortQcConfig::default()
         };
-        let threads = cli.threads.max(1);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()?;
-        let stats = pool.install(|| run_cohort_qc(cohort_inputs, &cli.out, &cfg))?;
+        let stats = run_cohort_qc(&all_inputs, &cli.out, &cfg)?;
         eprintln!(
-            "[genomics-qc] cohort samples={} fp_samples={} pairs={} same_donor={} flagged_swaps={} threads={} elapsed={:.2}s -> {}.cohort_{{qc,kinship,swaps}}.tsv",
+            "[genomics-qc] cohort samples={} fp_samples={} pairs={} same_donor={} flagged_swaps={} threads={} elapsed={:.2}s -> {}.cohort_{{qc,kinship,swaps,clusters}}.tsv",
             stats.num_samples,
             stats.num_fp_samples,
             stats.num_pairs_tested,
@@ -576,7 +984,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             t0.elapsed().as_secs_f64(),
             cli.out.display(),
         );
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     // Optionally open external .gann/.lann companion DB
@@ -607,23 +1015,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             &cli.out,
             cli.sample_name.as_deref(),
             profile_mode,
-            cli.threads.max(1),
+            threads,
             panel,
         )?;
         eprintln!(
             "[genomics-qc] rescored={} panel_lines={} threads={} elapsed={:.2}s -> {}",
             n,
             panel.num_cell_lines(),
-            cli.threads.max(1),
+            threads,
             t0.elapsed().as_secs_f64(),
             out_path.display(),
         );
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
-
-    let r1 = cli
-        .r1
-        .ok_or("one of -1/--r1, --fp-sites, or --cohort must be provided")?;
 
     let assay = QcAssayMode::parse(&cli.assay).ok_or_else(|| {
         format!(
@@ -631,32 +1035,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             cli.assay
         )
     })?;
-
-    let sample_name = cli.sample_name.unwrap_or_else(|| {
-        cli.out
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("SAMPLE")
-            .to_owned()
-    });
-
-    let input = if cli.interleaved {
-        FastqQcInput::Interleaved(r1)
-    } else if let Some(r2) = cli.r2 {
-        FastqQcInput::PairedEnd { r1, r2 }
-    } else {
-        FastqQcInput::SingleEnd(r1)
-    };
-
-    let cfg = FastqQcConfig {
-        sample_name,
-        max_reads: cli.max_reads,
-        threads: cli.threads.max(1),
-        min_bq: cli.min_bq,
-        assay,
-        ..FastqQcConfig::default()
-    };
 
     let ext_micro = ann
         .as_ref()
@@ -690,8 +1068,188 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         microbial_index: ext_micro.as_ref(),
     };
 
-    let report = scan_fastq_qc(&input, &cfg, panels)?;
+    // Construct scanner ONCE (reused across all N samples in `--batch` mode!)
+    let scanner = FastqQcScanner::new(panels, cli.min_bq);
+    let builtin_fp = builtin_depmap_panel();
+    let active_panel_snps = fp_panel_ref
+        .filter(|e| e.num_snps() >= builtin_fp.num_snps())
+        .map(|e| e.num_snps())
+        .unwrap_or_else(|| builtin_fp.num_snps());
+    let active_panel_lines = fp_panel_ref
+        .filter(|e| e.num_snps() >= builtin_fp.num_snps())
+        .map(|e| e.num_cell_lines())
+        .unwrap_or_else(|| builtin_fp.num_cell_lines());
+    let active_micro_taxa = ext_micro
+        .as_ref()
+        .map(|m| m.num_taxa())
+        .unwrap_or_else(|| builtin_microbial_screen().num_taxa());
+
+    // Batch manifest mode (`--batch <manifest.tsv>`)
+    if let Some(manifest_path) = &cli.batch {
+        let jobs = parse_batch_manifest(
+            manifest_path,
+            &cli.out,
+            cli.interleaved,
+            cli.expect_line.as_deref(),
+            cli.expect_sex.as_deref(),
+        )?;
+        let mut any_hold = false;
+        let mut summary_rows: Vec<(String, &'static str, String, String, String)> =
+            Vec::with_capacity(jobs.len());
+        let mut json_entries: Vec<String> = Vec::new();
+
+        for job in &jobs {
+            let ts = Instant::now();
+            let cfg = FastqQcConfig {
+                sample_name: job.sample_name.clone(),
+                max_reads: cli.max_reads,
+                threads,
+                min_bq: cli.min_bq,
+                assay,
+                ..FastqQcConfig::default()
+            };
+            let report = scan_fastq_qc_with_scanner(&scanner, &job.input, &cfg)?;
+            let paths = write_fastq_qc_outputs(&job.out_prefix, &report, fp_panel_ref)?;
+            let verdict = evaluate_verdict(
+                &report,
+                job.expect_line.as_deref(),
+                job.expect_sex.as_deref(),
+            );
+            if verdict.verdict == "HOLD" {
+                any_hold = true;
+            }
+            if cli.json {
+                let jstr = format_sample_json(
+                    &report,
+                    &verdict,
+                    active_panel_snps,
+                    active_panel_lines,
+                    active_micro_taxa,
+                    cli.db.as_deref(),
+                );
+                let json_path = PathBuf::from(format!("{}.qc.json", job.out_prefix.display()));
+                std::fs::write(&json_path, format!("{jstr}\n"))?;
+                json_entries.push(jstr);
+            }
+            let top_name = report
+                .fingerprint
+                .top_matches
+                .first()
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| "None".to_owned());
+            summary_rows.push((
+                job.sample_name.clone(),
+                verdict.verdict,
+                verdict.holds.join(";"),
+                verdict.disclosures.join(";"),
+                paths.qc_tsv.display().to_string(),
+            ));
+            eprintln!(
+                "[genomics-qc] batch sample={} verdict={} fp={} top={} contam={:.4}({}) sex={} myco={} elapsed={:.2}s -> {}",
+                report.sample_name,
+                verdict.verdict,
+                report.fingerprint.status.as_str(),
+                top_name,
+                report.fingerprint.ref_free_contam.estimated_alpha,
+                report.contam_status,
+                report.sex.inferred_sex,
+                report.microbial.mycoplasma_status,
+                ts.elapsed().as_secs_f64(),
+                paths.qc_tsv.display(),
+            );
+        }
+
+        let summary_path = PathBuf::from(format!("{}.batch_summary.tsv", cli.out.display()));
+        if let Some(parent) = summary_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        {
+            let mut w = BufWriter::new(File::create(&summary_path)?);
+            writeln!(w, "Sample\tVerdict\tHolds\tDisclosures\tQC_TSV")?;
+            for (s, v, h, d, p) in &summary_rows {
+                writeln!(
+                    w,
+                    "{s}\t{v}\t{}\t{}\t{p}",
+                    if h.is_empty() { "None" } else { h },
+                    if d.is_empty() { "None" } else { d },
+                )?;
+            }
+            w.flush()?;
+        }
+        if cli.json {
+            let batch_json_path = PathBuf::from(format!("{}.batch.json", cli.out.display()));
+            std::fs::write(
+                &batch_json_path,
+                format!("[\n{}\n]\n", json_entries.join(",\n")),
+            )?;
+        }
+        eprintln!(
+            "[genomics-qc] batch_done samples={} holds={} elapsed={:.2}s -> {}",
+            jobs.len(),
+            summary_rows.iter().filter(|r| r.1 == "HOLD").count(),
+            t0.elapsed().as_secs_f64(),
+            summary_path.display(),
+        );
+        return Ok(if cli.fail_on_hold && any_hold {
+            ExitCode::from(2)
+        } else {
+            ExitCode::SUCCESS
+        });
+    }
+
+    // Single-sample FASTQ/FASTA scan mode
+    let r1 = cli
+        .r1
+        .ok_or("one of -1/--r1, --batch, --fp-sites, or --cohort must be provided")?;
+
+    let sample_name = cli.sample_name.unwrap_or_else(|| {
+        cli.out
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("SAMPLE")
+            .to_owned()
+    });
+
+    let input = if cli.interleaved {
+        FastqQcInput::Interleaved(r1)
+    } else if let Some(r2) = cli.r2 {
+        FastqQcInput::PairedEnd { r1, r2 }
+    } else {
+        FastqQcInput::SingleEnd(r1)
+    };
+
+    let cfg = FastqQcConfig {
+        sample_name,
+        max_reads: cli.max_reads,
+        threads,
+        min_bq: cli.min_bq,
+        assay,
+        ..FastqQcConfig::default()
+    };
+
+    let report = scan_fastq_qc_with_scanner(&scanner, &input, &cfg)?;
     let paths = write_fastq_qc_outputs(&cli.out, &report, fp_panel_ref)?;
+    let verdict = evaluate_verdict(
+        &report,
+        cli.expect_line.as_deref(),
+        cli.expect_sex.as_deref(),
+    );
+
+    if cli.json {
+        let json_path = PathBuf::from(format!("{}.qc.json", cli.out.display()));
+        let jstr = format_sample_json(
+            &report,
+            &verdict,
+            active_panel_snps,
+            active_panel_lines,
+            active_micro_taxa,
+            cli.db.as_deref(),
+        );
+        std::fs::write(&json_path, format!("{jstr}\n"))?;
+    }
 
     let top_match = report
         .fingerprint
@@ -701,8 +1259,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| "None".to_owned());
 
     eprintln!(
-        "[genomics-qc] sample={} assay={} scanned={} resynced={} fp_snps={} (mean_dp={:.1}) fp={} top={} contam={:.4}({}) sex={} myco={} vec={} micro={} elapsed={:.2}s -> {}",
+        "[genomics-qc] sample={} verdict={} assay={} scanned={} resynced={} fp_snps={} (mean_dp={:.1}) fp={} top={} contam={:.4}({}) sex={} myco={} vec={} micro={} elapsed={:.2}s -> {}",
         report.sample_name,
+        verdict.verdict,
         report.assay_inferred.as_str(),
         report.reads_scanned,
         report.singletons_resynced,
@@ -720,12 +1279,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         paths.qc_tsv.display(),
     );
 
-    Ok(())
+    Ok(if cli.fail_on_hold && verdict.verdict == "HOLD" {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
@@ -736,7 +1299,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use genomics_qc::fastq_qc::builtin_kmer_qc_probes;
+    use genomics_qc::fastq_qc::{builtin_kmer_qc_probes, scan_fastq_qc};
 
     fn decode_kmer(km: u64, k: usize) -> Vec<u8> {
         const BASES: [u8; 4] = *b"ACGT";
