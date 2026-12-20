@@ -80,8 +80,9 @@ pub fn default_classify_spikein(name: &str, accession: &str) -> Option<SpikeInSp
     }
 }
 
-/// Heuristic identifying immortalization / T-antigen / plasmid viral vectors (such as SV40)
-/// that should be separated from pathogenic/oncogenic `#Viral_Hits` (EBV, HPV16, HPV18, HBV, Sendai).
+/// Heuristic identifying immortalization / T-antigen / E1A-E1B / plasmid viral vectors (such as
+/// SV40 and HEK293-integrated Ad5) that should be separated from pathogenic/oncogenic `#Viral_Hits`
+/// (EBV, HPV16, HPV18, HBV, Sendai, XMRV_MLV, SMRV, etc.).
 pub fn is_immortalization_vector_taxon(name: &str) -> bool {
     let ln = name.trim().to_ascii_lowercase();
     ln == "sv40"
@@ -89,6 +90,11 @@ pub fn is_immortalization_vector_taxon(name: &str) -> bool {
         || ln.starts_with("sv40-")
         || ln.contains("simian_virus_40")
         || ln.contains("simian virus 40")
+        || ln == "ad5"
+        || ln.starts_with("ad5_")
+        || ln.starts_with("ad5-")
+        || ln.contains("adenovirus_5")
+        || ln.contains("adenovirus 5")
 }
 
 /// Heuristic identifying engineering/selection vector taxa inside a companion DB.
@@ -285,9 +291,12 @@ impl OwnedMicrobialPanel {
 static BUILTIN_MICROBIAL_BIN_GZ: &[u8] = include_bytes!("../data/builtin_microbial_grch38.bin.gz");
 
 /// Lazy-loaded (`OnceLock`) built-in GRCh38 microbial, viral & cross-species contamination panel
-/// (11 lab *Mycoplasma*/*Acholeplasma* species + 6 oncogenic/lab viruses + stratified human-clean
-/// *Mus musculus* [~100k k-mers] and *Drosophila melanogaster* [~50k k-mers], GRCh38 + GENCODE v50
-/// + 1-bp-Hamming subtracted, `k = 25`, `stride_shift = 5` / stride 32, ~1.82 MiB compressed).
+/// (35 taxa: 11 lab *Mycoplasma*/*Acholeplasma* species + 18 oncogenic/lab viruses & retroviruses
+/// including `XMRV_MLV`, `SMRV`, `Ad5`, MIEP-masked `CMV`, `KSHV`, `HTLV1`, `BKV`, `JCV`, `AAV2`,
+/// `BVDV`, plasmid-masked `HIV1`, and `Baculovirus_AcMNPV` + 3 stratified human-clean cross-species
+/// organisms [`Mus_musculus`, `Drosophila_melanogaster`, `Spodoptera_frugiperda` / Sf9] + 3 curated
+/// rRNA-masked wet-lab contaminants [`E_coli`, `S_cerevisiae`, `C_acnes`], GRCh38 + GENCODE v50 +
+/// 1-bp-Hamming subtracted, `k = 25`, `stride_shift = 5` / stride 32, ~2.28 MiB compressed).
 ///
 /// See `crates/genomics-qc/NOTICE` for Public Domain NCBI RefSeq / Ensembl / UCSC attribution.
 pub fn builtin_microbial_panel() -> &'static OwnedMicrobialPanel {
@@ -299,8 +308,9 @@ pub fn builtin_microbial_panel() -> &'static OwnedMicrobialPanel {
 }
 
 /// Lazy-loaded (`OnceLock`) built-in [`MicrobialScreenIndex`] combining the embedded
-/// 19-taxon panel (11 *Mycoplasma*/*Acholeplasma* + 6 viruses + stratified *Mus musculus* &
-/// *Drosophila melanogaster*) with all 17 built-in PerturbAtlas 21-mer vector cassettes.
+/// 35-taxon panel (11 *Mycoplasma*/*Acholeplasma* + 18 viruses/retroviruses + 3 cross-species
+/// organisms + 3 bacterial/yeast contaminants) with all 17 built-in PerturbAtlas 21-mer vector
+/// cassettes.
 ///
 /// Zero allocation after first initialization; pass directly to
 /// [`MicrobialScreenIndex::screen_unmapped_pair`] and [`summarize_microbial`].
@@ -1090,12 +1100,19 @@ pub fn summarize_microbial(
                     ("CrossSpecies", st)
                 }
                 MicrobialCategory::BacteriaOther | MicrobialCategory::VectorCassette => {
-                    let st = if rpm >= 100.0 && uk >= 100 {
+                    let broad = uk >= 100 && (t.indexed_kmers == 0 || breadth_pct >= 0.5);
+                    let st = if rpm >= 100.0 && broad {
                         "Detected"
                     } else {
                         "Trace"
                     };
-                    ("Bacteria", st)
+                    let ln = t.name.to_ascii_lowercase();
+                    let role = if ln.contains("cerevisiae") || ln.contains("yeast") {
+                        "Fungi"
+                    } else {
+                        "Bacteria"
+                    };
+                    (role, st)
                 }
             }
         };
@@ -1392,9 +1409,9 @@ mod tests {
 
         assert_eq!(panel.k, 25);
         assert_eq!(panel.stride_shift, 5);
-        assert_eq!(panel.taxa.len(), 19);
-        assert_eq!(screen.num_taxa(), 19);
-        assert!(panel.kmers.len() > 400_000);
+        assert_eq!(panel.taxa.len(), 35);
+        assert_eq!(screen.num_taxa(), 35);
+        assert!(panel.kmers.len() > 500_000);
         assert!(
             elapsed_ms < 500.0,
             "unexpectedly slow builtin microbial init: {elapsed_ms:.2} ms"
@@ -1436,8 +1453,45 @@ mod tests {
             .iter()
             .filter(|t| t.category == MicrobialCategory::Virus)
             .count();
+        let xsp_count = panel
+            .taxa
+            .iter()
+            .filter(|t| t.category == MicrobialCategory::CrossSpecies)
+            .count();
+        let bact_count = panel
+            .taxa
+            .iter()
+            .filter(|t| t.category == MicrobialCategory::BacteriaOther)
+            .count();
         assert_eq!(myco_count, 11);
-        assert_eq!(virus_count, 6);
+        assert_eq!(virus_count, 18);
+        assert_eq!(xsp_count, 3);
+        assert_eq!(bact_count, 3);
+        for req in [
+            "XMRV_MLV",
+            "SMRV",
+            "Ad5",
+            "CMV",
+            "KSHV",
+            "HTLV1",
+            "BKV",
+            "JCV",
+            "AAV2",
+            "BVDV",
+            "HIV1",
+            "Baculovirus_AcMNPV",
+            "Spodoptera_frugiperda",
+            "E_coli",
+            "S_cerevisiae",
+            "C_acnes",
+        ] {
+            let t = panel
+                .taxa
+                .iter()
+                .find(|t| t.name == req)
+                .unwrap_or_else(|| panic!("missing built-in taxon {req}"));
+            assert!(t.indexed_kmers >= 100, "too few kmers for {req}");
+        }
         assert!(panel.taxa[mouse_tid as usize].indexed_kmers >= 90_000);
         assert!(panel.taxa[fly_tid as usize].indexed_kmers >= 45_000);
 
@@ -1639,6 +1693,9 @@ mod tests {
     fn test_sv40_separated_from_pathogenic_viral_hits() {
         assert!(is_immortalization_vector_taxon("SV40"));
         assert!(is_immortalization_vector_taxon("sv40_T_antigen"));
+        assert!(is_immortalization_vector_taxon("Ad5"));
+        assert!(is_immortalization_vector_taxon("ad5_e1a"));
+        assert!(is_immortalization_vector_taxon("Human_Adenovirus_5"));
         assert!(!is_immortalization_vector_taxon("EBV"));
         assert!(!is_immortalization_vector_taxon("HPV18"));
 
@@ -1664,24 +1721,36 @@ mod tests {
                     category: MicrobialCategory::Virus,
                     indexed_kmers: 240,
                 },
+                MicrobialTaxonInfo {
+                    name: "Ad5".to_owned(),
+                    accession: "AC_000008.1".to_owned(),
+                    category: MicrobialCategory::Virus,
+                    indexed_kmers: 1_062,
+                },
             ],
             kmers: &[],
         };
         let screen = MicrobialScreenIndex::new(Some(panel), |_, _| None);
 
-        // 1. SV40 alone: must NOT appear in #Viral_Hits, MUST appear in #Immortalization_Vector_Hits
-        let mut acc_sv40 = MicrobialAccum::new(3);
+        // 1. SV40 + Ad5 alone: must NOT appear in #Viral_Hits, MUST appear in #Immortalization_Vector_Hits
+        let mut acc_sv40 = MicrobialAccum::new(4);
         acc_sv40.taxon_reads[0] = 250;
+        acc_sv40.taxon_reads[3] = 180;
         for k in 0..40u32 {
             acc_sv40.taxon_unique_kmers[0].insert(k);
+            acc_sv40.taxon_unique_kmers[3].insert(k);
         }
         let rep_sv40 =
             summarize_microbial(&screen, &acc_sv40, 1_000_000, SpikeInSpecies::None, 500);
         assert_eq!(rep_sv40.viral_hits_summary, "None");
         assert!(rep_sv40
             .immortalization_vector_hits_summary
-            .starts_with("SV40(250,250.0RPM)"));
+            .contains("SV40(250,250.0RPM)"));
+        assert!(rep_sv40
+            .immortalization_vector_hits_summary
+            .contains("Ad5(180,180.0RPM)"));
         assert_eq!(rep_sv40.all_detected[0].role, "Immortalization_Vector");
+        assert_eq!(rep_sv40.all_detected[1].role, "Immortalization_Vector");
         assert_eq!(rep_sv40.all_detected[0].category, "Virus");
         assert_eq!(rep_sv40.all_detected[0].status, "Detected");
 
@@ -1693,9 +1762,9 @@ mod tests {
         let tsv = std::fs::read_to_string(&tsv_path).unwrap();
         let _ = std::fs::remove_file(&tsv_path);
         assert!(tsv.contains("#Viral_Hits\tNone\n"));
-        assert!(tsv.contains("#Immortalization_Vector_Hits\tSV40(250,250.0RPM)\n"));
+        assert!(tsv.contains("#Immortalization_Vector_Hits\tSV40(250,250.0RPM);Ad5(180,180.0RPM)\n"));
 
-        // 2. SV40 + EBV + HPV18: EBV & HPV18 appear in #Viral_Hits, SV40 stays in #Immortalization_Vector_Hits
+        // 2. SV40 + Ad5 + EBV + HPV18: EBV & HPV18 appear in #Viral_Hits, SV40 & Ad5 stay in #Immortalization_Vector_Hits
         let mut acc_both = acc_sv40;
         acc_both.taxon_reads[1] = 80;
         acc_both.taxon_reads[2] = 60;
@@ -1708,8 +1777,12 @@ mod tests {
         assert!(rep_both.viral_hits_summary.contains("EBV(80,80.0RPM)"));
         assert!(rep_both.viral_hits_summary.contains("HPV18(60,60.0RPM)"));
         assert!(!rep_both.viral_hits_summary.contains("SV40"));
+        assert!(!rep_both.viral_hits_summary.contains("Ad5"));
         assert!(rep_both
             .immortalization_vector_hits_summary
             .contains("SV40(250,250.0RPM)"));
+        assert!(rep_both
+            .immortalization_vector_hits_summary
+            .contains("Ad5(180,180.0RPM)"));
     }
 }

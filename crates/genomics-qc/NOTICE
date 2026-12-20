@@ -10,7 +10,7 @@ See `../../LICENSE` in the repository root for the full license text.
    (`data/builtin_depmap_grch38.fpdb.gz`) — CC BY 4.0 / Public Domain
 ---------------------------------------------------------------------
 `data/builtin_depmap_grch38.fpdb.gz` contains a stratified GRCh38 cell-line
-authentication panel (2,000 fingerprinting SNPs across 1,067 human cell lines:
+authentication panel (4,000 fingerprinting SNPs across 1,067 human cell lines:
 1,042 DepMap/CCLE cancer cell lines, 15 canonical non-DepMap workhorse cell
 lines, and 10 net-new Ewing sarcoma cell lines, with `RH1` merged into `EW8`
 synonyms) derived from:
@@ -22,7 +22,7 @@ synonyms) derived from:
 
 - Broad Institute Cancer Cell Line Encyclopedia (CCLE) Legacy Affymetrix
   Genome-Wide Human SNP Array 6.0 Birdseed genotype calls
-  (`CCLE_SNP.Birdseed.Calls_2013-07-29.tar.gz`, 1,820 non-ambiguous A/G and
+  (`CCLE_SNP.Birdseed.Calls_2013-07-29.tar.gz`, 3,820 non-ambiguous A/G and
   C/T transitions stratified across GENCODE v50 protein-coding exons,
   promoter/TSS ±2.5 kb open-chromatin loci, and uniformly spaced autosomal
   genome-wide loci), licensed under Creative Commons Attribution 4.0
@@ -50,23 +50,27 @@ synonyms) derived from:
 -------------------------------------------------------------------------
 `data/builtin_microbial_grch38.bin.gz` contains human-subtracted canonical
 25-mer signatures (`stride_shift = 5`, GRCh38 genomic + GENCODE v50 spliced
-exon-junction & 3'-poly(A) + 1-bp Hamming subtracted) across 19 taxa:
+exon-junction & 3'-poly(A) + exact 1-bp Hamming subtracted) across 35 taxa:
 
 - 11 laboratory *Mycoplasma* / *Acholeplasma* species (`Mycoplasma_hyorhinis`,
   `Mycoplasma_arginini`, `Mycoplasma_orale`, `Mycoplasma_fermentans`,
   `Mycoplasma_hominis`, `Mycoplasma_salivarium`, `Mycoplasma_pirum`,
   `Mycoplasma_genitalium`, `Acholeplasma_laidlawii`, `Mycoplasma_pneumoniae`,
-  `Mycoplasma_bovis`) and 6 oncogenic/laboratory viruses (`EBV`, `HPV16`,
-  `HPV18`, `HBV`, `SV40`, `Sendai`), derived from NCBI RefSeq reference
-  genomes (U.S. Government works in the Public Domain):
+  `Mycoplasma_bovis`) and 18 oncogenic/laboratory viruses and retroviruses
+  (`EBV`, `HPV16`, `HPV18`, `HBV`, `SV40`, `Sendai`, `XMRV_MLV`, `SMRV`,
+  `Ad5`, MIEP-masked `CMV`, `KSHV`, `HTLV1`, `BKV`, `JCV`, `AAV2`, `BVDV`,
+  lentivirus-plasmid-masked `HIV1`, and `Baculovirus_AcMNPV`), derived from
+  NCBI RefSeq reference genomes (U.S. Government works in the Public Domain):
   https://www.ncbi.nlm.nih.gov/refseq/
 
-- Stratified *Mus musculus* (`GRCm39`, ~100k k-mers: ~50% exonic/cDNA + chrM
-  and ~50% genome-wide unique tiles) and *Drosophila melanogaster* (`BDGP6.46` /
-  `dm6`, ~50k k-mers: ~50% exonic/cDNA + chrM and ~50% genome-wide unique
-  tiles) cross-species / spike-in panels derived from public NCBI RefSeq,
-  Ensembl, and UCSC Genome Browser reference assemblies (Public Domain /
-  open access):
+- Stratified *Mus musculus* (`GRCm39`, ~100k k-mers), *Drosophila melanogaster*
+  (`BDGP6.46` / `dm6`, ~50k k-mers), and *Spodoptera frugiperda* / Sf9
+  (`GCF_022539015.1`, ~21k k-mers) cross-species / spike-in / Tn5-carryover
+  panels, plus curated rRNA-masked wet-lab bacterial and yeast contaminants
+  (*Escherichia coli* K-12 MG1655 `NC_000913.3`, *Saccharomyces cerevisiae*
+  S288C `GCF_000146045.2`, and *Cutibacterium acnes* `NC_006085.1`), derived
+  from public NCBI RefSeq, Ensembl, and UCSC Genome Browser reference
+  assemblies (Public Domain / open access):
   https://www.ncbi.nlm.nih.gov/refseq/
   https://www.ensembl.org/
   https://genome.ucsc.edu/
@@ -75,9 +79,9 @@ exon-junction & 3'-poly(A) + 1-bp Hamming subtracted) across 19 taxa:
    (`data/builtin_kmer_qc_probes.bin.gz`) — Public Domain / CC BY 4.0
 ---------------------------------------------------------------------
 `data/builtin_kmer_qc_probes.bin.gz` contains genome-wide uniqueness-verified
-canonical 25-mer probes (4,094 SNP REF/ALT probes covering 1,998/2,000
-stratified GRCh38 fingerprinting SNPs + 49 spliced exon-junction SNP flanks +
-3,600 assay-aware sex and autosomal normalization probes) derived from:
+canonical 25-mer probes (8,124 SNP REF/ALT probes covering 3,998/4,000
+stratified GRCh38 fingerprinting SNPs + 64 spliced exon-junction SNP flank
+pairs + 3,600 assay-aware sex and autosomal normalization probes) derived from:
 
 - Genome Reference Consortium Human Build 38 (GRCh38 / RefSeq, Public Domain):
   https://www.ncbi.nlm.nih.gov/grc/human

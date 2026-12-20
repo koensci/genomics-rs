@@ -386,7 +386,7 @@ fn robust_af_ll(k: u32, n: u32, expected_af: f64, rho: f64) -> f64 {
 }
 
 /// Native pure-Rust truncation-conditioned 3-component contaminant genotype mixture MLE over
-/// `alpha in [0.000 ..= 0.300]` (step `0.002`) with a 2% uniform LOH/outlier floor (analogous to
+/// `alpha in [0.000 ..= 0.500]` (step `0.002`) with a 2% uniform LOH/outlier floor (analogous to
 /// the sequence-only likelihood model of VerifyBamID, with no BAM or external dependency).
 ///
 /// Accepts `(minor_count, dp, pop_other_af)` observations or computes them directly from
@@ -525,7 +525,7 @@ pub fn estimate_ref_free_contam(
     let ll0 = eval_ll(0.0);
     let mut best_alpha = 0.0f64;
     let mut best_ll = ll0;
-    for step in 1..=150 {
+    for step in 1..=250 {
         let alpha = (step as f64) * 0.002;
         let ll = eval_ll(alpha);
         if ll > best_ll {
@@ -633,7 +633,7 @@ pub fn authenticate_sample_with_contam_sites<P: FingerprintPanel + ?Sized>(
             .count()
     };
     let effective_min_dp = if !cfg.allow_shallow_dp_relax
-        || count_at_dp(cfg.min_dp) >= cfg.min_sites_for_call.max(30)
+        || count_at_dp(cfg.min_dp) >= cfg.min_sites_for_call.max(80)
     {
         cfg.min_dp
     } else if cfg.min_dp > 1 && count_at_dp(1) >= cfg.min_sites_for_call {
@@ -1238,9 +1238,19 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
                     }
                 }
 
-                // Gate (a): Multi-site support floor & fraction (>= 8 sites AND >= 25% of discriminating loci)
+                // Gate (a): Multi-site support floor & fraction (>= 8 sites AND >= 25% of
+                // discriminating loci, relaxed to >= 15% only when >= 12 supporting sites AND
+                // reference-free contamination independently confirms >= 4% minor-allele signal,
+                // rescuing genuine 5% mixtures on large 4k panels without relaxing pure-line guards).
                 let support_frac = (supporting as f64) / (best_inf.max(1) as f64);
-                if supporting < min_support_loci || support_frac < 0.25 {
+                let min_frac =
+                    if !ref_free_clean && ref_free_contam.estimated_alpha >= 0.04 && supporting >= 12
+                    {
+                        0.15
+                    } else {
+                        0.25
+                    };
+                if supporting < min_support_loci || support_frac < min_frac {
                     return None;
                 }
 
@@ -2766,9 +2776,9 @@ impl FingerprintPanel for OwnedFpPanel {
 static BUILTIN_DEPMAP_FPDB_GZ: &[u8] = include_bytes!("../data/builtin_depmap_grch38.fpdb.gz");
 
 /// Lazy-loaded (`OnceLock`) built-in GRCh38 DepMap/CCLE + workhorse + Ewing cell-line authentication
-/// panel (`2,000` stratified GRCh38 fingerprinting SNPs × `1,067` cell lines: 1,042 DepMap/CCLE +
+/// panel (`4,000` stratified GRCh38 fingerprinting SNPs × `1,067` cell lines: 1,042 DepMap/CCLE +
 /// 15 canonical non-DepMap workhorse lines + 10 net-new Ewing sarcoma lines from `PRJNA610192`, with
-/// `RH1` merged as a synonym of `EW8`; ~468 KiB compressed).
+/// `RH1` merged as a synonym of `EW8`; ~913 KiB compressed).
 ///
 /// Zero external files required; pass directly to [`authenticate_sample`],
 /// [`authenticate_sample_with_contam_sites`], and [`write_fp_sites_tsv_gz`].
@@ -3118,7 +3128,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         let panel = builtin_depmap_panel();
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(panel.num_fp_sites(), 2000);
+        assert_eq!(panel.num_fp_sites(), 4000);
         assert_eq!(panel.num_cell_lines(), 1067);
         assert!(elapsed_ms < 500.0, "unexpectedly slow fpdb init: {elapsed_ms:.2} ms");
 
@@ -3743,7 +3753,7 @@ mod tests {
     #[test]
     fn test_builtin_workhorse_15_lines_present_zero_collisions_and_auth() {
         let panel = builtin_depmap_panel();
-        assert_eq!(panel.num_fp_sites(), 2000);
+        assert_eq!(panel.num_fp_sites(), 4000);
         assert_eq!(panel.num_cell_lines(), 1067);
 
         let expected_workhorse: [(&str, &str); 25] = [
@@ -4015,5 +4025,69 @@ mod tests {
         );
         assert!(rep.mixture.is_none());
         assert_eq!(rep.top_matches[0].name, "K-562");
+    }
+
+    #[test]
+    fn test_ref_free_contam_high_fraction_mixture_above_30pct() {
+        let panel = builtin_depmap_panel();
+        let norm = |s: &str| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_uppercase())
+                .collect::<String>()
+        };
+        let a_ci = (0..panel.num_cell_lines())
+            .find(|&i| norm(panel.cell_line_info(i).name) == "HCT116")
+            .expect("HCT116");
+        let b_ci = (0..panel.num_cell_lines())
+            .find(|&i| norm(panel.cell_line_info(i).name) == "A549")
+            .expect("A549");
+        let n = panel.num_snps();
+        let mafs: Vec<f32> = (0..n).map(|i| panel.snp_maf(i)).collect();
+        let is_x: Vec<bool> = (0..n).map(|i| panel.snp_is_chrx(i)).collect();
+
+        let sim_mix = |alpha: f64, seed: u64| -> RefFreeContamReport {
+            let mut rng = seed;
+            let counts: Vec<SiteCounts> = (0..n)
+                .map(|si| {
+                    let (Some(da), Some(db)) = (
+                        panel.cell_line_genotype(a_ci, si).dosage(),
+                        panel.cell_line_genotype(b_ci, si).dosage(),
+                    ) else {
+                        return SiteCounts::default();
+                    };
+                    let raw = (1.0 - alpha) * da + alpha * db;
+                    let p = (raw * 0.997 + (1.0 - raw) * 0.003).clamp(0.001, 0.999);
+                    let dp = 60u32;
+                    let alt = sim_binom(dp, p, &mut rng);
+                    SiteCounts::from_ref_alt(dp - alt, alt)
+                })
+                .collect();
+            estimate_ref_free_contam(&counts, &mafs, &is_x, 10, 0.003)
+        };
+
+        let rep0 = sim_mix(0.0, 0x000A_11CE_0001);
+        assert_eq!(rep0.status, "Clean");
+        assert!(
+            rep0.estimated_alpha < 0.01,
+            "pure sample alpha should be ~0, got {}",
+            rep0.estimated_alpha
+        );
+
+        let rep10 = sim_mix(0.10, 0x000A_11CE_0010);
+        assert_eq!(rep10.status, "Contaminated");
+        assert!(
+            (0.07..=0.14).contains(&rep10.estimated_alpha),
+            "10% mixture alpha out of range: {}",
+            rep10.estimated_alpha
+        );
+
+        let rep42 = sim_mix(0.42, 0x000A_11CE_0042);
+        assert_eq!(rep42.status, "Contaminated");
+        assert!(
+            rep42.estimated_alpha > 0.35 && rep42.estimated_alpha <= 0.50,
+            "42% high-fraction mixture should recover >0.35 without clipping at 0.30, got {}",
+            rep42.estimated_alpha
+        );
     }
 }

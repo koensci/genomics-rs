@@ -17,9 +17,9 @@ The workspace has three library crates and one standalone CLI crate. Both `genom
 
 ```toml
 [dependencies]
-genomics-core = "0.2"
-genomics-qc = "0.2"    # optional
-genomics-anno = "0.2"  # optional
+genomics-core = "0.3"
+genomics-qc = "0.3"    # optional
+genomics-anno = "0.3"  # optional
 ```
 
 Requires Rust 1.87+ (`edition = "2021"`). Building from source requires `cmake` and a C compiler for `flate2`'s `zlib-ng` backend.
@@ -41,9 +41,9 @@ Requires Rust 1.87+ (`edition = "2021"`). Building from source requires `cmake` 
 
 ### `genomics-qc`
 
-- **`fastq_qc`** — alignment-free, zero-index single-pass FASTQ/FASTA forensic QC scanner using an embedded GRCh38 `k = 25` probe table (~43 KiB compressed: 1,998/2,000 stratified fingerprinting SNPs + 49 spliced flanks + 3,600 assay-aware sex/normalization probes) fused with 17-cassette vector and microbial screening.
-- **`fingerprint`** — DepMap/CCLE cell-line authentication, 2-line BIC mixture deconvolution, native pure-Rust reference-free contamination estimation (`Contam_Alpha`, analogous to the sequence-only likelihood model of VerifyBamID, with no BAM or external dependency), pairwise kinship, and `.fpdb` v1 I/O. Ships a lazy-loaded built-in GRCh38 panel (2,000 stratified SNPs × 1,067 lines: 1,042 DepMap/CCLE + 15 workhorse + 10 Ewing sarcoma lines, ~468 KiB compressed) for zero-setup QC.
-- **`microbial` & `vector_cassettes`** — 5-probe blocked Bloom screening for unmapped reads with a genome-breadth Mycoplasma guard, cross-species breadth gating, and chromatin spike-in hooks. Ships a lazy-loaded built-in GRCh38 panel covering all 11 lab *Mycoplasma*/*Acholeplasma* species, 6 viruses, stratified human-clean *Mus musculus* (~100k k-mers) and *Drosophila melanogaster* (~50k k-mers), plus 17 PerturbAtlas vector cassettes (~1.82 MiB compressed) for zero-external-file QC across all 8 forensic axes.
+- **`fastq_qc`** — alignment-free, zero-index single-pass FASTQ/FASTA forensic QC scanner using an embedded GRCh38 `k = 25` probe table (~63 KiB compressed: 3,998/4,000 stratified fingerprinting SNPs + 64 spliced flank pairs + 3,600 assay-aware sex/normalization probes) fused with 17-cassette vector and 35-taxon microbial/viral/cross-species screening.
+- **`fingerprint`** — DepMap/CCLE cell-line authentication, 2-line BIC mixture deconvolution, native pure-Rust reference-free contamination estimation (`Contam_Alpha`, analogous to the sequence-only likelihood model of VerifyBamID, with no BAM or external dependency), pairwise kinship, and `.fpdb` v1 I/O. Ships a lazy-loaded built-in GRCh38 panel (4,000 stratified SNPs × 1,067 lines: 1,042 DepMap/CCLE + 15 workhorse + 10 Ewing sarcoma lines, ~913 KiB compressed) for zero-setup QC.
+- **`microbial` & `vector_cassettes`** — 5-probe blocked Bloom screening for unmapped reads with a genome-breadth Mycoplasma guard, cross-species breadth gating, immortalization-vector separation (`SV40`, `Ad5`), and chromatin spike-in hooks. Ships a lazy-loaded built-in GRCh38 panel covering 35 taxa (all 11 lab *Mycoplasma*/*Acholeplasma* species, 18 viruses/retroviruses including XMRV/MLV, SMRV, Ad5, MIEP-masked CMV, KSHV, HTLV1, BKV, JCV, AAV2, BVDV, plasmid-masked HIV1, and AcMNPV, stratified *Mus musculus*, *Drosophila melanogaster*, and *Spodoptera frugiperda*/Sf9, plus rRNA-masked *E. coli*, *S. cerevisiae*, and *C. acnes*) alongside 17 PerturbAtlas vector cassettes (~2.28 MiB compressed) for zero-external-file QC across all 8 forensic axes.
 - **`cohort`** — unified cross-assay `cohort-qc` driver merging RNA-seq, WES, and chromatin/Hi-C `.qc.tsv` and `.fp_sites.tsv.gz` outputs into `.cohort_qc.tsv`, `.cohort_kinship.tsv`, and `.cohort_swaps.tsv`.
 - **`sex`** — GRCh38 non-PAR `chrX` and MSY `chrY` intervals, DNA sex dosage with `chrX` het-SNP rescue, and RNA-seq `XIST` classification.
 

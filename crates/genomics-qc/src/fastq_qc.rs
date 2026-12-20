@@ -16,8 +16,10 @@
 //! 3. **Microbial, viral, cross-species & 17-cassette vector screening (`k = 25` + `k = 21`)**:
 //!    Reuses the rolling `fwd25`/`rc25` state to extract `canon21 = (fwd25 & MASK_21).min(rc25 >> 8)`
 //!    for the 17 built-in PerturbAtlas vector cassettes alongside [`MicrobialScreenIndex`]
-//!    (built-in 19-taxon panel: 11 *Mycoplasma*/*Acholeplasma* + 6 viruses + stratified human-clean
-//!    *Mus musculus* & *Drosophila melanogaster* by default, or full `.gann`/`.lann` override).
+//!    (built-in 35-taxon panel: 11 *Mycoplasma*/*Acholeplasma* + 18 viruses/retroviruses +
+//!    3 stratified cross-species organisms [*Mus musculus*, *Drosophila melanogaster*,
+//!    *Spodoptera frugiperda* / Sf9] + 3 wet-lab bacterial/yeast contaminants by default, or full
+//!    `.gann`/`.lann` override).
 //!
 //! Output is strictly bit-identical across thread counts (`-t 1 == -t 4 == -t 8`) and emits
 //! `<out>.qc.tsv`, `<out>.fp_sites.tsv.gz`, `<out>.fingerprint.tsv`, and `<out>.microbial.tsv`
@@ -107,7 +109,7 @@ impl ProbeClass {
 pub struct SnpKmerProbe {
     /// Canonical 2-bit encoded 25-mer (`fwd.min(rc)`).
     pub canon_kmer: u64,
-    /// Index into `builtin_depmap_panel().fp_snps()` (`0..2000`).
+    /// Index into `builtin_depmap_panel().fp_snps()` (`0..4000`).
     pub snp_idx: u16,
     /// 0-based position of the SNP base within the genomic `+` orientation 25-mer (`0..25`).
     pub snp_offset: u8,
@@ -911,14 +913,27 @@ impl<'a> FastqQcScanner<'a> {
         // exceed the exonic/genomic enrichment ratio of `DnaWes` while remaining sparse at
         // individual SNPs (`mean_dp ~ 1–3×`). Fall back to `AssayProfile::Chromatin` (which
         // enables shallow-depth relaxation down to `min_dp = 1`) whenever a `DnaWes`-classified
-        // library has fewer than `min_sites_for_call` sites at `DP >= 5`.
+        // library has shallow per-site depth (`mean_dp < 4.0`) or `< 30` sites at `DP >= 5`.
         if assay_inferred == InferredAssay::DnaWes {
-            let dp5_sites = acc
-                .site_counts
-                .iter()
-                .filter(|sc| sc.depth() >= fp_cfg.min_dp)
-                .count();
-            if dp5_sites < fp_cfg.min_sites_for_call {
+            let mut dp5_sites = 0usize;
+            let mut cov_sites = 0usize;
+            let mut tot_dp = 0u64;
+            for sc in &acc.site_counts {
+                let d = sc.depth();
+                if d > 0 {
+                    cov_sites += 1;
+                    tot_dp += d as u64;
+                    if d >= fp_cfg.min_dp {
+                        dp5_sites += 1;
+                    }
+                }
+            }
+            let mean_dp = if cov_sites > 0 {
+                (tot_dp as f64) / (cov_sites as f64)
+            } else {
+                0.0
+            };
+            if dp5_sites < fp_cfg.min_sites_for_call.max(30) || (cov_sites > 0 && mean_dp < 4.0) {
                 fp_cfg = FingerprintConfig::for_profile(AssayProfile::Chromatin);
             }
         }
@@ -2563,7 +2578,7 @@ mod tests {
         // Construct a smaller 180-SNP external panel (mimicking legacy 180-SNP `.gann` DBs)
         // alongside a custom external microbial index.
         let builtin = builtin_depmap_panel();
-        assert_eq!(builtin.num_snps(), 2000);
+        assert_eq!(builtin.num_snps(), 4000);
         let snps: Vec<FpSnpMeta> = (0..180)
             .map(|i| {
                 let (c, p) = builtin.snp_chrom_pos(i);

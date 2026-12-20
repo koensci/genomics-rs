@@ -1230,7 +1230,7 @@ mod tests {
         let in_dir = dir.path().join("compat");
         std::fs::create_dir_all(&in_dir).unwrap();
         let panel = builtin_depmap_panel();
-        assert_eq!(panel.num_snps(), 2000);
+        assert_eq!(panel.num_snps(), 4000);
 
         let norm = |s: &str| {
             s.chars()

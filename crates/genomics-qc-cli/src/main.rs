@@ -421,8 +421,16 @@ fn run_rescore_fp_sites(
         } else {
             0.0
         };
-        let profile = resolve_rescore_profile(&item.path, profile_mode);
-        let fp_cfg = FingerprintConfig::for_profile(profile);
+        let mut profile = resolve_rescore_profile(&item.path, profile_mode);
+        let mut fp_cfg = FingerprintConfig::for_profile(profile);
+        if profile_mode == RescoreProfileMode::Auto && profile == AssayProfile::DnaWes {
+            let dp5_sites = counts.iter().filter(|c| c.depth() >= fp_cfg.min_dp).count();
+            if dp5_sites < fp_cfg.min_sites_for_call.max(30) || (covered_snps > 0 && mean_dp < 4.0)
+            {
+                profile = AssayProfile::Chromatin;
+                fp_cfg = FingerprintConfig::for_profile(profile);
+            }
+        }
         let rep = authenticate_sample(panel, &counts, &fp_cfg, None);
 
         let top = rep.top_matches.first();
