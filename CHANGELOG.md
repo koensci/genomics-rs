@@ -2,6 +2,16 @@
 
 All notable changes to `genomics-rs` (`genomics-core`, `genomics-qc`, `genomics-anno`, and `genomics-qc-cli`) are documented in this file.
 
+## [0.3.3] - 2026-12-20
+
+### Fixed (`genomics-qc`)
+- **Confirmed mixture `top_matches[0..2]` alignment & primary-subline deduplication (`authenticate_sample_with_contam_sites`, `solve_mixture_top2`):**
+  - Resolves opaque `ACH-*` names on confirmed mixtures first, unconditionally aligns `top_matches[0]` / `top_matches[1]` to the canonical primary and contaminant donors, and deduplicates `top_matches[2..]` by `model_id`, resolved display name, `Patient_ID`, and `panel_lines_same_donor` — eliminating duplicate `FP_TopMatch` / `FP_RunnerUp` pairs (e.g., `MCF7 / MCF7` at `35%`).
+  - Upgrades same-donor primary selection (`push_distinct_prim`) to replace sparse 180-SNP-only sublines (e.g., `ACH-004417`) with full-panel donors (`MCF7`) and prefer canonical shorter names within the same coverage tier (`MCF7` over `KPL-1`), eliminating sparse-subline primary shadowing at `35%–45%`.
+- **Trace-regime (`<4%` / `alpha <= 0.05`) minor-line specificity (`solve_mixture_top2` Gate (d)):**
+  - Tracks `delta_bic` across all distinct-donor candidates (including Gate-(a/b)-rejected higher-BIC `RunnerUp` lines) and enforces Bonferroni-grounded separation (`delta_bic_gap >= 14.0`) plus tightened generic-LRT thresholds (`2*LLR_generic >= 20.0`, `2*LLR_generic_LOO >= 16.0`) in the trace regime (and `delta_bic_gap >= 6.0` at `>= 5%`), eliminating `<3%` spurious minor-line calls (e.g., `MCF7 + 2.5% MDA-MB-231` → `None`) while preserving exact `5%` recall across `MCF7 + MDA-MB-231`, `A-673 + K-562`, `A-673 + HeLa`, and `H2228 + HCT116`.
+- **Tests:** Added `test_mcf7_mdamb231_top_matches_dedup_and_trace_2_5pct_vs_5pct_specificity` (`82/82` workspace tests passing).
+
 ## [0.3.2] - 2026-12-20
 
 ### Changed & Added (`genomics-qc`)

@@ -1164,49 +1164,8 @@ pub fn authenticate_sample_with_contam_sites<P: FingerprintPanel + ?Sized>(
 
     let mut mixture = solve_mixture_top2(panel, &scored, &sites, &ref_free_contam, cfg);
 
-    // When a high-fraction 2-line mixture (e.g. 35–50% minor) is confirmed, ensure `top_matches[0]`
-    // and `top_matches[1]` reflect the mixture's primary and contaminant lines so `FP_TopMatch` /
-    // `FP_RunnerUp` never report a low-SNP unrelated line whose negative single-line LOD happened
-    // to float above the two true donors!
-    if let Some(ref mix) = mixture {
-        if scored
-            .first()
-            .is_some_and(|top| top.model_id != mix.primary_model_id)
-        {
-            if let Some(pos) = scored
-                .iter()
-                .position(|m| m.model_id == mix.primary_model_id)
-            {
-                let m = scored.remove(pos);
-                scored.insert(0, m);
-            }
-            if let Some(pos) = scored
-                .iter()
-                .position(|m| m.model_id == mix.contaminant_model_id)
-            {
-                if pos > 1 {
-                    let m = scored.remove(pos);
-                    scored.insert(1, m);
-                }
-            }
-        }
-    }
-    scored.truncate(cfg.top_k.max(1));
-
-    // Resolve any remaining opaque `ACH-*` display names in `top_matches` and `mixture` to
-    // their canonical human-readable CellLineName (preserving exact `model_id` for provenance).
-    for m in &mut scored {
-        if is_opaque_ach_name(&m.name) {
-            if let Some((readable, canonical_pid)) =
-                resolve_opaque_line_name(panel, m.cell_line_idx, &pid_to_readable)
-            {
-                m.name = readable.to_owned();
-                if is_opaque_ach_name(&m.patient_id) && !canonical_pid.is_empty() {
-                    m.patient_id = canonical_pid.to_owned();
-                }
-            }
-        }
-    }
+    // Resolve any opaque `ACH-*` display names on `mixture` first so `top_matches` alignment
+    // can deduplicate by resolved canonical name as well as `model_id` / `patient_id`.
     if let Some(ref mut mix) = mixture {
         if is_opaque_ach_name(&mix.primary_name) {
             if let Some(ci) = (0..n_lines)
@@ -1227,6 +1186,67 @@ pub fn authenticate_sample_with_contam_sites<P: FingerprintPanel + ?Sized>(
             }
         }
     }
+
+    // Helper to resolve an opaque `ACH-*` display name on a `CellLineMatch` in place.
+    let resolve_match_name = |m: &mut CellLineMatch| {
+        if is_opaque_ach_name(&m.name) {
+            if let Some((readable, canonical_pid)) =
+                resolve_opaque_line_name(panel, m.cell_line_idx, &pid_to_readable)
+            {
+                m.name = readable.to_owned();
+                if is_opaque_ach_name(&m.patient_id) && !canonical_pid.is_empty() {
+                    m.patient_id = canonical_pid.to_owned();
+                }
+            }
+        }
+    };
+
+    // When a 2-line mixture is confirmed, align `top_matches[0]` = primary donor and
+    // `top_matches[1]` = contaminant donor, deduplicating any same-model, same-Patient_ID,
+    // genetically identical sibling, or same-resolved-name entries (e.g. `KPL-1` / `ACH-004417`
+    // resolving to `MCF7`) so `FP_TopMatch` and `FP_RunnerUp` are never identical!
+    if let Some(ref mix) = mixture {
+        let mut aligned: Vec<CellLineMatch> = Vec::with_capacity(cfg.top_k.max(2));
+        if let Some(pos) = scored
+            .iter()
+            .position(|m| m.model_id == mix.primary_model_id)
+        {
+            let mut m = scored.remove(pos);
+            resolve_match_name(&mut m);
+            aligned.push(m);
+        }
+        if let Some(pos) = scored
+            .iter()
+            .position(|m| m.model_id == mix.contaminant_model_id)
+        {
+            let mut m = scored.remove(pos);
+            resolve_match_name(&mut m);
+            aligned.push(m);
+        }
+        let max_keep = cfg.top_k.max(2);
+        for mut m in scored {
+            if aligned.len() >= max_keep {
+                break;
+            }
+            resolve_match_name(&mut m);
+            let dup = aligned.iter().any(|existing| {
+                existing.model_id == m.model_id
+                    || existing.name.eq_ignore_ascii_case(&m.name)
+                    || (!existing.patient_id.is_empty() && existing.patient_id == m.patient_id)
+                    || panel_lines_same_donor(panel, existing.cell_line_idx, m.cell_line_idx)
+            });
+            if !dup {
+                aligned.push(m);
+            }
+        }
+        scored = aligned;
+    } else {
+        scored.truncate(cfg.top_k.max(1));
+        for m in &mut scored {
+            resolve_match_name(m);
+        }
+    }
+    scored.truncate(cfg.top_k.max(1));
 
     let min_lod_confirm = if sites_covered >= 30 {
         cfg.min_confirm_lod
@@ -1472,26 +1492,62 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
 
     // Select up to 2 distinct-donor primary candidates from single-line `scored` so DepMap
     // sublines of the top match never crowd out the second donor in near-50/50 mixtures.
+    // If a same-donor candidate has strictly more genotyped sites (e.g. full 4k-SNP `MCF7` vs
+    // 180-SNP-only `ACH-004417`), replace the sparse subline with the full-coverage donor!
     let mut prim_cands: Vec<CellLineMatch> = Vec::with_capacity(4);
+    let count_genotyped = |ci: usize| -> usize {
+        sites
+            .iter()
+            .filter(|s| panel.cell_line_genotype(ci, s.fp_idx) != CellLineGenotype::Missing)
+            .count()
+    };
     let push_distinct_prim = |cands: &mut Vec<CellLineMatch>, cand: CellLineMatch| -> bool {
-        let dup = cands.iter().any(|existing| {
+        if let Some(pos) = cands.iter().position(|existing| {
             existing.cell_line_idx == cand.cell_line_idx
                 || (!existing.patient_id.is_empty() && existing.patient_id == cand.patient_id)
                 || panel_lines_same_donor(panel, existing.cell_line_idx, cand.cell_line_idx)
-        });
-        if !dup {
+        }) {
+            let cur_n = count_genotyped(cands[pos].cell_line_idx);
+            let new_n = count_genotyped(cand.cell_line_idx);
+            let cur_opaque = is_opaque_ach_name(&cands[pos].name);
+            let new_opaque = is_opaque_ach_name(&cand.name);
+            // Replace a same-donor candidate only when:
+            // (1) the new candidate has substantially higher panel coverage (e.g. full 4k-SNP
+            //     `MCF7` replacing 180-SNP-only `ACH-004417`), NOT a ~1–5% missingness difference
+            //     between two full-panel sublines (`KPL-1` vs `MCF7`); OR
+            // (2) both are in the same coverage tier and the new candidate has a cleaner canonical
+            //     name (non-opaque over `ACH-*`, or shorter name within 5.0 LOD, e.g. `MCF7` over
+            //     `KPL-1`).
+            let new_much_denser = new_n >= cur_n + 20 && (new_n * 4 >= cur_n * 5);
+            let cur_much_denser = cur_n >= new_n + 20 && (cur_n * 4 >= new_n * 5);
+            let same_tier_better_name = !cur_much_denser
+                && ((cur_opaque && !new_opaque)
+                    || (cur_opaque == new_opaque
+                        && cand.lod_score >= cands[pos].lod_score - 5.0
+                        && (cand.name.len(), cand.model_id.as_str())
+                            < (cands[pos].name.len(), cands[pos].model_id.as_str())));
+            if new_much_denser || same_tier_better_name {
+                cands[pos] = cand;
+            }
+            false
+        } else {
             cands.push(cand);
             true
-        } else {
-            false
         }
     };
+    // Prefer the highest-coverage canonical representative for `scored[0]`'s donor too.
     push_distinct_prim(&mut prim_cands, scored[0].clone());
     for cand in scored.iter().skip(1) {
-        if prim_cands.len() >= 2 {
-            break;
+        let same_as_first = (!prim_cands[0].patient_id.is_empty()
+            && cand.patient_id == prim_cands[0].patient_id)
+            || panel_lines_same_donor(panel, prim_cands[0].cell_line_idx, cand.cell_line_idx);
+        if same_as_first {
+            push_distinct_prim(&mut prim_cands, cand.clone());
+            continue;
         }
-        push_distinct_prim(&mut prim_cands, cand.clone());
+        if prim_cands.len() < 2 {
+            push_distinct_prim(&mut prim_cands, cand.clone());
+        }
     }
 
     // High-contamination (30–50% near-equal mixture) primary candidate rescue:
@@ -1660,7 +1716,20 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
         }
         let bic_pen = 2.0 * (n_a as f64).ln();
 
-        let mut cands_b: Vec<MixtureCall> = (0..n_lines)
+        enum MinorScanOutcome {
+            Passed {
+                cl_b: usize,
+                call: MixtureCall,
+                two_llr_generic: f64,
+                two_llr_generic_loo: f64,
+            },
+            RunnerUp {
+                cl_b: usize,
+                delta_bic: f64,
+            },
+        }
+
+        let scan_outcomes: Vec<MinorScanOutcome> = (0..n_lines)
             .into_par_iter()
             .filter(|&cl_b| cl_b != cl_a)
             .filter_map(|cl_b| {
@@ -1729,6 +1798,11 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
                     }
                 }
 
+                // Compare against BOTH best single-line model AND HWE population null
+                let ref_single_ll = ll_single_a.max(best_single_ll);
+                let delta_bic = 2.0 * (best_ll - ref_single_ll) - bic_pen;
+                let mix_lod = (best_ll - ll_null_all) / ln10;
+
                 // Gate (a): Multi-site support floor & fraction (>= 8 sites AND >= 25% of
                 // discriminating loci, relaxed to >= 15% only when >= 12 supporting sites AND
                 // reference-free contamination independently confirms >= 4% minor-allele signal,
@@ -1741,16 +1815,16 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
                     } else {
                         0.25
                     };
-                if supporting < min_support_loci || support_frac < min_frac {
-                    return None;
-                }
-
-                // Compare against BOTH best single-line model AND HWE population null
-                let ref_single_ll = ll_single_a.max(best_single_ll);
-                let delta_bic = 2.0 * (best_ll - ref_single_ll) - bic_pen;
-                let mix_lod = (best_ll - ll_null_all) / ln10;
-                if delta_bic < cfg.min_mixture_delta_bic || mix_lod < min_mix_lod {
-                    return None;
+                if supporting < min_support_loci
+                    || support_frac < min_frac
+                    || delta_bic < cfg.min_mixture_delta_bic
+                    || mix_lod < min_mix_lod
+                {
+                    return if delta_bic > 0.0 {
+                        Some(MinorScanOutcome::RunnerUp { cl_b, delta_bic })
+                    } else {
+                        None
+                    };
                 }
 
                 // Gate (b): Leave-one-out single-site outlier guard + specific-line vs generic
@@ -1799,7 +1873,7 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
                     || two_llr_vs_generic < 16.0
                     || two_llr_vs_generic_loo < 12.0
                 {
-                    return None;
+                    return Some(MinorScanOutcome::RunnerUp { cl_b, delta_bic });
                 }
 
                 // Gate (c): Reference-free contamination consistency — do not override a clean
@@ -1809,52 +1883,71 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
                     let overwhelming =
                         supporting >= 15 && support_frac >= 0.45 && delta_bic >= 100.0;
                     if !overwhelming {
-                        return None;
+                        return Some(MinorScanOutcome::RunnerUp { cl_b, delta_bic });
                     }
                 }
 
-                Some(MixtureCall {
-                    primary_model_id: prim.model_id.clone(),
-                    primary_name: prim.name.clone(),
-                    contaminant_model_id: cl_b_info.model_id.to_owned(),
-                    contaminant_name: cl_b_info.name.to_owned(),
-                    alpha: best_a,
-                    mixture_lod: mix_lod,
-                    delta_bic,
-                    supporting_loci: supporting,
-                    informative_loci: best_inf,
+                Some(MinorScanOutcome::Passed {
+                    cl_b,
+                    call: MixtureCall {
+                        primary_model_id: prim.model_id.clone(),
+                        primary_name: prim.name.clone(),
+                        contaminant_model_id: cl_b_info.model_id.to_owned(),
+                        contaminant_name: cl_b_info.name.to_owned(),
+                        alpha: best_a,
+                        mixture_lod: mix_lod,
+                        delta_bic,
+                        supporting_loci: supporting,
+                        informative_loci: best_inf,
+                    },
+                    two_llr_generic: two_llr_vs_generic,
+                    two_llr_generic_loo: two_llr_vs_generic_loo,
                 })
             })
             .collect();
 
-        cands_b.sort_unstable_by(|x, y| {
-            y.delta_bic
-                .total_cmp(&x.delta_bic)
-                .then_with(|| x.contaminant_model_id.cmp(&y.contaminant_model_id))
+        let mut passed: Vec<(usize, MixtureCall, f64, f64)> = Vec::new();
+        let mut all_bics: Vec<(usize, f64)> = Vec::new();
+        for item in scan_outcomes {
+            match item {
+                MinorScanOutcome::Passed {
+                    cl_b,
+                    call,
+                    two_llr_generic,
+                    two_llr_generic_loo,
+                } => {
+                    all_bics.push((cl_b, call.delta_bic));
+                    passed.push((cl_b, call, two_llr_generic, two_llr_generic_loo));
+                }
+                MinorScanOutcome::RunnerUp { cl_b, delta_bic } => {
+                    all_bics.push((cl_b, delta_bic));
+                }
+            }
+        }
+
+        passed.sort_unstable_by(|x, y| {
+            y.1.delta_bic
+                .total_cmp(&x.1.delta_bic)
+                .then_with(|| x.1.contaminant_model_id.cmp(&y.1.contaminant_model_id))
         });
 
-        let cand_b: Option<MixtureCall> = if cands_b.is_empty() {
+        let cand_b: Option<MixtureCall> = if passed.is_empty() {
             None
         } else {
             // Within the same Patient_ID (e.g. parental `A-673` vs CRISPR clone `A673STAG2KO16`),
             // deterministically prefer the shortest canonical non-opaque cell line name within
             // `5.0` delta_bic of the top contaminant candidate.
-            let top_bic = cands_b[0].delta_bic;
-            let pid_of = |model_id: &str| -> &str {
-                (0..n_lines)
-                    .find(|&i| panel.cell_line_info(i).model_id == model_id)
-                    .map(|i| panel.cell_line_info(i).patient_id)
-                    .unwrap_or("")
-            };
-            let top_pid = pid_of(&cands_b[0].contaminant_model_id).to_owned();
+            let top_bic = passed[0].1.delta_bic;
+            let top_cl_b = passed[0].0;
+            let top_pid = panel.cell_line_info(top_cl_b).patient_id.to_owned();
             let mut best_idx = 0usize;
             if !top_pid.is_empty() {
-                for (idx, c) in cands_b.iter().enumerate().skip(1) {
+                for (idx, &(cl_b, ref c, _, _)) in passed.iter().enumerate().skip(1) {
                     if top_bic - c.delta_bic > 5.0 {
                         break;
                     }
-                    if pid_of(&c.contaminant_model_id) == top_pid.as_str() {
-                        let cur = &cands_b[best_idx];
+                    if panel.cell_line_info(cl_b).patient_id == top_pid.as_str() {
+                        let cur = &passed[best_idx].1;
                         let cur_key = (
                             is_opaque_ach_name(&cur.contaminant_name),
                             cur.contaminant_name.len(),
@@ -1871,7 +1964,44 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
                     }
                 }
             }
-            Some(cands_b.swap_remove(best_idx))
+
+            // Gate (d): Multiple-testing separation over the next-best unrelated DepMap donor
+            // (`delta_bic_gap`, comparing against ALL distinct-donor candidates including
+            // Gate-(a/b)-rejected `RunnerUp` lines so a sparse 180-SNP line can never sneak past a
+            // higher-BIC full-panel donor) plus tightened trace-regime specificity when
+            // `Contam_Alpha < 0.04` (Low_Trace) or `alpha <= 0.05`. Note `2 * ln(1066) ≈ 13.94`,
+            // so requiring `delta_bic_gap >= 14.0`, `2*LLR_generic >= 20.0`, and
+            // `2*LLR_generic_LOO >= 16.0` in the trace regime suppresses spurious `<3%` minor-line
+            // hits while preserving exact 5% recall on genuine mixtures.
+            let (win_cl_b, win_call, win_llr_gen, win_llr_gen_loo) = passed.swap_remove(best_idx);
+            let win_pid = panel.cell_line_info(win_cl_b).patient_id;
+            let mut best_other_donor_bic = 0.0f64;
+            for &(other_cl_b, other_bic) in &all_bics {
+                if other_bic <= best_other_donor_bic || other_cl_b == win_cl_b {
+                    continue;
+                }
+                let other_pid = panel.cell_line_info(other_cl_b).patient_id;
+                let same_donor = (!win_pid.is_empty() && other_pid == win_pid)
+                    || panel_lines_same_donor(panel, win_cl_b, other_cl_b);
+                if !same_donor {
+                    best_other_donor_bic = other_bic;
+                }
+            }
+            let delta_bic_gap = win_call.delta_bic - best_other_donor_bic;
+            let low_trace_contam = ref_free_contam.hom_sites_tested >= 15
+                && ref_free_contam.estimated_alpha < 0.04;
+            let in_trace_regime = low_trace_contam || win_call.alpha <= 0.05;
+            let pass_gap_and_trace = if in_trace_regime {
+                delta_bic_gap >= 14.0 && win_llr_gen >= 20.0 && win_llr_gen_loo >= 16.0
+            } else {
+                delta_bic_gap >= 6.0
+            };
+
+            if pass_gap_and_trace {
+                Some(win_call)
+            } else {
+                None
+            }
         };
 
         if let Some(m) = cand_b {
@@ -5056,6 +5186,117 @@ mod tests {
                     rep.mixture
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_mcf7_mdamb231_top_matches_dedup_and_trace_2_5pct_vs_5pct_specificity() {
+        let panel = builtin_depmap_panel();
+        let norm = |s: &str| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_uppercase())
+                .collect::<String>()
+        };
+        let find_line = |target: &str| -> usize {
+            (0..panel.num_cell_lines())
+                .find(|&i| norm(panel.cell_line_info(i).name) == target)
+                .unwrap_or_else(|| panic!("missing cell line {target}"))
+        };
+        let mcf7_ci = find_line("MCF7");
+        let mda_ci = find_line("MDAMB231");
+        let a673_ci = find_line("A673");
+        let hela_ci = find_line("HELA");
+        let h2228_ci = find_line("NCIH2228");
+        let hct116_ci = find_line("HCT116");
+        let n = panel.num_snps();
+
+        let sim_rna_mix = |ci_a: usize, ci_b: usize, alpha: f64, dp: u32, seed: u64| -> Vec<SiteCounts> {
+            let mut rng = seed;
+            // Realistic RNA-seq subset (~600 expressed SNPs out of 4,000, ~15% expression rate)
+            (0..n)
+                .map(|si| {
+                    rng = rng
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    if (rng >> 32) % 100 >= 18 {
+                        return SiteCounts::default();
+                    }
+                    let (Some(da), Some(db)) = (
+                        panel.cell_line_genotype(ci_a, si).dosage(),
+                        panel.cell_line_genotype(ci_b, si).dosage(),
+                    ) else {
+                        return SiteCounts::default();
+                    };
+                    let raw = (1.0 - alpha) * da + alpha * db;
+                    let p = (raw * 0.997 + (1.0 - raw) * 0.001).clamp(0.001, 0.999);
+                    let alt = sim_binom(dp, p, &mut rng);
+                    SiteCounts::from_ref_alt(dp - alt, alt)
+                })
+                .collect()
+        };
+
+        let cfg_rna = FingerprintConfig::for_profile(AssayProfile::RnaSeq);
+
+        // 1. MCF7 + 35% MDA-MB-231: top_matches[0] MUST be MCF7 and top_matches[1] MUST be MDA-MB-231
+        //    (distinct names, distinct ModelIDs, distinct PatientIDs — never duplicate `MCF7 / MCF7`!).
+        let counts_35 = sim_rna_mix(mcf7_ci, mda_ci, 0.35, 30, 0x3CF7_0035);
+        let rep_35 = authenticate_sample(panel, &counts_35, &cfg_rna, None);
+        assert_eq!(rep_35.status, FingerprintStatus::CrossContaminated);
+        let mix_35 = rep_35.mixture.as_ref().expect("MCF7+35% MDA-MB-231 mix");
+        assert_eq!(norm(&mix_35.primary_name), "MCF7");
+        assert_eq!(norm(&mix_35.contaminant_name), "MDAMB231");
+        assert!(rep_35.top_matches.len() >= 2);
+        assert_eq!(norm(&rep_35.top_matches[0].name), "MCF7");
+        assert_eq!(norm(&rep_35.top_matches[1].name), "MDAMB231");
+        assert_ne!(
+            rep_35.top_matches[0].name.to_ascii_uppercase(),
+            rep_35.top_matches[1].name.to_ascii_uppercase()
+        );
+        assert_ne!(
+            rep_35.top_matches[0].patient_id,
+            rep_35.top_matches[1].patient_id
+        );
+        // Verify no duplicate MCF7 sibling slipped into top_matches[2..] either
+        for m in rep_35.top_matches.iter().skip(2) {
+            assert_ne!(norm(&m.name), "MCF7", "duplicate MCF7 sibling in top_matches: {m:?}");
+            assert_ne!(norm(&m.name), "MDAMB231", "duplicate MDA-MB-231 sibling in top_matches: {m:?}");
+        }
+
+        // 2. Low-trace 2.5% RNA mixes across 8 seeds: must NEVER hallucinate a wrong minor DepMap
+        //    line (e.g. MUTZ-3) — either `None` or only the true contaminant `MDA-MB-231`.
+        for s_idx in 0..8u64 {
+            let counts_25 = sim_rna_mix(mcf7_ci, mda_ci, 0.025, 22, 0x3CF7_2500 + s_idx * 31);
+            let rep_25 = authenticate_sample(panel, &counts_25, &cfg_rna, None);
+            if let Some(ref mix) = rep_25.mixture {
+                assert_eq!(
+                    norm(&mix.contaminant_name),
+                    "MDAMB231",
+                    "seed={s_idx} hallucinated wrong minor line on 2.5% MCF7+MDA-MB-231: {mix:?}"
+                );
+            }
+        }
+
+        // 3. True 5% RNA mixtures MUST preserve exact recall across all 3 canonical pairs:
+        //    MCF7 + 5% MDA-MB-231, A-673 + 5% HeLa, and NCI-H2228 + 5% HCT 116.
+        for &(ci_a, ci_b, exp_a, exp_b, seed) in &[
+            (mcf7_ci, mda_ci, "MCF7", "MDAMB231", 0x5001u64),
+            (a673_ci, hela_ci, "A673", "HELA", 0x5002u64),
+            (h2228_ci, hct116_ci, "NCIH2228", "HCT116", 0x5003u64),
+        ] {
+            let counts_5 = sim_rna_mix(ci_a, ci_b, 0.05, 35, seed);
+            let rep_5 = authenticate_sample(panel, &counts_5, &cfg_rna, None);
+            assert_eq!(
+                rep_5.status,
+                FingerprintStatus::CrossContaminated,
+                "5% {exp_a}+{exp_b} missed CrossContaminated (contam={:.4})",
+                rep_5.ref_free_contam.estimated_alpha
+            );
+            let mix_5 = rep_5.mixture.as_ref().expect("5% mixture call");
+            assert_eq!(norm(&mix_5.primary_name), exp_a);
+            assert_eq!(norm(&mix_5.contaminant_name), exp_b);
+            assert_eq!(norm(&rep_5.top_matches[0].name), exp_a);
+            assert_eq!(norm(&rep_5.top_matches[1].name), exp_b);
         }
     }
 }
