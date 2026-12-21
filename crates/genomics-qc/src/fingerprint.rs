@@ -653,23 +653,17 @@ fn estimate_ref_free_contam_stage2(
         best
     };
 
-    // Deterministic parallel coarse profile scan over the 5 `RHO_GRID` entries (`alpha 0.00..=0.50` step `0.02`).
-    let rho_results: Vec<(RhoCache, f64, f64, f64)> = RHO_GRID
-        .par_iter()
-        .map(|&rho| {
-            let cache = build_rho_cache(rho);
-            let ll0 = eval_ll_profile_f(0.0, rho, &cache);
-            let mut local_best_ll = ll0;
-            let mut local_best_alpha = 0.0f64;
-            for step in 1..=25 {
-                let alpha = (step as f64) * 0.02;
-                let ll = eval_ll_profile_f(alpha, rho, &cache);
-                if ll > local_best_ll {
-                    local_best_ll = ll;
-                    local_best_alpha = alpha;
-                }
-            }
-            (cache, ll0, local_best_ll, local_best_alpha)
+    // Build the 5 `RhoCache`s in parallel, then evaluate all 5 × 26 = 130 `(rho, alpha)` coarse
+    // profile grid points in parallel across Rayon workers (keeping all cores saturated on `-t 8+`
+    // while preserving exact deterministic argmax order).
+    let caches: Vec<RhoCache> = RHO_GRID.par_iter().map(|&rho| build_rho_cache(rho)).collect();
+    let coarse_grid: Vec<f64> = (0..(RHO_GRID.len() * 26))
+        .into_par_iter()
+        .map(|idx| {
+            let ri = idx / 26;
+            let step = idx % 26;
+            let alpha = (step as f64) * 0.02;
+            eval_ll_profile_f(alpha, RHO_GRID[ri], &caches[ri])
         })
         .collect();
 
@@ -677,13 +671,24 @@ fn estimate_ref_free_contam_stage2(
     let mut best_alpha = 0.0f64;
     let mut best_rho_idx = 0usize;
     let mut best_ll0 = f64::NEG_INFINITY;
-    for (ri, &(_, ll0, local_ll, local_alpha)) in rho_results.iter().enumerate() {
+    for ri in 0..RHO_GRID.len() {
+        let base = ri * 26;
+        let ll0 = coarse_grid[base];
         if ll0 > best_ll0 {
             best_ll0 = ll0;
         }
-        if local_ll > best_ll {
-            best_ll = local_ll;
-            best_alpha = local_alpha;
+        let mut local_best_ll = ll0;
+        let mut local_best_alpha = 0.0f64;
+        for step in 1..=25 {
+            let ll = coarse_grid[base + step];
+            if ll > local_best_ll {
+                local_best_ll = ll;
+                local_best_alpha = (step as f64) * 0.02;
+            }
+        }
+        if local_best_ll > best_ll {
+            best_ll = local_best_ll;
+            best_alpha = local_best_alpha;
             best_rho_idx = ri;
         }
     }
@@ -692,7 +697,7 @@ fn estimate_ref_free_contam_stage2(
     let lo_step = ((best_alpha - 0.02).max(0.0) / 0.002).round() as usize;
     let hi_step = ((best_alpha + 0.02).min(0.50) / 0.002).round() as usize;
     let rho = RHO_GRID[best_rho_idx];
-    let cache = &rho_results[best_rho_idx].0;
+    let cache = &caches[best_rho_idx];
     let fine_scores: Vec<(f64, f64)> = (lo_step..=hi_step)
         .into_par_iter()
         .map(|step| {
@@ -964,6 +969,18 @@ pub fn estimate_ref_free_contam(
         })
         .collect();
 
+    // Collect unique `(dp, k_max)` pairs present in `precomp` (`dp <= MAX_SITE_DP = 300`) so each
+    // `eval_ll(alpha)` evaluates `binomial_cdf` once per distinct depth rather than once per site.
+    let mut dp_seen = [false; (MAX_SITE_DP as usize) + 1];
+    let mut unique_dps: Vec<(u32, u32)> = Vec::with_capacity(64);
+    for s in &precomp {
+        let di = s.dp as usize;
+        if !dp_seen[di] {
+            dp_seen[di] = true;
+            unique_dps.push((s.dp, s.k_max));
+        }
+    }
+
     let eval_ll = |alpha: f64| -> f64 {
         let p_het = ((1.0 - eps) * (0.5 * alpha) + p_err * (1.0 - 0.5 * alpha)).clamp(1e-6, 0.999);
         let p_hom = ((1.0 - eps) * alpha + p_err * (1.0 - alpha)).clamp(1e-6, 0.999);
@@ -971,30 +988,37 @@ pub fn estimate_ref_free_contam(
         let ln_1m_p_het = (1.0 - p_het).ln();
         let ln_p_hom = p_hom.ln();
         let ln_1m_p_hom = (1.0 - p_hom).ln();
+        let mut cdf_het = [0.0f64; (MAX_SITE_DP as usize) + 1];
+        let mut cdf_hom = [0.0f64; (MAX_SITE_DP as usize) + 1];
+        for &(dp, k_max) in &unique_dps {
+            let di = dp as usize;
+            cdf_het[di] = binomial_cdf(dp, k_max, p_het);
+            cdf_hom[di] = binomial_cdf(dp, k_max, p_hom);
+        }
         let mut ll = 0.0f64;
         for s in &precomp {
+            let di = s.dp as usize;
             let t1 = s.ln_pi_01 + s.lb + s.mf * ln_p_het + s.rf * ln_1m_p_het;
             let t2 = s.ln_pi_02 + s.lb + s.mf * ln_p_hom + s.rf * ln_1m_p_hom;
             let raw_ll = log_sum_exp2(log_sum_exp3(s.t0, t1, t2), s.t_host_het);
-            let z = s.z0
-                + s.pi_01 * binomial_cdf(s.dp, s.k_max, p_het)
-                + s.pi_02 * binomial_cdf(s.dp, s.k_max, p_hom)
-                + s.z_host_het;
+            let z = s.z0 + s.pi_01 * cdf_het[di] + s.pi_02 * cdf_hom[di] + s.z_host_het;
             let cond_term = ln_098 + (raw_ll - z.max(1e-6).ln());
             ll += log_sum_exp2(cond_term, s.unif_term);
         }
         ll
     };
 
-    let ll0 = eval_ll(0.0);
+    let stage1_lls: Vec<f64> = (0..=250usize)
+        .into_par_iter()
+        .map(|step| eval_ll((step as f64) * 0.002))
+        .collect();
+    let ll0 = stage1_lls[0];
     let mut stage1_alpha = 0.0f64;
     let mut best_ll = ll0;
-    for step in 1..=250 {
-        let alpha = (step as f64) * 0.002;
-        let ll = eval_ll(alpha);
+    for (step, &ll) in stage1_lls.iter().enumerate().skip(1) {
         if ll > best_ll {
             best_ll = ll;
-            stage1_alpha = alpha;
+            stage1_alpha = (step as f64) * 0.002;
         }
     }
     if best_ll - ll0 < 3.0 {
@@ -1515,9 +1539,14 @@ fn panel_lines_same_donor<P: FingerprintPanel + ?Sized>(
     ci_b: usize,
 ) -> bool {
     let n_snps = panel.num_snps();
+    // Exact lossless upper bounds: since `shared <= n_snps`, any pair exceeding either bound can
+    // never satisfy `opp_hom <= (shared / 200).max(1)` and `equal / shared >= 0.90`.
+    let max_possible_opp_hom = (n_snps / 200).max(1);
+    let max_possible_discord = (n_snps / 10) + 1;
     let mut shared = 0usize;
     let mut equal = 0usize;
     let mut opp_hom = 0usize;
+    let mut discord = 0usize;
     for si in 0..n_snps {
         let ga = panel.cell_line_genotype(ci_a, si);
         let gb = panel.cell_line_genotype(ci_b, si);
@@ -1527,10 +1556,19 @@ fn panel_lines_same_donor<P: FingerprintPanel + ?Sized>(
         shared += 1;
         if ga == gb {
             equal += 1;
-        } else if matches!(ga, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
-            && matches!(gb, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
-        {
-            opp_hom += 1;
+        } else {
+            discord += 1;
+            if discord > max_possible_discord {
+                return false;
+            }
+            if matches!(ga, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
+                && matches!(gb, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
+            {
+                opp_hom += 1;
+                if opp_hom > max_possible_opp_hom {
+                    return false;
+                }
+            }
         }
     }
     let max_opp_hom = (shared / 200).max(1);
@@ -1555,6 +1593,8 @@ fn resolve_opaque_line_name<'a, P: FingerprintPanel + ?Sized>(
     // 2. Genetically identical named sibling in the panel (resolves unannotated DepMap sublines
     //    missing from Model.csv whose Patient_ID defaulted to `ACH-*`).
     let n_snps = panel.num_snps();
+    let max_possible_opp_hom = (n_snps / 200).max(1);
+    let max_possible_discord = (n_snps / 10) + 1;
     let mut best: Option<(f64, usize, usize)> = None;
     for ni in 0..panel.num_cell_lines() {
         if ni == cl_idx {
@@ -1567,6 +1607,8 @@ fn resolve_opaque_line_name<'a, P: FingerprintPanel + ?Sized>(
         let mut shared = 0usize;
         let mut equal = 0usize;
         let mut opp_hom = 0usize;
+        let mut discord = 0usize;
+        let mut aborted = false;
         for si in 0..n_snps {
             let ga = panel.cell_line_genotype(cl_idx, si);
             let gb = panel.cell_line_genotype(ni, si);
@@ -1576,11 +1618,25 @@ fn resolve_opaque_line_name<'a, P: FingerprintPanel + ?Sized>(
             shared += 1;
             if ga == gb {
                 equal += 1;
-            } else if matches!(ga, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
-                && matches!(gb, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
-            {
-                opp_hom += 1;
+            } else {
+                discord += 1;
+                if discord > max_possible_discord {
+                    aborted = true;
+                    break;
+                }
+                if matches!(ga, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
+                    && matches!(gb, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
+                {
+                    opp_hom += 1;
+                    if opp_hom > max_possible_opp_hom {
+                        aborted = true;
+                        break;
+                    }
+                }
             }
+        }
+        if aborted {
+            continue;
         }
         let max_opp_hom = (shared / 200).max(1);
         if shared >= 30 && opp_hom <= max_opp_hom {
@@ -2054,15 +2110,28 @@ fn solve_mixture_top2<P: FingerprintPanel + ?Sized>(
             let same_as_top_pid = !top_coarse_pid.is_empty()
                 && pid == top_coarse_pid
                 && (top_coarse_bic - coarse_bic) <= 10.0;
-            let is_dup_donor = distinct_seen.iter().any(|&(prev_ci, prev_pid)| {
-                (!prev_pid.is_empty() && prev_pid == pid)
-                    || panel_lines_same_donor(panel, prev_ci, cl_b)
-            });
-            if same_as_top_pid || (!is_dup_donor && distinct_seen.len() < 24) {
-                if !is_dup_donor {
-                    distinct_seen.push((cl_b, pid));
+            if same_as_top_pid {
+                if distinct_seen.len() < 24 {
+                    let is_dup_donor = distinct_seen.iter().any(|&(prev_ci, prev_pid)| {
+                        (!prev_pid.is_empty() && prev_pid == pid)
+                            || panel_lines_same_donor(panel, prev_ci, cl_b)
+                    });
+                    if !is_dup_donor {
+                        distinct_seen.push((cl_b, pid));
+                    }
                 }
                 refine_list.push((cl_b, supporting, informative, coarse_a));
+            } else if distinct_seen.len() < 24 {
+                let is_dup_donor = distinct_seen.iter().any(|&(prev_ci, prev_pid)| {
+                    (!prev_pid.is_empty() && prev_pid == pid)
+                        || panel_lines_same_donor(panel, prev_ci, cl_b)
+                });
+                if !is_dup_donor {
+                    distinct_seen.push((cl_b, pid));
+                    refine_list.push((cl_b, supporting, informative, coarse_a));
+                } else if coarse_bic > 0.0 {
+                    all_bics.push((cl_b, coarse_bic));
+                }
             } else if coarse_bic > 0.0 {
                 all_bics.push((cl_b, coarse_bic));
             }

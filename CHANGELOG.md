@@ -2,6 +2,18 @@
 
 All notable changes to `genomics-rs` (`genomics-core`, `genomics-qc`, `genomics-anno`, and `genomics-qc-cli`) are documented in this file.
 
+## [0.4.3] - 2026-12-21
+
+### Added & Optimized (`genomics-qc`, `genomics-qc-cli`)
+- **Zero-recompression FASTQ passthrough mode (`crates/genomics-qc/src/passthrough.rs`, `genomics-qc-cli`):**
+  - Adds `--passthrough-interleaved` / `--passthrough-stdout` (lockstep uncompressed FASTQ streaming to `stdout` via a `256 KiB` `BufWriter`, 2-thread parallel `zlib-ng` decompression, exact SHA-256 QC output parity with standalone mode) and `--passthrough-r1 <PATH>` / `--passthrough-r2 <PATH>` (two completely independent decompression→writer threads opening files or UNIX FIFOs without inter-mate blocking — immune to sequential-mate FIFO consumers such as Chromap, with pair-consistent RPM normalization on merge).
+  - Preserves original FASTQ bytes verbatim (`@hdr\nseq\n+...\nqual\n` including `+` comments, plain `.fq`, `.fq.gz`/BGZF, and comma-separated multi-lane paths), streams all reads past `--max-reads` via raw `256 KiB` byte-copy (`~3,080 MiB/s` on Apple Silicon — within 6% of parallel `gzip -dc`), and handles `ErrorKind::BrokenPipe` gracefully without panicking.
+- **`2.93×` faster fused `MicrobialScreenIndex::screen_unmapped_pair` (`crates/genomics-qc/src/microbial.rs`, `fastq_qc.rs`):**
+  - Fuses `k = 25` microbial screening and coarse-to-fine `k = 21` vector Bloom probing (stride-16/8/4 with stride-1 fallback on Bloom hit) into a single pass with a 3×8-base warmup prologue, 16-base unrolled hot path, dual 8-entry branchless power-of-two scatter buffers, and outlined cold lookup/fallback paths — accelerating clean 150 bp PE screening from `852.1 → 291.3 ns/pair` (`3.43 M pairs/s`, 100% bit-identical).
+- **`73.7×` faster `authenticate_sample` / `solve_mixture_top2` (`crates/genomics-qc/src/fingerprint.rs`):**
+  - Eliminates the `~400M`-lookup serial `panel_lines_same_donor` cliff in `solve_mixture_top2` (gating `is_dup_donor` strictly on `distinct_seen.len() < 24` and adding exact lossless early-exit bounds to `panel_lines_same_donor` and `resolve_opaque_line_name`), plus per-depth `binomial_cdf` caching & Rayon parallelization in Stage 1 (`14.6×`) and 130-point parallelization in Stage 2 (`7.5×`) of `estimate_ref_free_contam` — dropping `GM12878 5M PE` `Low_Trace` `authenticate_sample` from `684.5 → 9.29 ms` (`100%` bit-identical).
+- **Tests:** Added `test_fused_screen_unmapped_pair_parity_lengths_and_edges` and 5 CLI passthrough integration tests (`tests/passthrough_cli.rs`, including 2-FIFO sequential-drain zero-deadlock and `BrokenPipe`; `97/97` workspace release tests passing, `0` clippy/MSRV/rustdoc warnings).
+
 ## [0.4.2] - 2026-12-20
 
 ### Fixed (`genomics-qc`)

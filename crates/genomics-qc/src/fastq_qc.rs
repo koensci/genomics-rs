@@ -36,6 +36,10 @@ use crate::microbial::{
     MicrobialQcReport, MicrobialScreenIndex, SpikeInSpecies,
 };
 use crate::sex::{classify_dna_sex, DnaSexInput};
+pub use crate::passthrough::{
+    scan_fastq_qc_passthrough_with_scanner, scan_fastq_qc_passthrough_writer, FastqPassthroughMode,
+    FastqPassthroughOutcome,
+};
 use flate2::read::MultiGzDecoder;
 use genomics_core::bloom::BlockedBloom5;
 use genomics_core::io::fastq::{
@@ -510,19 +514,72 @@ impl FastqQcAccum {
         }
     }
 
-    fn merge_from(&mut self, other: Self) {
+    pub(crate) fn merge_from(&mut self, other: Self) {
         self.reads_scanned = self.reads_scanned.saturating_add(other.reads_scanned);
         for (dst, src) in self.site_counts.iter_mut().zip(other.site_counts) {
             dst.merge_from(src);
         }
         for i in 0..ProbeClass::COUNT {
-            self.sex_class_frags[i] = self.sex_class_frags[i].saturating_add(other.sex_class_frags[i]);
-            self.sex_probe_hits[i] = self.sex_probe_hits[i].saturating_add(other.sex_probe_hits[i]);
+            self.sex_class_frags[i] =
+                self.sex_class_frags[i].saturating_add(other.sex_class_frags[i]);
+            self.sex_probe_hits[i] =
+                self.sex_probe_hits[i].saturating_add(other.sex_probe_hits[i]);
         }
-        for (dst, src) in self.sex_distinct_bits.iter_mut().zip(other.sex_distinct_bits) {
+        for (dst, src) in self
+            .sex_distinct_bits
+            .iter_mut()
+            .zip(other.sex_distinct_bits)
+        {
             *dst |= src;
         }
         self.microbial.merge_from(other.microbial);
+    }
+
+    /// Merge two independently scanned mates (`R1` and `R2` from split-path passthrough mode)
+    /// into a single paired-end-consistent accumulator.
+    ///
+    /// - `reads_scanned` and `microbial.unmapped_screened` take `max(r1, r2)` (pair count).
+    /// - `site_counts` and unique k-mer / distinct-probe bitsets merge losslessly via exact sum / union.
+    /// - `microbial.{taxon_reads, shared_reads, vector_reads}` and `sex_class_frags` are scaled by
+    ///   `n_pairs / (r1_n + r2_n)` (rounded up so non-zero single-mate hits stay `>= 1`) so
+    ///   `Mycoplasma`/viral/vector RPMs and `XIST`/`chrY` RPMs remain consistent with lockstep
+    ///   paired-end mode instead of inflating by 2×.
+    pub(crate) fn merge_split_mates(&mut self, other: Self) {
+        let r1_n = self.reads_scanned;
+        let r2_n = other.reads_scanned;
+        let r1_unmapped = self.microbial.unmapped_screened;
+        let r2_unmapped = other.microbial.unmapped_screened;
+
+        self.merge_from(other);
+
+        let n_pairs = r1_n.max(r2_n);
+        self.reads_scanned = n_pairs;
+        self.microbial.unmapped_screened = r1_unmapped.max(r2_unmapped);
+
+        let total_mates = r1_n.saturating_add(r2_n);
+        if r1_n > 0 && r2_n > 0 && total_mates > n_pairs {
+            let scale = |sum: u64| -> u64 {
+                if sum == 0 {
+                    0
+                } else {
+                    let scaled = ((sum as u128) * (n_pairs as u128))
+                        .div_ceil(total_mates as u128) as u64;
+                    scaled.max(1)
+                }
+            };
+            for c in &mut self.sex_class_frags {
+                *c = scale(*c);
+            }
+            for c in &mut self.microbial.taxon_reads {
+                *c = scale(*c);
+            }
+            for c in &mut self.microbial.shared_reads {
+                *c = scale(*c);
+            }
+            for c in &mut self.microbial.vector_reads {
+                *c = scale(*c);
+            }
+        }
     }
 }
 
@@ -820,10 +877,19 @@ impl<'a> FastqQcScanner<'a> {
         micro_hits: &mut SmallVec<[(u32, u16); 16]>,
         acc: &mut FastqQcAccum,
     ) {
-        if seq.len() < 21 {
+        let len = seq.len();
+        if len < 21 {
             return;
         }
-        let has_qual = !qual.is_empty() && qual.len() == seq.len();
+        let has_qual = !qual.is_empty() && qual.len() == len;
+        let vec_stride_mask = if len < 50 {
+            3usize
+        } else if len >= 75 {
+            15usize
+        } else {
+            7usize
+        };
+        let mut vec_hit_bloom = false;
         let mut fwd = 0u64;
         let mut rc = 0u64;
         let mut valid = 0usize;
@@ -841,14 +907,12 @@ impl<'a> FastqQcScanner<'a> {
             rc = (rc >> 2) | ((c64 ^ 3) << 48);
             valid += 1;
 
-            // Built-in 17-cassette 21-mer vector screen (stride 4 until first hit, then stride 1)
-            if valid >= 21 && ((valid & 3) == 1 || !vec_hits.is_empty()) {
+            // Coarse-to-fine built-in 17-cassette 21-mer vector screen (first/last 21-mer +
+            // stride 16/8/4); any Bloom hit triggers full stride-1 `probe_vector_21mers` below.
+            if valid >= 21 && ((valid & vec_stride_mask) == 5 || i + 1 == len) {
                 let fwd21 = fwd & K21_MASK;
                 let rc21 = rc >> 8;
-                let canon21 = fwd21.min(rc21);
-                if let Some(vi) = self.microbial.lookup_vector_21mer(canon21) {
-                    vec_hits.push((vi, canon21));
-                }
+                vec_hit_bloom |= self.microbial.vector_bloom_contains(fwd21.min(rc21));
             }
 
             if valid >= PROBE_K {
@@ -900,6 +964,9 @@ impl<'a> FastqQcScanner<'a> {
                     }
                 }
             }
+        }
+        if vec_hit_bloom {
+            self.microbial.probe_vector_21mers(seq, vec_hits);
         }
     }
 

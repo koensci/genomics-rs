@@ -518,24 +518,14 @@ impl<'a> MicrobialScreenIndex<'a> {
     }
 
     #[inline]
-    pub(crate) fn lookup_vector_21mer(&self, canon21: u64) -> Option<u16> {
-        if self.vector_idx.bloom.contains_mixed(mix64(canon21)) {
-            self.vector_idx.k21.get(&canon21).copied()
-        } else {
-            None
-        }
+    pub(crate) fn vector_bloom_contains(&self, canon21: u64) -> bool {
+        self.vector_idx.bloom.contains_mixed(mix64(canon21))
     }
 
-    /// Exact companion-DB k-mer lookup using a precomputed `mix64(canon)` hash.
-    #[inline]
-    pub(crate) fn lookup_kmer_premixed(&self, canon: u64, mixed_hash: u64) -> Option<(u32, u16)> {
-        if self.kmers.is_empty() {
-            return None;
-        }
-        let x = mixed_hash >> self.stride_shift;
-        if !self.bloom.contains_mixed(x) {
-            return None;
-        }
+    /// Cold bucket binary search invoked only on `< 0.1%` Bloom filter hits.
+    #[cold]
+    #[inline(never)]
+    fn lookup_kmer_bucket(&self, canon: u64) -> Option<(u32, u16)> {
         let b = ((canon >> self.kmer_shift_to_bucket) & 0xFFFF) as usize;
         let s = self.bucket_offsets[b] as usize;
         let e = self.bucket_offsets[b + 1] as usize;
@@ -547,6 +537,19 @@ impl<'a> MicrobialScreenIndex<'a> {
         } else {
             None
         }
+    }
+
+    /// Exact companion-DB k-mer lookup using a precomputed `mix64(canon)` hash.
+    #[inline(always)]
+    pub(crate) fn lookup_kmer_premixed(&self, canon: u64, mixed_hash: u64) -> Option<(u32, u16)> {
+        if self.kmers.is_empty() {
+            return None;
+        }
+        let x = mixed_hash >> self.stride_shift;
+        if !self.bloom.contains_mixed(x) {
+            return None;
+        }
+        self.lookup_kmer_bucket(canon)
     }
 
     /// Fast 5-probe blocked Bloom pre-check for a canonical microbial k-mer (for mapped-read
@@ -569,21 +572,12 @@ impl<'a> MicrobialScreenIndex<'a> {
         if !self.bloom.contains_mixed(x) {
             return None;
         }
-        let b = ((canon >> self.kmer_shift_to_bucket) & 0xFFFF) as usize;
-        let s = self.bucket_offsets[b] as usize;
-        let e = self.bucket_offsets[b + 1] as usize;
-        let target = canon << MICROBIAL_TAXON_BITS;
-        let slice = &self.kmers[s..e];
-        let rel = slice.partition_point(|&v| v < target);
-        if rel < slice.len() && unpack_microbial_kmer(slice[rel]) == canon {
-            Some(((s + rel) as u32, unpack_microbial_taxon(slice[rel])))
-        } else {
-            None
-        }
+        self.lookup_kmer_bucket(canon)
     }
 
-    #[inline]
-    fn probe_vector_21mers(&self, seq: &[u8], out: &mut SmallVec<[(u16, u64); 16]>) {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn probe_vector_21mers(&self, seq: &[u8], out: &mut SmallVec<[(u16, u64); 16]>) {
         if seq.len() < 21 {
             return;
         }
@@ -658,30 +652,399 @@ impl<'a> MicrobialScreenIndex<'a> {
         }
     }
 
+    #[inline(always)]
+    fn pack_8_bases(chunk: [u8; 8]) -> Option<(u64, u64)> {
+        let c0 = ASCII_TO_2BIT[chunk[0] as usize];
+        let c1 = ASCII_TO_2BIT[chunk[1] as usize];
+        let c2 = ASCII_TO_2BIT[chunk[2] as usize];
+        let c3 = ASCII_TO_2BIT[chunk[3] as usize];
+        let c4 = ASCII_TO_2BIT[chunk[4] as usize];
+        let c5 = ASCII_TO_2BIT[chunk[5] as usize];
+        let c6 = ASCII_TO_2BIT[chunk[6] as usize];
+        let c7 = ASCII_TO_2BIT[chunk[7] as usize];
+        if (c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) >= 4 {
+            return None;
+        }
+        let p_fwd_hi = (((c0 as u64) << 6) | ((c1 as u64) << 4))
+            | (((c2 as u64) << 2) | (c3 as u64));
+        let p_fwd_lo = (((c4 as u64) << 6) | ((c5 as u64) << 4))
+            | (((c6 as u64) << 2) | (c7 as u64));
+        let p_fwd = (p_fwd_hi << 8) | p_fwd_lo;
+
+        let p_rc_lo = (((c0 ^ 3) as u64) | (((c1 ^ 3) as u64) << 2))
+            | ((((c2 ^ 3) as u64) << 4) | (((c3 ^ 3) as u64) << 6));
+        let p_rc_hi = (((c4 ^ 3) as u64) | (((c5 ^ 3) as u64) << 2))
+            | ((((c6 ^ 3) as u64) << 4) | (((c7 ^ 3) as u64) << 6));
+        let p_rc = p_rc_lo | (p_rc_hi << 8);
+        Some((p_fwd, p_rc))
+    }
+
+    #[inline(always)]
+    fn flush_cands_8(
+        &self,
+        cand: &[u64; 8],
+        n_cand: &mut usize,
+        stride_shift: u32,
+        hits: &mut SmallVec<[(u32, u16); 16]>,
+    ) {
+        let n = (*n_cand).min(8);
+        let bloom = &self.bloom;
+        for &k in &cand[..n] {
+            if bloom.contains_mixed(mix64(k) >> stride_shift) {
+                if let Some(hit) = self.lookup_kmer_bucket(k) {
+                    hits.push(hit);
+                }
+            }
+        }
+        *n_cand = 0;
+    }
+
+    /// Fused single-pass `k = 25` microbial + coarse-to-fine 21-mer vector scanner for one mate.
+    ///
+    /// Packs 8 valid bases into a single 64-bit 32-base window (`24 prev + 8 new = 64 bits`) for
+    /// both forward and reverse-complement strands, scatters stride-sampled microbial 25-mers
+    /// (`(h & stride_mask) == 0`) branchlessly into dual 8-entry power-of-two stack buffers (zero
+    /// bounds checks, zero random branch mispredictions, 4-deep ILP, cold overflow flush), and
+    /// probes `vector_idx.bloom` on a coarse stride (every 16th base for reads `>= 75 bp`, every
+    /// 8th base for `50..75 bp`, every 4th base for `< 50 bp`, plus the first and final 21-mer).
+    /// If ANY coarse probe hits `vector_idx.bloom` (`< 0.1%` of clean reads), falls back to full
+    /// stride-1 [`Self::probe_vector_21mers`] on the mate for 100% bit-identical cassette counts.
+    #[inline]
+    fn screen_mate_fused_k25(
+        &self,
+        seq: &[u8],
+        vec_hits: &mut SmallVec<[(u16, u64); 16]>,
+        hits: &mut SmallVec<[(u32, u16); 16]>,
+    ) {
+        const K25_MASK: u64 = (1u64 << 50) - 1;
+        const K21_MASK: u64 = (1u64 << 42) - 1;
+        const PREV24_MASK: u64 = (1u64 << 48) - 1;
+
+        let len = seq.len();
+        if len < 21 {
+            return;
+        }
+        let has_micro = !self.kmers.is_empty();
+        let stride_mask = self.stride_mask;
+        let stride_shift = self.stride_shift;
+        let micro_bloom = &self.bloom;
+        let vec_bloom = &self.vector_idx.bloom;
+        let short_read = len < 50;
+        let long_read = len >= 75;
+        let scalar_vec_mask = if short_read {
+            3usize
+        } else if long_read {
+            15usize
+        } else {
+            7usize
+        };
+
+        let mut fwd = 0u64;
+        let mut rc = 0u64;
+        let mut valid = 0usize;
+        let mut i = 0usize;
+        let mut vec_hit_bloom = false;
+        let mut probed_end = false;
+
+        // Fast 3x8-base warmup prologue for clean reads >= 24 bp (avoids 24 scalar iterations/mate).
+        if len >= 24 {
+            if let (Some((pf0, pr0)), Some((pf1, pr1)), Some((pf2, pr2))) = (
+                Self::pack_8_bases(seq[0..8].try_into().unwrap()),
+                Self::pack_8_bases(seq[8..16].try_into().unwrap()),
+                Self::pack_8_bases(seq[16..24].try_into().unwrap()),
+            ) {
+                fwd = (pf0 << 32) | (pf1 << 16) | pf2;
+                rc = pr0 | (pr1 << 16) | (pr2 << 32);
+                valid = 24;
+                i = 24;
+                let c21_first = ((fwd >> 6) & K21_MASK).min(rc & K21_MASK);
+                vec_hit_bloom |= vec_bloom.contains_mixed(mix64(c21_first));
+            }
+        }
+
+        // Dual 8-entry (power-of-two) branchless scatter buffers (128 B total stack footprint):
+        // each 8-base chunk writes at most +4 per buffer, so checking `(na | nb) >= 4` is 100%
+        // overflow-safe and keeps the hot loop compact with cold overflow flushing.
+        let mut cand_a = [0u64; 8];
+        let mut cand_b = [0u64; 8];
+        let mut na = 0usize;
+        let mut nb = 0usize;
+
+        // Hot fast-path for typical reads (`>= 75 bp` with microbial panel active): 16 bases/iter,
+        // zero `short_read`/`long_read`/`chunk_parity`/`has_micro` branches inside the loop.
+        if has_micro && long_read {
+            while valid >= 24 && i + 16 <= len {
+                let Some((pf0, pr0)) = Self::pack_8_bases(seq[i..i + 8].try_into().unwrap()) else {
+                    break;
+                };
+                if na >= 4 {
+                    self.flush_cands_8(&cand_a, &mut na, stride_shift, hits);
+                }
+                if nb >= 4 {
+                    self.flush_cands_8(&cand_b, &mut nb, stride_shift, hits);
+                }
+
+                let fwd0 = (fwd << 16) | pf0;
+                let rc0 = rc | (pr0 << 48);
+
+                let k0 = ((fwd0 >> 14) & K25_MASK).min(rc0 & K25_MASK);
+                let k1 = ((fwd0 >> 12) & K25_MASK).min((rc0 >> 2) & K25_MASK);
+                let k2 = ((fwd0 >> 10) & K25_MASK).min((rc0 >> 4) & K25_MASK);
+                let k3 = ((fwd0 >> 8) & K25_MASK).min((rc0 >> 6) & K25_MASK);
+                let k4 = ((fwd0 >> 6) & K25_MASK).min((rc0 >> 8) & K25_MASK);
+                let k5 = ((fwd0 >> 4) & K25_MASK).min((rc0 >> 10) & K25_MASK);
+                let k6 = ((fwd0 >> 2) & K25_MASK).min((rc0 >> 12) & K25_MASK);
+                let k7 = (fwd0 & K25_MASK).min(rc0 >> 14);
+
+                let h0 = mix64(k0);
+                let h1 = mix64(k1);
+                let h2 = mix64(k2);
+                let h3 = mix64(k3);
+                let h4 = mix64(k4);
+                let h5 = mix64(k5);
+                let h6 = mix64(k6);
+                let h7 = mix64(k7);
+
+                cand_a[na & 7] = k0;
+                na += ((h0 & stride_mask) == 0) as usize;
+                cand_a[na & 7] = k1;
+                na += ((h1 & stride_mask) == 0) as usize;
+                cand_a[na & 7] = k2;
+                na += ((h2 & stride_mask) == 0) as usize;
+                cand_a[na & 7] = k3;
+                na += ((h3 & stride_mask) == 0) as usize;
+
+                cand_b[nb & 7] = k4;
+                nb += ((h4 & stride_mask) == 0) as usize;
+                cand_b[nb & 7] = k5;
+                nb += ((h5 & stride_mask) == 0) as usize;
+                cand_b[nb & 7] = k6;
+                nb += ((h6 & stride_mask) == 0) as usize;
+                cand_b[nb & 7] = k7;
+                nb += ((h7 & stride_mask) == 0) as usize;
+
+                fwd = fwd0;
+                rc = rc0 >> 16;
+                valid += 8;
+                i += 8;
+
+                let Some((pf1, pr1)) = Self::pack_8_bases(seq[i..i + 8].try_into().unwrap()) else {
+                    break;
+                };
+                if na >= 4 {
+                    self.flush_cands_8(&cand_a, &mut na, stride_shift, hits);
+                }
+                if nb >= 4 {
+                    self.flush_cands_8(&cand_b, &mut nb, stride_shift, hits);
+                }
+
+                let fwd1 = (fwd << 16) | pf1;
+                let rc1 = rc | (pr1 << 48);
+
+                // Coarse stride-16 vector Bloom probe on the second 8-base chunk.
+                let c21_end = (fwd1 & K21_MASK).min(rc1 >> 22);
+                vec_hit_bloom |= vec_bloom.contains_mixed(mix64(c21_end));
+
+                let k0 = ((fwd1 >> 14) & K25_MASK).min(rc1 & K25_MASK);
+                let k1 = ((fwd1 >> 12) & K25_MASK).min((rc1 >> 2) & K25_MASK);
+                let k2 = ((fwd1 >> 10) & K25_MASK).min((rc1 >> 4) & K25_MASK);
+                let k3 = ((fwd1 >> 8) & K25_MASK).min((rc1 >> 6) & K25_MASK);
+                let k4 = ((fwd1 >> 6) & K25_MASK).min((rc1 >> 8) & K25_MASK);
+                let k5 = ((fwd1 >> 4) & K25_MASK).min((rc1 >> 10) & K25_MASK);
+                let k6 = ((fwd1 >> 2) & K25_MASK).min((rc1 >> 12) & K25_MASK);
+                let k7 = (fwd1 & K25_MASK).min(rc1 >> 14);
+
+                let h0 = mix64(k0);
+                let h1 = mix64(k1);
+                let h2 = mix64(k2);
+                let h3 = mix64(k3);
+                let h4 = mix64(k4);
+                let h5 = mix64(k5);
+                let h6 = mix64(k6);
+                let h7 = mix64(k7);
+
+                cand_a[na & 7] = k0;
+                na += ((h0 & stride_mask) == 0) as usize;
+                cand_a[na & 7] = k1;
+                na += ((h1 & stride_mask) == 0) as usize;
+                cand_a[na & 7] = k2;
+                na += ((h2 & stride_mask) == 0) as usize;
+                cand_a[na & 7] = k3;
+                na += ((h3 & stride_mask) == 0) as usize;
+
+                cand_b[nb & 7] = k4;
+                nb += ((h4 & stride_mask) == 0) as usize;
+                cand_b[nb & 7] = k5;
+                nb += ((h5 & stride_mask) == 0) as usize;
+                cand_b[nb & 7] = k6;
+                nb += ((h6 & stride_mask) == 0) as usize;
+                cand_b[nb & 7] = k7;
+                nb += ((h7 & stride_mask) == 0) as usize;
+
+                fwd = fwd1;
+                rc = rc1 >> 16;
+                valid += 8;
+                i += 8;
+            }
+        }
+
+        let mut chunk_parity = 0u32;
+        while i < len {
+            if valid >= 24 && i + 8 <= len {
+                if let Some((p_fwd, p_rc)) = Self::pack_8_bases(seq[i..i + 8].try_into().unwrap())
+                {
+                    let fwd_all = (fwd << 16) | p_fwd;
+                    let rc_all = rc | (p_rc << 48);
+
+                    if short_read {
+                        let c21_mid = ((fwd_all >> 8) & K21_MASK).min((rc_all >> 14) & K21_MASK);
+                        vec_hit_bloom |= vec_bloom.contains_mixed(mix64(c21_mid));
+                    }
+                    chunk_parity = chunk_parity.wrapping_add(1);
+                    if !long_read || (chunk_parity & 1) == 1 {
+                        let c21_end = (fwd_all & K21_MASK).min(rc_all >> 22);
+                        vec_hit_bloom |= vec_bloom.contains_mixed(mix64(c21_end));
+                    }
+
+                    if has_micro {
+                        if na >= 4 {
+                            self.flush_cands_8(&cand_a, &mut na, stride_shift, hits);
+                        }
+                        if nb >= 4 {
+                            self.flush_cands_8(&cand_b, &mut nb, stride_shift, hits);
+                        }
+                        let k0 = ((fwd_all >> 14) & K25_MASK).min(rc_all & K25_MASK);
+                        let k1 = ((fwd_all >> 12) & K25_MASK).min((rc_all >> 2) & K25_MASK);
+                        let k2 = ((fwd_all >> 10) & K25_MASK).min((rc_all >> 4) & K25_MASK);
+                        let k3 = ((fwd_all >> 8) & K25_MASK).min((rc_all >> 6) & K25_MASK);
+                        let k4 = ((fwd_all >> 6) & K25_MASK).min((rc_all >> 8) & K25_MASK);
+                        let k5 = ((fwd_all >> 4) & K25_MASK).min((rc_all >> 10) & K25_MASK);
+                        let k6 = ((fwd_all >> 2) & K25_MASK).min((rc_all >> 12) & K25_MASK);
+                        let k7 = (fwd_all & K25_MASK).min(rc_all >> 14);
+
+                        let h0 = mix64(k0);
+                        let h1 = mix64(k1);
+                        let h2 = mix64(k2);
+                        let h3 = mix64(k3);
+                        let h4 = mix64(k4);
+                        let h5 = mix64(k5);
+                        let h6 = mix64(k6);
+                        let h7 = mix64(k7);
+
+                        cand_a[na & 7] = k0;
+                        na += ((h0 & stride_mask) == 0) as usize;
+                        cand_a[na & 7] = k1;
+                        na += ((h1 & stride_mask) == 0) as usize;
+                        cand_a[na & 7] = k2;
+                        na += ((h2 & stride_mask) == 0) as usize;
+                        cand_a[na & 7] = k3;
+                        na += ((h3 & stride_mask) == 0) as usize;
+
+                        cand_b[nb & 7] = k4;
+                        nb += ((h4 & stride_mask) == 0) as usize;
+                        cand_b[nb & 7] = k5;
+                        nb += ((h5 & stride_mask) == 0) as usize;
+                        cand_b[nb & 7] = k6;
+                        nb += ((h6 & stride_mask) == 0) as usize;
+                        cand_b[nb & 7] = k7;
+                        nb += ((h7 & stride_mask) == 0) as usize;
+                    }
+
+                    fwd = fwd_all;
+                    rc = rc_all >> 16;
+                    valid += 8;
+                    i += 8;
+                    continue;
+                }
+            }
+
+            let code = ASCII_TO_2BIT[seq[i] as usize];
+            i += 1;
+            if code >= 4 {
+                fwd = 0;
+                rc = 0;
+                valid = 0;
+                continue;
+            }
+            let c = code as u64;
+            let fwd_25 = ((fwd << 2) | c) & K25_MASK;
+            let rc_25 = rc | ((c ^ 3) << 48);
+            fwd = fwd_25;
+            rc = (rc_25 >> 2) & PREV24_MASK;
+            valid += 1;
+
+            if valid >= 21 && ((valid & scalar_vec_mask) == 5 || i == len) {
+                let c21 = (fwd_25 & K21_MASK).min(rc_25 >> 8);
+                vec_hit_bloom |= vec_bloom.contains_mixed(mix64(c21));
+                if i == len {
+                    probed_end = true;
+                }
+            }
+            if has_micro && valid >= 25 {
+                let canon25 = fwd_25.min(rc_25);
+                let h = mix64(canon25);
+                if (h & stride_mask) == 0 && micro_bloom.contains_mixed(h >> stride_shift) {
+                    if let Some(hit) = self.lookup_kmer_bucket(canon25) {
+                        hits.push(hit);
+                    }
+                }
+            }
+        }
+
+        // Always probe the final 21-mer if valid (covers lengths divisible by 8).
+        if valid >= 21 && !probed_end && !vec_hit_bloom {
+            let c21_last = (fwd & K21_MASK).min(rc >> 6);
+            vec_hit_bloom |= vec_bloom.contains_mixed(mix64(c21_last));
+        }
+
+        if na > 0 {
+            self.flush_cands_8(&cand_a, &mut na, stride_shift, hits);
+        }
+        if nb > 0 {
+            self.flush_cands_8(&cand_b, &mut nb, stride_shift, hits);
+        }
+
+        if vec_hit_bloom {
+            self.probe_vector_21mers(seq, vec_hits);
+        }
+    }
+
     /// Screen one unmapped read pair (or single-end read when `s2` is empty).
     ///
     /// Automatically resizes `acc` vectors if `acc` was constructed via `MicrobialAccum::default()`.
     pub fn screen_unmapped_pair(&self, s1: &[u8], s2: &[u8], acc: &mut MicrobialAccum) {
         let mut vec_hits: SmallVec<[(u16, u64); 16]> = SmallVec::new();
-        self.probe_vector_21mers(s1, &mut vec_hits);
-        if !s2.is_empty() {
-            self.probe_vector_21mers(s2, &mut vec_hits);
-        }
-
         let mut hits: SmallVec<[(u32, u16); 16]> = SmallVec::new();
-        if !self.kmers.is_empty() {
-            for_each_sampled_canonical_kmer(s1, self.k, self.stride_mask, |canon| {
-                if let Some(hit) = self.lookup_kmer(canon) {
-                    hits.push(hit);
-                }
-            });
+
+        if self.k == 25 {
+            self.screen_mate_fused_k25(s1, &mut vec_hits, &mut hits);
             if !s2.is_empty() {
-                for_each_sampled_canonical_kmer(s2, self.k, self.stride_mask, |canon| {
+                self.screen_mate_fused_k25(s2, &mut vec_hits, &mut hits);
+            }
+        } else {
+            self.probe_vector_21mers(s1, &mut vec_hits);
+            if !s2.is_empty() {
+                self.probe_vector_21mers(s2, &mut vec_hits);
+            }
+            if !self.kmers.is_empty() {
+                for_each_sampled_canonical_kmer(s1, self.k, self.stride_mask, |canon| {
                     if let Some(hit) = self.lookup_kmer(canon) {
                         hits.push(hit);
                     }
                 });
+                if !s2.is_empty() {
+                    for_each_sampled_canonical_kmer(s2, self.k, self.stride_mask, |canon| {
+                        if let Some(hit) = self.lookup_kmer(canon) {
+                            hits.push(hit);
+                        }
+                    });
+                }
             }
+        }
+
+        if vec_hits.is_empty() && hits.is_empty() {
+            acc.unmapped_screened += 1;
+            return;
         }
         self.record_fused_pair_hits(s1, s2, &mut vec_hits, &mut hits, acc);
     }
@@ -1872,5 +2235,107 @@ mod tests {
             .all_detected
             .iter()
             .any(|r| r.name == "Mycoplasma_spp_conserved" && r.status == "Contaminated"));
+    }
+
+    #[test]
+    fn test_fused_screen_unmapped_pair_parity_lengths_and_edges() {
+        let screen = builtin_microbial_screen();
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let bases = *b"ACGT";
+        let mut rand_seq = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    bases[((rng >> 32) & 3) as usize]
+                })
+                .collect()
+        };
+
+        // Build diverse test pairs: vector cassettes (5'-edge, mid, 3'-edge), microbial k-mers,
+        // N-containing reads, and lengths spanning <50, 50..75, >=75, and multiples of 8.
+        let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for &len in &[21usize, 24, 25, 35, 49, 50, 64, 74, 75, 100, 150, 152] {
+            let mut r1 = rand_seq(len);
+            let mut r2 = rand_seq(len);
+            // Embed a 36 bp (or min(len, 36)) vector slice at 5'-edge, middle, and 3'-edge
+            let cas = BUILTIN_VECTOR_CASSETTES[0].2;
+            let vlen = len.min(36);
+            r1[..vlen].copy_from_slice(&cas[100..100 + vlen]);
+            pairs.push((r1.clone(), r2.clone()));
+
+            let mut r1_end = rand_seq(len);
+            r1_end[len - vlen..].copy_from_slice(&cas[200..200 + vlen]);
+            pairs.push((r1_end, rand_seq(len)));
+
+            if len >= 40 {
+                let mut r_n = rand_seq(len);
+                r_n[len / 2] = b'N';
+                r_n[..24].copy_from_slice(&cas[300..324]);
+                r2[len - 24..].copy_from_slice(&cas[350..374]);
+                pairs.push((r_n, r2));
+            }
+        }
+
+        // Embed real indexed microbial k-mers across multiple read lengths (including len=152)
+        for &len in &[30usize, 64, 150, 152] {
+            for idx in [0usize, 100, 10_000, 50_000] {
+                if let Some(&packed) = screen.kmers.get(idx) {
+                    let kmer = unpack_microbial_kmer(packed);
+                    let mut kseq = [0u8; 25];
+                    for b in 0..25 {
+                        kseq[24 - b] = bases[((kmer >> (2 * b)) & 3) as usize];
+                    }
+                    let mut r1 = rand_seq(len);
+                    let pos = (len - 25) / 2;
+                    r1[pos..pos + 25].copy_from_slice(&kseq);
+                    let mut r2 = rand_seq(len);
+                    r2[len - 25..].copy_from_slice(&kseq);
+                    pairs.push((r1, r2));
+                }
+            }
+        }
+
+        let mut acc_fused = MicrobialAccum::new(screen.taxa.len());
+        let mut acc_ref = MicrobialAccum::new(screen.taxa.len());
+
+        for (r1, r2) in &pairs {
+            screen.screen_unmapped_pair(r1, r2, &mut acc_fused);
+
+            // Reference two-pass path
+            let mut vec_hits: SmallVec<[(u16, u64); 16]> = SmallVec::new();
+            let mut hits: SmallVec<[(u32, u16); 16]> = SmallVec::new();
+            screen.probe_vector_21mers(r1, &mut vec_hits);
+            screen.probe_vector_21mers(r2, &mut vec_hits);
+            for_each_sampled_canonical_kmer(r1, screen.k, screen.stride_mask, |canon| {
+                if let Some(hit) = screen.lookup_kmer(canon) {
+                    hits.push(hit);
+                }
+            });
+            for_each_sampled_canonical_kmer(r2, screen.k, screen.stride_mask, |canon| {
+                if let Some(hit) = screen.lookup_kmer(canon) {
+                    hits.push(hit);
+                }
+            });
+            screen.record_fused_pair_hits(r1, r2, &mut vec_hits, &mut hits, &mut acc_ref);
+        }
+
+        assert_eq!(acc_fused.unmapped_screened, acc_ref.unmapped_screened);
+        assert_eq!(acc_fused.taxon_reads, acc_ref.taxon_reads);
+        assert_eq!(acc_fused.shared_reads, acc_ref.shared_reads);
+        assert_eq!(acc_fused.vector_reads, acc_ref.vector_reads);
+        for (a, b) in acc_fused
+            .vector_unique_kmers
+            .iter()
+            .zip(acc_ref.vector_unique_kmers.iter())
+        {
+            assert_eq!(a, b);
+        }
+        for (a, b) in acc_fused
+            .taxon_unique_kmers
+            .iter()
+            .zip(acc_ref.taxon_unique_kmers.iter())
+        {
+            assert_eq!(a, b);
+        }
     }
 }

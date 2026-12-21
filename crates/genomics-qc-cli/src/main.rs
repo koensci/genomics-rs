@@ -9,8 +9,9 @@ use genomics_qc::cohort::{
     parse_expected_donors_tsv, parse_qc_tsv, run_cohort_qc, CohortQcConfig,
 };
 use genomics_qc::fastq_qc::{
-    builtin_kmer_qc_probes, scan_fastq_qc_with_scanner, write_fastq_qc_outputs, FastqQcConfig,
-    FastqQcExternalPanels, FastqQcInput, FastqQcReport, FastqQcScanner, QcAssayMode,
+    builtin_kmer_qc_probes, scan_fastq_qc_passthrough_with_scanner, scan_fastq_qc_with_scanner,
+    write_fastq_qc_outputs, FastqPassthroughMode, FastqQcConfig, FastqQcExternalPanels,
+    FastqQcInput, FastqQcReport, FastqQcScanner, QcAssayMode,
 };
 use genomics_qc::fingerprint::{
     authenticate_sample, build_panel_snp_pos_index, builtin_depmap_panel,
@@ -58,6 +59,70 @@ struct Cli {
         conflicts_with_all = ["fp_sites", "cohort"]
     )]
     interleaved: bool,
+
+    /// Stream uncompressed FASTQ records in lockstep interleaved order (`R1, R2, ...`, or SE when
+    /// `-2` is omitted) to `stdout` via a 256 KiB buffer while scanning up to `--max-reads`.
+    #[arg(
+        long = "passthrough-interleaved",
+        default_value_t = false,
+        conflicts_with_all = [
+            "passthrough_stdout",
+            "passthrough_r1",
+            "passthrough_r2",
+            "fp_sites",
+            "cohort",
+            "batch"
+        ]
+    )]
+    passthrough_interleaved: bool,
+
+    /// Stream uncompressed FASTQ records to `stdout` via a 256 KiB buffer (SE when `-2` is omitted,
+    /// lockstep interleaved when `-2` or `--interleaved` is given) while scanning up to `--max-reads`.
+    #[arg(
+        long = "passthrough-stdout",
+        default_value_t = false,
+        conflicts_with_all = [
+            "passthrough_interleaved",
+            "passthrough_r1",
+            "passthrough_r2",
+            "fp_sites",
+            "cohort",
+            "batch"
+        ]
+    )]
+    passthrough_stdout: bool,
+
+    /// Stream uncompressed R1 (or SE / interleaved) FASTQ records to a file or UNIX FIFO on an
+    /// independent decompression→writer thread (zero inter-mate blocking).
+    #[arg(
+        long = "passthrough-r1",
+        value_name = "PATH",
+        conflicts_with_all = [
+            "passthrough_interleaved",
+            "passthrough_stdout",
+            "fp_sites",
+            "cohort",
+            "batch"
+        ]
+    )]
+    passthrough_r1: Option<PathBuf>,
+
+    /// Stream uncompressed R2 FASTQ records to a file or UNIX FIFO on a second independent
+    /// decompression→writer thread (requires `--passthrough-r1` and `-2/--r2`).
+    #[arg(
+        long = "passthrough-r2",
+        value_name = "PATH",
+        requires_all = ["passthrough_r1", "r2"],
+        conflicts_with_all = [
+            "passthrough_interleaved",
+            "passthrough_stdout",
+            "interleaved",
+            "fp_sites",
+            "cohort",
+            "batch"
+        ]
+    )]
+    passthrough_r2: Option<PathBuf>,
 
     /// Batch FASTQ/FASTA manifest TSV (`sample\tr1[\tr2[\tout_prefix[\texpect_line[\texpect_sex]]]]`);
     /// loads embedded panels and Bloom filter once across all N samples.
@@ -1230,7 +1295,26 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         ..FastqQcConfig::default()
     };
 
-    let report = scan_fastq_qc_with_scanner(&scanner, &input, &cfg)?;
+    let passthrough_mode = if cli.passthrough_interleaved || cli.passthrough_stdout {
+        Some(FastqPassthroughMode::Stdout)
+    } else if let Some(r1_out) = cli.passthrough_r1 {
+        Some(FastqPassthroughMode::SplitPaths {
+            r1_out,
+            r2_out: cli.passthrough_r2,
+        })
+    } else {
+        None
+    };
+
+    let (report, pt_info) = if let Some(ref mode) = passthrough_mode {
+        let outcome = scan_fastq_qc_passthrough_with_scanner(&scanner, &input, &cfg, mode)?;
+        (
+            outcome.report,
+            Some((outcome.bytes_forwarded, outcome.broken_pipe)),
+        )
+    } else {
+        (scan_fastq_qc_with_scanner(&scanner, &input, &cfg)?, None)
+    };
     let paths = write_fastq_qc_outputs(&cli.out, &report, fp_panel_ref)?;
     let verdict = evaluate_verdict(
         &report,
@@ -1258,26 +1342,50 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         .map(|m| format!("{} (LOD={:.1})", m.name, m.lod_score))
         .unwrap_or_else(|| "None".to_owned());
 
-    eprintln!(
-        "[genomics-qc] sample={} verdict={} assay={} scanned={} resynced={} fp_snps={} (mean_dp={:.1}) fp={} top={} contam={:.4}({}) sex={} myco={} vec={} micro={} elapsed={:.2}s -> {}",
-        report.sample_name,
-        verdict.verdict,
-        report.assay_inferred.as_str(),
-        report.reads_scanned,
-        report.singletons_resynced,
-        report.fp_covered_snps,
-        report.fp_mean_dp,
-        report.fingerprint.status.as_str(),
-        top_match,
-        report.fingerprint.ref_free_contam.estimated_alpha,
-        report.contam_status,
-        report.sex.inferred_sex,
-        report.microbial.mycoplasma_status,
-        report.vector_top_hit,
-        report.microbial_top_hit,
-        t0.elapsed().as_secs_f64(),
-        paths.qc_tsv.display(),
-    );
+    if let Some((bytes_forwarded, broken_pipe)) = pt_info {
+        eprintln!(
+            "[genomics-qc] sample={} verdict={} assay={} scanned={} passthrough_bytes={} broken_pipe={} fp_snps={} (mean_dp={:.1}) fp={} top={} contam={:.4}({}) sex={} myco={} vec={} micro={} elapsed={:.2}s -> {}",
+            report.sample_name,
+            verdict.verdict,
+            report.assay_inferred.as_str(),
+            report.reads_scanned,
+            bytes_forwarded,
+            broken_pipe,
+            report.fp_covered_snps,
+            report.fp_mean_dp,
+            report.fingerprint.status.as_str(),
+            top_match,
+            report.fingerprint.ref_free_contam.estimated_alpha,
+            report.contam_status,
+            report.sex.inferred_sex,
+            report.microbial.mycoplasma_status,
+            report.vector_top_hit,
+            report.microbial_top_hit,
+            t0.elapsed().as_secs_f64(),
+            paths.qc_tsv.display(),
+        );
+    } else {
+        eprintln!(
+            "[genomics-qc] sample={} verdict={} assay={} scanned={} resynced={} fp_snps={} (mean_dp={:.1}) fp={} top={} contam={:.4}({}) sex={} myco={} vec={} micro={} elapsed={:.2}s -> {}",
+            report.sample_name,
+            verdict.verdict,
+            report.assay_inferred.as_str(),
+            report.reads_scanned,
+            report.singletons_resynced,
+            report.fp_covered_snps,
+            report.fp_mean_dp,
+            report.fingerprint.status.as_str(),
+            top_match,
+            report.fingerprint.ref_free_contam.estimated_alpha,
+            report.contam_status,
+            report.sex.inferred_sex,
+            report.microbial.mycoplasma_status,
+            report.vector_top_hit,
+            report.microbial_top_hit,
+            t0.elapsed().as_secs_f64(),
+            paths.qc_tsv.display(),
+        );
+    }
 
     Ok(if cli.fail_on_hold && verdict.verdict == "HOLD" {
         ExitCode::from(2)

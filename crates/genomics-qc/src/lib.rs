@@ -10,6 +10,7 @@ pub mod error;
 pub mod fastq_qc;
 pub mod fingerprint;
 pub mod microbial;
+pub mod passthrough;
 pub mod sex;
 pub mod vector_cassettes;
 
