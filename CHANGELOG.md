@@ -2,6 +2,15 @@
 
 All notable changes to `genomics-rs` (`genomics-core`, `genomics-qc`, `genomics-anno`, and `genomics-qc-cli`) are documented in this file.
 
+## [0.4.5] - 2026-12-21
+
+### Added (`genomics-anno`)
+- **Backward-compatible optional `SECTION_MSI_PON` in `.gann v1` (`crates/genomics-anno/src/ann.rs`, `build.rs`, `lib.rs`):**
+  - Added `GannSectionTag::MsiPon = 15` and `GANN_FLAG_HAS_MSI_PON` / `FLAG_HAS_MSI_PON` (`1 << 7`) to `GENANN01` `.gann v1` (accepting `13..=15` sections seamlessly so existing 13- and 14-section `.gann v1` and legacy `.lann`/`.sann` files continue to load with `msi_pon_len() == 0` and `lookup_msi_pon -> None`).
+  - Added 36-byte, 4-byte-aligned, zero-padding `#[repr(C)] Pod + Zeroable` **`MsiPonRecord`** storing `chrom_id`, `start_1based`, `end_1based`, `n_normals`, `motif_len`, `ref_repeats`, and 10 `u16` Q16 fixed-point normal baseline statistics (`p_ref`, `p_del1`, `p_del2`, `p_del3p` mean/SD, `p_del3p_p95`, `germline_poly_rate`; `< 8e-6` max quantization error) with decoded `f64` getters, plus `MmapAnn::msi_pon_records`, `msi_pon_len`, `has_msi_pon`, `chrom_id_by_name`, `lookup_msi_pon` ($O(\log N)$), `lookup_msi_pon_by_name` (`chr`-prefix and `chrM`/`MT` normalized), and `AnnSummary::num_msi_pon_loci` + `Display`.
+  - Added canonical 16-column `.msipon.tsv[.gz]` I/O (`MsiPonEntry`, `MSI_PON_TSV_HEADER`, `read_msi_pon_tsv`, `write_msi_pon_tsv_gz`) and `BuildGannConfig::msi_pon_path` / `BuildGannStats::num_msi_pon_loci` integration, enforcing strict ascending unique key ordering on write and open, non-zero `motif_len`/`ref_repeats`, simplex-sum (`<= 1.001`) and Popoviciu SD (`<= 0.501`) validation with Q16 rounding slack, `-0.0 -> +0.0` canonicalization, chrom comment/control-char rejection, and total deterministic tie-breaking across equal `n_normals`.
+  - **Tests:** Added comprehensive round-trip, backward-compatibility, CRC32/corruption, audit-hardening, and 3,000-locus `< 100 KB` gzip size tests (`116/116` workspace release tests passing, `0` clippy/MSRV/rustdoc warnings).
+
 ## [0.4.4] - 2026-12-21
 
 ### Fixed (`genomics-core`, `genomics-anno`, `genomics-qc`, `genomics-qc-cli`)

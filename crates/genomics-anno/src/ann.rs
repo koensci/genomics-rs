@@ -21,6 +21,7 @@
 //! 12. `MicrobialTaxa` ([`MicrobialTaxonRecord`])
 //! 13. `MicrobialKmers` (`u64` sorted packed `(canon_kmer << 14) | taxon_code`)
 //! 14. `GnomadIndels` ([`GnomadIndelRecord`], optional additive 14th section; absent in 13-section `.gann v1`)
+//! 15. `MsiPon` ([`MsiPonRecord`], optional additive 15th section; absent in 13/14-section `.gann v1`)
 //!
 //! # Reconciled On-Disk Differences Between Legacy `.lann v1` and `.sann v1`
 //! 1. **Header size & CRC32 scope:**
@@ -53,11 +54,14 @@ use genomics_core::container::{
     align_up, check_str_ref, write_section_container, ContainerReader, ReadOnlyMmap, SectionEntry,
     SectionPayload,
 };
+use flate2::read::MultiGzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use genomics_core::seq::{base_to_2bit, canonical_chrom_bare, decode_base_2bit};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 /// Magic header for canonical unified `.gann v1` files.
@@ -84,6 +88,10 @@ pub const GANN_FLAG_HAS_PON: u32 = 1 << 4;
 pub const GANN_FLAG_HAS_REDI_SITES: u32 = 1 << 5;
 /// Canonical `.gann v1` (`GENANN01`) header flag: `GnomadIndels` section (`tag = 14`) is populated.
 pub const GANN_FLAG_HAS_GNOMAD_INDELS: u32 = 1 << 6;
+/// Canonical `.gann v1` (`GENANN01`) header flag: `MsiPon` section (`tag = 15`) is populated.
+pub const GANN_FLAG_HAS_MSI_PON: u32 = 1 << 7;
+/// Alias for [`GANN_FLAG_HAS_MSI_PON`] (`1 << 7`).
+pub const FLAG_HAS_MSI_PON: u32 = GANN_FLAG_HAS_MSI_PON;
 
 /// `LORISAN1`-specific header flag: `SpliceFlanks` section is populated.
 pub const LANN_FLAG_HAS_SPLICE_FLANKS: u32 = 1 << 2;
@@ -209,7 +217,8 @@ impl AnnDbKind {
     }
 }
 
-/// Section tags for canonical `.gann v1` (`GENANN01`, 13 base sections + optional 14th `GnomadIndels`).
+/// Section tags for canonical `.gann v1` (`GENANN01`, 13 base sections + optional additive
+/// `GnomadIndels` tag `14` and `MsiPon` tag `15`).
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum GannSectionTag {
@@ -227,15 +236,17 @@ pub enum GannSectionTag {
     MicrobialTaxa = 12,
     MicrobialKmers = 13,
     GnomadIndels = 14,
+    MsiPon = 15,
 }
 
 impl GannSectionTag {
-    /// Section count for original 13-section `.gann v1` containers (without `GnomadIndels`).
+    /// Section count for original 13-section `.gann v1` containers (without `GnomadIndels` / `MsiPon`).
     pub const LEGACY_13_COUNT: usize = 13;
-    /// Maximum section count in `.gann v1` containers (including optional `GnomadIndels` tag `14`).
-    pub const COUNT: usize = 14;
+    /// Maximum section count in `.gann v1` containers (including optional `GnomadIndels` tag `14`
+    /// and `MsiPon` tag `15`).
+    pub const COUNT: usize = 15;
 
-    /// Decode a `.gann v1` section tag (`1..=14`).
+    /// Decode a `.gann v1` section tag (`1..=15`).
     pub const fn from_u32(v: u32) -> Option<Self> {
         match v {
             1 => Some(Self::StringPool),
@@ -252,6 +263,7 @@ impl GannSectionTag {
             12 => Some(Self::MicrobialTaxa),
             13 => Some(Self::MicrobialKmers),
             14 => Some(Self::GnomadIndels),
+            15 => Some(Self::MsiPon),
             _ => None,
         }
     }
@@ -560,6 +572,558 @@ impl GnomadIndelRecord {
     pub const fn is_pop_balanced(&self) -> bool {
         (self.flags & GNOMAD_FLAG_POP_BALANCED) != 0
     }
+}
+
+/// Fixed-point Q16 probability scale (`u16::MAX = 65535.0`), giving `< 8e-6` max quantization error.
+pub const MSI_PON_Q16_SCALE: f64 = 65535.0;
+
+/// Canonical tab-separated header line for `.msipon.tsv` / `.msipon.tsv.gz` files.
+pub const MSI_PON_TSV_HEADER: &str = "Chrom\tStart_1Based\tEnd_1Based\tMotif_Len\tRef_Repeats\tN_Normals\tP_Ref_Mean\tP_Ref_SD\tP_Del1_Mean\tP_Del1_SD\tP_Del2_Mean\tP_Del2_SD\tP_Del3Plus_Mean\tP_Del3Plus_SD\tP_Del3Plus_P95\tGermline_Poly_Rate";
+
+/// Quantize a probability / standard deviation / rate in `[0.0, 1.0]` to Q16 (`0..=65535`).
+///
+/// Non-finite inputs return `0`; out-of-range finite values are clamped to `[0.0, 1.0]`.
+#[inline]
+pub fn encode_q16_prob(p: f64) -> u16 {
+    if !p.is_finite() {
+        return 0;
+    }
+    (p.clamp(0.0, 1.0) * MSI_PON_Q16_SCALE).round() as u16
+}
+
+/// Decode a Q16 (`0..=65535`) probability / standard deviation / rate back to `[0.0, 1.0]`.
+#[inline]
+pub fn decode_q16_prob(q: u16) -> f64 {
+    (q as f64) / MSI_PON_Q16_SCALE
+}
+
+/// Compact 36-byte, 4-byte-aligned per-locus normal MSI Panel-of-Normals record
+/// (`.gann v1` optional additive section `15`, sorted strictly by
+/// `(chrom_id, start_1based, end_1based)`).
+///
+/// All continuous statistics are stored as `u16` Q16 fixed-point values in `[0, 65535]`
+/// (`< 8e-6` max quantization error, zero floating-point NaN/subnormal ambiguity).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Pod, Zeroable)]
+pub struct MsiPonRecord {
+    /// 0-based `.gann` chromosome index.
+    pub chrom_id: u32,
+    /// 1-based genomic start coordinate of the microsatellite / homopolymer tract.
+    pub start_1based: u32,
+    /// 1-based inclusive genomic end coordinate of the tract.
+    pub end_1based: u32,
+    /// Number of normal samples contributing at `DP >= min_dp`.
+    pub n_normals: u16,
+    /// Repeat motif length (`1` = homopolymer, `2` = dinucleotide, ...).
+    pub motif_len: u8,
+    /// Reference repeat count `L`.
+    pub ref_repeats: u8,
+    /// Mean reference-length read fraction across normals (Q16).
+    pub p_ref_mean_q16: u16,
+    /// Standard deviation of reference-length read fraction across normals (Q16).
+    pub p_ref_sd_q16: u16,
+    /// Mean leftward `-1 bp` stutter fraction across normals (Q16).
+    pub p_del1_mean_q16: u16,
+    /// Standard deviation of leftward `-1 bp` stutter fraction across normals (Q16).
+    pub p_del1_sd_q16: u16,
+    /// Mean leftward `-2 bp` stutter fraction across normals (Q16).
+    pub p_del2_mean_q16: u16,
+    /// Standard deviation of leftward `-2 bp` stutter fraction across normals (Q16).
+    pub p_del2_sd_q16: u16,
+    /// Mean leftward `<= -3 bp` shift fraction across normals (Q16).
+    pub p_del3p_mean_q16: u16,
+    /// Standard deviation of leftward `<= -3 bp` shift fraction across normals (Q16).
+    pub p_del3p_sd_q16: u16,
+    /// Empirical 95th-percentile ceiling of `<= -3 bp` leftward shift across normals (Q16).
+    pub p_del3p_p95_q16: u16,
+    /// Cross-ancestry germline indel/polymorphism carrier fraction across normals (Q16).
+    pub germline_poly_q16: u16,
+}
+
+impl MsiPonRecord {
+    /// Construct a packed [`MsiPonRecord`] from a decoded [`MsiPonEntry`] and resolved `chrom_id`.
+    #[inline]
+    pub fn from_entry(chrom_id: u32, e: &MsiPonEntry) -> Self {
+        Self {
+            chrom_id,
+            start_1based: e.start_1based,
+            end_1based: e.end_1based,
+            n_normals: e.n_normals,
+            motif_len: e.motif_len,
+            ref_repeats: e.ref_repeats,
+            p_ref_mean_q16: encode_q16_prob(e.p_ref_mean),
+            p_ref_sd_q16: encode_q16_prob(e.p_ref_sd),
+            p_del1_mean_q16: encode_q16_prob(e.p_del1_mean),
+            p_del1_sd_q16: encode_q16_prob(e.p_del1_sd),
+            p_del2_mean_q16: encode_q16_prob(e.p_del2_mean),
+            p_del2_sd_q16: encode_q16_prob(e.p_del2_sd),
+            p_del3p_mean_q16: encode_q16_prob(e.p_del3p_mean),
+            p_del3p_sd_q16: encode_q16_prob(e.p_del3p_sd),
+            p_del3p_p95_q16: encode_q16_prob(e.p_del3p_p95),
+            germline_poly_q16: encode_q16_prob(e.germline_poly_rate),
+        }
+    }
+
+    /// Mean reference-length read fraction across normals in `[0.0, 1.0]`.
+    #[inline]
+    pub fn p_ref_mean(&self) -> f64 {
+        decode_q16_prob(self.p_ref_mean_q16)
+    }
+
+    /// Standard deviation of reference-length read fraction across normals in `[0.0, 1.0]`.
+    #[inline]
+    pub fn p_ref_sd(&self) -> f64 {
+        decode_q16_prob(self.p_ref_sd_q16)
+    }
+
+    /// Mean leftward `-1 bp` stutter fraction across normals in `[0.0, 1.0]`.
+    #[inline]
+    pub fn p_del1_mean(&self) -> f64 {
+        decode_q16_prob(self.p_del1_mean_q16)
+    }
+
+    /// Standard deviation of leftward `-1 bp` stutter fraction across normals in `[0.0, 1.0]`.
+    #[inline]
+    pub fn p_del1_sd(&self) -> f64 {
+        decode_q16_prob(self.p_del1_sd_q16)
+    }
+
+    /// Mean leftward `-2 bp` stutter fraction across normals in `[0.0, 1.0]`.
+    #[inline]
+    pub fn p_del2_mean(&self) -> f64 {
+        decode_q16_prob(self.p_del2_mean_q16)
+    }
+
+    /// Standard deviation of leftward `-2 bp` stutter fraction across normals in `[0.0, 1.0]`.
+    #[inline]
+    pub fn p_del2_sd(&self) -> f64 {
+        decode_q16_prob(self.p_del2_sd_q16)
+    }
+
+    /// Mean leftward `<= -3 bp` shift fraction across normals in `[0.0, 1.0]`.
+    #[inline]
+    pub fn p_del3p_mean(&self) -> f64 {
+        decode_q16_prob(self.p_del3p_mean_q16)
+    }
+
+    /// Standard deviation of leftward `<= -3 bp` shift fraction across normals in `[0.0, 1.0]`.
+    #[inline]
+    pub fn p_del3p_sd(&self) -> f64 {
+        decode_q16_prob(self.p_del3p_sd_q16)
+    }
+
+    /// Empirical 95th-percentile ceiling of `<= -3 bp` leftward shift across normals in `[0.0, 1.0]`.
+    #[inline]
+    pub fn p_del3p_p95(&self) -> f64 {
+        decode_q16_prob(self.p_del3p_p95_q16)
+    }
+
+    /// Cross-ancestry germline indel/polymorphism carrier fraction across normals in `[0.0, 1.0]`.
+    #[inline]
+    pub fn germline_poly_rate(&self) -> f64 {
+        decode_q16_prob(self.germline_poly_q16)
+    }
+}
+
+/// Decoded per-locus normal MSI Panel-of-Normals entry used for `.msipon.tsv[.gz]` I/O,
+/// `.gann v1` `build-db` ingestion, and standalone `--msi-pon` CLI overrides.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MsiPonEntry {
+    /// Chromosome name (any UCSC or Ensembl form; canonicalized automatically on build/lookup).
+    pub chrom: String,
+    /// 1-based genomic start coordinate of the microsatellite / homopolymer tract.
+    pub start_1based: u32,
+    /// 1-based inclusive genomic end coordinate of the tract.
+    pub end_1based: u32,
+    /// Repeat motif length (`1` = homopolymer, `2` = dinucleotide, ...).
+    pub motif_len: u8,
+    /// Reference repeat count `L`.
+    pub ref_repeats: u8,
+    /// Number of normal samples contributing at `DP >= min_dp`.
+    pub n_normals: u16,
+    /// Mean reference-length read fraction across normals in `[0.0, 1.0]`.
+    pub p_ref_mean: f64,
+    /// Standard deviation of reference-length read fraction across normals in `[0.0, 1.0]`.
+    pub p_ref_sd: f64,
+    /// Mean leftward `-1 bp` stutter fraction across normals in `[0.0, 1.0]`.
+    pub p_del1_mean: f64,
+    /// Standard deviation of leftward `-1 bp` stutter fraction across normals in `[0.0, 1.0]`.
+    pub p_del1_sd: f64,
+    /// Mean leftward `-2 bp` stutter fraction across normals in `[0.0, 1.0]`.
+    pub p_del2_mean: f64,
+    /// Standard deviation of leftward `-2 bp` stutter fraction across normals in `[0.0, 1.0]`.
+    pub p_del2_sd: f64,
+    /// Mean leftward `<= -3 bp` shift fraction across normals in `[0.0, 1.0]`.
+    pub p_del3p_mean: f64,
+    /// Standard deviation of leftward `<= -3 bp` shift fraction across normals in `[0.0, 1.0]`.
+    pub p_del3p_sd: f64,
+    /// Empirical 95th-percentile ceiling of `<= -3 bp` leftward shift across normals in `[0.0, 1.0]`.
+    pub p_del3p_p95: f64,
+    /// Cross-ancestry germline indel/polymorphism carrier fraction across normals in `[0.0, 1.0]`.
+    pub germline_poly_rate: f64,
+}
+
+impl MsiPonEntry {
+    /// Decode a packed [`MsiPonRecord`] into an owned [`MsiPonEntry`] with the given chrom name.
+    pub fn from_record(chrom: impl Into<String>, rec: &MsiPonRecord) -> Self {
+        Self {
+            chrom: chrom.into(),
+            start_1based: rec.start_1based,
+            end_1based: rec.end_1based,
+            motif_len: rec.motif_len,
+            ref_repeats: rec.ref_repeats,
+            n_normals: rec.n_normals,
+            p_ref_mean: rec.p_ref_mean(),
+            p_ref_sd: rec.p_ref_sd(),
+            p_del1_mean: rec.p_del1_mean(),
+            p_del1_sd: rec.p_del1_sd(),
+            p_del2_mean: rec.p_del2_mean(),
+            p_del2_sd: rec.p_del2_sd(),
+            p_del3p_mean: rec.p_del3p_mean(),
+            p_del3p_sd: rec.p_del3p_sd(),
+            p_del3p_p95: rec.p_del3p_p95(),
+            germline_poly_rate: rec.germline_poly_rate(),
+        }
+    }
+
+    /// Pack this entry into a 36-byte [`MsiPonRecord`] for the given `chrom_id`.
+    #[inline]
+    pub fn to_record(&self, chrom_id: u32) -> MsiPonRecord {
+        MsiPonRecord::from_entry(chrom_id, self)
+    }
+
+    fn validate(&self, ctx: &str) -> Result<()> {
+        let c = self.chrom.trim();
+        if c.is_empty()
+            || c.starts_with('#')
+            || self.chrom.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r'))
+        {
+            return Err(AnnoError::InvalidAnn(format!(
+                "{ctx}: invalid chromosome name {:?}",
+                self.chrom
+            )));
+        }
+        if self.start_1based == 0 || self.end_1based < self.start_1based {
+            return Err(AnnoError::InvalidAnn(format!(
+                "{ctx}: invalid 1-based coordinates {}..={}",
+                self.start_1based, self.end_1based
+            )));
+        }
+        if self.motif_len == 0 {
+            return Err(AnnoError::InvalidAnn(format!("{ctx}: motif_len must be >= 1")));
+        }
+        if self.ref_repeats == 0 {
+            return Err(AnnoError::InvalidAnn(format!("{ctx}: ref_repeats must be >= 1")));
+        }
+        let probs = [
+            ("P_Ref_Mean", self.p_ref_mean),
+            ("P_Ref_SD", self.p_ref_sd),
+            ("P_Del1_Mean", self.p_del1_mean),
+            ("P_Del1_SD", self.p_del1_sd),
+            ("P_Del2_Mean", self.p_del2_mean),
+            ("P_Del2_SD", self.p_del2_sd),
+            ("P_Del3Plus_Mean", self.p_del3p_mean),
+            ("P_Del3Plus_SD", self.p_del3p_sd),
+            ("P_Del3Plus_P95", self.p_del3p_p95),
+            ("Germline_Poly_Rate", self.germline_poly_rate),
+        ];
+        for (name, val) in probs {
+            if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+                return Err(AnnoError::InvalidAnn(format!(
+                    "{ctx}: invalid {name} value {val} (expected finite float in [0.0, 1.0])"
+                )));
+            }
+        }
+        let mean_sum = self.p_ref_mean + self.p_del1_mean + self.p_del2_mean + self.p_del3p_mean;
+        if mean_sum > 1.0 + 1e-3 {
+            return Err(AnnoError::InvalidAnn(format!(
+                "{ctx}: mean fraction simplex sum {mean_sum:.6} exceeds 1.001"
+            )));
+        }
+        let sds = [
+            ("P_Ref_SD", self.p_ref_sd),
+            ("P_Del1_SD", self.p_del1_sd),
+            ("P_Del2_SD", self.p_del2_sd),
+            ("P_Del3Plus_SD", self.p_del3p_sd),
+        ];
+        for (name, sd) in sds {
+            if sd > 0.5 + 1e-3 {
+                return Err(AnnoError::InvalidAnn(format!(
+                    "{ctx}: {name} value {sd:.6} exceeds Popoviciu bound 0.501 for [0, 1]"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn canon_zero(val: f64) -> f64 {
+    if val == 0.0 {
+        0.0
+    } else {
+        val
+    }
+}
+
+fn parse_msi_pon_prob(raw: &str, path: &Path, line_no: usize, col_name: &str) -> Result<f64> {
+    let val: f64 = raw.trim().parse().map_err(|_| {
+        AnnoError::InvalidAnn(format!(
+            "{}:{}: invalid {col_name} float {:?}",
+            path.display(),
+            line_no,
+            raw.trim()
+        ))
+    })?;
+    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+        return Err(AnnoError::InvalidAnn(format!(
+            "{}:{}: out-of-range or non-finite {col_name} value {val} (expected finite float in [0.0, 1.0])",
+            path.display(),
+            line_no
+        )));
+    }
+    Ok(canon_zero(val))
+}
+
+/// Read a canonical MSI Panel-of-Normals table from plain `.tsv` or gzipped / BGZF `.tsv.gz`.
+///
+/// Expects 16 tab-separated columns matching [`MSI_PON_TSV_HEADER`], strips a leading UTF-8 BOM
+/// on line 1, ignores empty and `#` comment lines, skips an optional header row starting with
+/// `Chrom`, and rejects truncated rows, invalid coordinates, and non-finite or out-of-`[0, 1]`
+/// probabilities cleanly without panicking.
+pub fn read_msi_pon_tsv(path: &Path) -> Result<Vec<MsiPonEntry>> {
+    let mut probe = File::open(path).map_err(|e| AnnoError::io_path(path, e))?;
+    let mut magic = [0u8; 2];
+    let n = probe
+        .read(&mut magic)
+        .map_err(|e| AnnoError::io_path(path, e))?;
+    let is_gz = n == 2 && magic == [0x1F, 0x8B];
+    drop(probe);
+
+    let f = File::open(path).map_err(|e| AnnoError::io_path(path, e))?;
+    let mut rdr: Box<dyn BufRead> = if is_gz {
+        Box::new(BufReader::with_capacity(
+            256 * 1024,
+            MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, f)),
+        ))
+    } else {
+        Box::new(BufReader::with_capacity(256 * 1024, f))
+    };
+
+    let mut entries = Vec::new();
+    let mut line = String::new();
+    let mut line_no = 0usize;
+    let mut seen_non_comment = false;
+
+    while rdr
+        .read_line(&mut line)
+        .map_err(|e| AnnoError::io_path(path, e))?
+        > 0
+    {
+        line_no += 1;
+        let raw = line.trim_end_matches(['\r', '\n']);
+        let s = if line_no == 1 {
+            raw.strip_prefix('\u{feff}').unwrap_or(raw)
+        } else {
+            raw
+        };
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            line.clear();
+            continue;
+        }
+        let cols: Vec<&str> = s.split('\t').collect();
+        if !seen_non_comment {
+            seen_non_comment = true;
+            if cols.first().is_some_and(|c| c.trim().eq_ignore_ascii_case("chrom")) {
+                line.clear();
+                continue;
+            }
+        }
+        if cols.len() < 16 {
+            return Err(AnnoError::InvalidAnn(format!(
+                "{}:{}: expected 16 tab-separated columns in MSI PoN TSV, found {}",
+                path.display(),
+                line_no,
+                cols.len()
+            )));
+        }
+        let chrom = cols[0].trim();
+        if chrom.is_empty() {
+            return Err(AnnoError::InvalidAnn(format!(
+                "{}:{}: empty chromosome name",
+                path.display(),
+                line_no
+            )));
+        }
+        let start_1based: u32 = cols[1].trim().parse().map_err(|_| {
+            AnnoError::InvalidAnn(format!(
+                "{}:{}: invalid Start_1Based {:?}",
+                path.display(),
+                line_no,
+                cols[1].trim()
+            ))
+        })?;
+        let end_1based: u32 = cols[2].trim().parse().map_err(|_| {
+            AnnoError::InvalidAnn(format!(
+                "{}:{}: invalid End_1Based {:?}",
+                path.display(),
+                line_no,
+                cols[2].trim()
+            ))
+        })?;
+        if start_1based == 0 || end_1based < start_1based {
+            return Err(AnnoError::InvalidAnn(format!(
+                "{}:{}: invalid 1-based locus coordinates {}..={}",
+                path.display(),
+                line_no,
+                start_1based,
+                end_1based
+            )));
+        }
+        let motif_len: u8 = cols[3].trim().parse().map_err(|_| {
+            AnnoError::InvalidAnn(format!(
+                "{}:{}: invalid Motif_Len {:?}",
+                path.display(),
+                line_no,
+                cols[3].trim()
+            ))
+        })?;
+        if motif_len == 0 {
+            return Err(AnnoError::InvalidAnn(format!(
+                "{}:{}: Motif_Len must be >= 1",
+                path.display(),
+                line_no
+            )));
+        }
+        let ref_repeats: u8 = cols[4].trim().parse().map_err(|_| {
+            AnnoError::InvalidAnn(format!(
+                "{}:{}: invalid Ref_Repeats {:?}",
+                path.display(),
+                line_no,
+                cols[4].trim()
+            ))
+        })?;
+        if ref_repeats == 0 {
+            return Err(AnnoError::InvalidAnn(format!(
+                "{}:{}: Ref_Repeats must be >= 1",
+                path.display(),
+                line_no
+            )));
+        }
+        let n_normals_u32: u32 = cols[5].trim().parse().map_err(|_| {
+            AnnoError::InvalidAnn(format!(
+                "{}:{}: invalid N_Normals {:?}",
+                path.display(),
+                line_no,
+                cols[5].trim()
+            ))
+        })?;
+        let n_normals = n_normals_u32.min(u16::MAX as u32) as u16;
+
+        let entry = MsiPonEntry {
+            chrom: chrom.to_owned(),
+            start_1based,
+            end_1based,
+            motif_len,
+            ref_repeats,
+            n_normals,
+            p_ref_mean: parse_msi_pon_prob(cols[6], path, line_no, "P_Ref_Mean")?,
+            p_ref_sd: parse_msi_pon_prob(cols[7], path, line_no, "P_Ref_SD")?,
+            p_del1_mean: parse_msi_pon_prob(cols[8], path, line_no, "P_Del1_Mean")?,
+            p_del1_sd: parse_msi_pon_prob(cols[9], path, line_no, "P_Del1_SD")?,
+            p_del2_mean: parse_msi_pon_prob(cols[10], path, line_no, "P_Del2_Mean")?,
+            p_del2_sd: parse_msi_pon_prob(cols[11], path, line_no, "P_Del2_SD")?,
+            p_del3p_mean: parse_msi_pon_prob(cols[12], path, line_no, "P_Del3Plus_Mean")?,
+            p_del3p_sd: parse_msi_pon_prob(cols[13], path, line_no, "P_Del3Plus_SD")?,
+            p_del3p_p95: parse_msi_pon_prob(cols[14], path, line_no, "P_Del3Plus_P95")?,
+            germline_poly_rate: parse_msi_pon_prob(cols[15], path, line_no, "Germline_Poly_Rate")?,
+        };
+        entry.validate(&format!("{}:{}", path.display(), line_no))?;
+        entries.push(entry);
+        line.clear();
+    }
+
+    Ok(entries)
+}
+
+/// Write a deterministic, canonically sorted gzipped MSI Panel-of-Normals TSV (`.msipon.tsv.gz`)
+/// using [`MSI_PON_TSV_HEADER`].
+///
+/// Rejects entries with invalid coordinates or non-finite / out-of-`[0, 1]` probabilities before
+/// touching disk.
+pub fn write_msi_pon_tsv_gz(path: &Path, entries: &[MsiPonEntry]) -> Result<()> {
+    for (i, e) in entries.iter().enumerate() {
+        e.validate(&format!("MSI PoN entry[{i}]"))?;
+    }
+
+    let mut order: Vec<(String, usize)> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (canonical_chrom_bare(&e.chrom), i))
+        .collect();
+    order.sort_by(|(ca, ia), (cb, ib)| {
+        let a = &entries[*ia];
+        let b = &entries[*ib];
+        ca.cmp(cb)
+            .then_with(|| a.start_1based.cmp(&b.start_1based))
+            .then_with(|| a.end_1based.cmp(&b.end_1based))
+            .then_with(|| a.motif_len.cmp(&b.motif_len))
+            .then_with(|| a.ref_repeats.cmp(&b.ref_repeats))
+            .then_with(|| a.chrom.cmp(&b.chrom))
+            .then_with(|| b.n_normals.cmp(&a.n_normals))
+            .then_with(|| canon_zero(a.p_ref_mean).total_cmp(&canon_zero(b.p_ref_mean)))
+            .then_with(|| canon_zero(a.p_ref_sd).total_cmp(&canon_zero(b.p_ref_sd)))
+            .then_with(|| canon_zero(a.p_del1_mean).total_cmp(&canon_zero(b.p_del1_mean)))
+            .then_with(|| canon_zero(a.p_del1_sd).total_cmp(&canon_zero(b.p_del1_sd)))
+            .then_with(|| canon_zero(a.p_del2_mean).total_cmp(&canon_zero(b.p_del2_mean)))
+            .then_with(|| canon_zero(a.p_del2_sd).total_cmp(&canon_zero(b.p_del2_sd)))
+            .then_with(|| canon_zero(a.p_del3p_mean).total_cmp(&canon_zero(b.p_del3p_mean)))
+            .then_with(|| canon_zero(a.p_del3p_sd).total_cmp(&canon_zero(b.p_del3p_sd)))
+            .then_with(|| canon_zero(a.p_del3p_p95).total_cmp(&canon_zero(b.p_del3p_p95)))
+            .then_with(|| {
+                canon_zero(a.germline_poly_rate).total_cmp(&canon_zero(b.germline_poly_rate))
+            })
+    });
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| AnnoError::io_path(parent, e))?;
+        }
+    }
+
+    let file = File::create(path).map_err(|e| AnnoError::io_path(path, e))?;
+    let mut enc = GzEncoder::new(BufWriter::with_capacity(256 * 1024, file), Compression::default());
+    writeln!(enc, "{MSI_PON_TSV_HEADER}").map_err(|e| AnnoError::io_path(path, e))?;
+
+    for (_, idx) in order {
+        let e = &entries[idx];
+        writeln!(
+            enc,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}",
+            e.chrom.trim(),
+            e.start_1based,
+            e.end_1based,
+            e.motif_len,
+            e.ref_repeats,
+            e.n_normals,
+            canon_zero(e.p_ref_mean),
+            canon_zero(e.p_ref_sd),
+            canon_zero(e.p_del1_mean),
+            canon_zero(e.p_del1_sd),
+            canon_zero(e.p_del2_mean),
+            canon_zero(e.p_del2_sd),
+            canon_zero(e.p_del3p_mean),
+            canon_zero(e.p_del3p_sd),
+            canon_zero(e.p_del3p_p95),
+            canon_zero(e.germline_poly_rate),
+        )
+        .map_err(|e| AnnoError::io_path(path, e))?;
+    }
+
+    let mut bw = enc.finish().map_err(|e| AnnoError::io_path(path, e))?;
+    bw.flush().map_err(|e| AnnoError::io_path(path, e))?;
+    Ok(())
 }
 
 /// Trim a VCF variant `(pos_1based, ref_seq, alt_seq)` to minimal normalized representation
@@ -1077,6 +1641,8 @@ const _: () = assert!(std::mem::size_of::<LannChromRecord>() == 64);
 const _: () = assert!(std::mem::size_of::<SannChromRecord>() == 8);
 const _: () = assert!(std::mem::size_of::<GnomadSnpRecord>() == 16);
 const _: () = assert!(std::mem::size_of::<GnomadIndelRecord>() == 32);
+const _: () = assert!(std::mem::size_of::<MsiPonRecord>() == 36);
+const _: () = assert!(std::mem::align_of::<MsiPonRecord>() == 4);
 const _: () = assert!(std::mem::size_of::<RediSiteRecord>() == 12);
 const _: () = assert!(std::mem::size_of::<HotspotRecord>() == 48);
 const _: () = assert!(std::mem::size_of::<PonSiteRecord>() == 32);
@@ -1132,8 +1698,34 @@ pub struct AnnSummary {
     pub num_splice_flanks: usize,
     pub num_microbial_taxa: usize,
     pub num_microbial_kmers: usize,
+    pub num_msi_pon_loci: usize,
     pub microbial_k: usize,
     pub microbial_stride_shift: u8,
+}
+
+impl std::fmt::Display for AnnSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "Format: {} ({} bytes)", self.kind.as_str(), self.file_size_bytes)?;
+        writeln!(f, "Chroms: {}", self.num_chroms)?;
+        writeln!(f, "gnomAD SNPs: {}", self.num_gnomad_snps)?;
+        writeln!(f, "gnomAD Indels: {}", self.num_gnomad_indels)?;
+        writeln!(f, "REDIportal sites: {}", self.num_redi_sites)?;
+        writeln!(f, "Hotspots: {}", self.num_hotspots)?;
+        writeln!(f, "PoN sites: {}", self.num_pon_sites)?;
+        writeln!(f, "FP SNPs: {}", self.num_fp_snps)?;
+        writeln!(f, "Cell lines: {}", self.num_cell_lines)?;
+        writeln!(f, "Masked regions: {}", self.num_masked_regions)?;
+        writeln!(f, "Splice flanks: {}", self.num_splice_flanks)?;
+        writeln!(
+            f,
+            "Microbial: {} taxa / {} k-mers (k={}, stride_shift={})",
+            self.num_microbial_taxa,
+            self.num_microbial_kmers,
+            self.microbial_k,
+            self.microbial_stride_shift
+        )?;
+        write!(f, "MSI PoN loci: {}", self.num_msi_pon_loci)
+    }
 }
 
 enum AnnBacking {
@@ -1183,11 +1775,13 @@ pub struct MmapAnn {
     sec_splice_flanks: AnnSectionEntry,
     sec_microbial_taxa: AnnSectionEntry,
     sec_microbial_kmers: AnnSectionEntry,
+    sec_msi_pon: AnnSectionEntry,
     gt_stride_bytes: usize,
     microbial_k: usize,
     microbial_stride_shift: u8,
     chrom_names: Vec<String>,
     chrom_canonical: Vec<String>,
+    chrom_canon_to_id: FxHashMap<String, u32>,
 }
 
 impl MmapAnn {
@@ -1239,11 +1833,9 @@ impl MmapAnn {
                     )));
                 }
                 let sec_count = hdr.section_count as usize;
-                if sec_count != GannSectionTag::LEGACY_13_COUNT
-                    && sec_count != GannSectionTag::COUNT
-                {
+                if !(GannSectionTag::LEGACY_13_COUNT..=GannSectionTag::COUNT).contains(&sec_count) {
                     return Err(genomics_core::CoreError::InvalidContainer(format!(
-                        "unexpected .gann section_count {sec_count} (expected {} or {})",
+                        "unexpected .gann section_count {sec_count} (expected {}..={})",
                         GannSectionTag::LEGACY_13_COUNT,
                         GannSectionTag::COUNT
                     )));
@@ -1300,6 +1892,7 @@ impl MmapAnn {
         let sec_splice_flanks = get(GannSectionTag::SpliceFlanks);
         let sec_microbial_taxa = get(GannSectionTag::MicrobialTaxa);
         let sec_microbial_kmers = get(GannSectionTag::MicrobialKmers);
+        let sec_msi_pon = get(GannSectionTag::MsiPon);
 
         let n_cl = header.num_cell_lines as usize;
         let min_stride = (header.num_fp_snps as usize).div_ceil(4);
@@ -1335,6 +1928,7 @@ impl MmapAnn {
             sec_splice_flanks,
             sec_microbial_taxa,
             sec_microbial_kmers,
+            sec_msi_pon,
             gt_stride_bytes: gt_stride,
             microbial_k: if header.microbial_k == 0 {
                 25
@@ -1344,6 +1938,7 @@ impl MmapAnn {
             microbial_stride_shift: header.microbial_stride_shift,
             chrom_names: Vec::new(),
             chrom_canonical: Vec::new(),
+            chrom_canon_to_id: FxHashMap::default(),
         };
 
         check_section_layout::<GannChromRecord>(ann.sec_chroms, ".gann Chroms")?;
@@ -1361,6 +1956,7 @@ impl MmapAnn {
             ".gann MicrobialTaxa",
         )?;
         check_section_layout::<u64>(ann.sec_microbial_kmers, ".gann MicrobialKmers")?;
+        check_section_layout::<MsiPonRecord>(ann.sec_msi_pon, ".gann MsiPon")?;
 
         // Validate every GannChromRecord slice bound so O(1) chrom indexing cannot panic.
         let gnomad_len = ann.gnomad_snps().len();
@@ -1375,6 +1971,7 @@ impl MmapAnn {
         let recs: &[GannChromRecord] = ann.cast_section(ann.sec_chroms);
         let mut names = Vec::with_capacity(recs.len());
         let mut canons = Vec::with_capacity(recs.len());
+        let mut canon_to_id = FxHashMap::with_capacity_and_hasher(recs.len(), Default::default());
         for (i, r) in recs.iter().enumerate() {
             check_chrom_range(r.gnomad_offset, r.gnomad_count, gnomad_len, i, "gnomad")?;
             check_chrom_range(r.redi_offset, r.redi_count, redi_len, i, "redi")?;
@@ -1387,11 +1984,45 @@ impl MmapAnn {
                 .map_err(|e| AnnoError::InvalidAnn(format!(".gann chrom {i} name: {e}")))?;
             let nm = ann.get_str(r.name).to_owned();
             let cn = canonical_chrom_bare(&nm);
+            canon_to_id.entry(cn.clone()).or_insert(i as u32);
             names.push(nm);
             canons.push(cn);
         }
+        let n_chroms = recs.len() as u32;
+        let mut prev_msi_key: Option<(u32, u32, u32)> = None;
+        for (i, m) in ann.msi_pon_records().iter().enumerate() {
+            if m.chrom_id >= n_chroms {
+                return Err(AnnoError::InvalidAnn(format!(
+                    ".gann MsiPon[{i}] chrom_id {} >= num_chroms {n_chroms}",
+                    m.chrom_id
+                )));
+            }
+            if m.start_1based == 0 || m.end_1based < m.start_1based {
+                return Err(AnnoError::InvalidAnn(format!(
+                    ".gann MsiPon[{i}] invalid coordinates {}..={}",
+                    m.start_1based, m.end_1based
+                )));
+            }
+            if m.motif_len == 0 || m.ref_repeats == 0 {
+                return Err(AnnoError::InvalidAnn(format!(
+                    ".gann MsiPon[{i}] invalid motif_len={} / ref_repeats={} (both must be >= 1)",
+                    m.motif_len, m.ref_repeats
+                )));
+            }
+            let key = (m.chrom_id, m.start_1based, m.end_1based);
+            if let Some(prev) = prev_msi_key {
+                if prev >= key {
+                    return Err(AnnoError::InvalidAnn(format!(
+                        ".gann MsiPon[{i}] not strictly ascending: prev {:?} >= cur {:?}",
+                        prev, key
+                    )));
+                }
+            }
+            prev_msi_key = Some(key);
+        }
         ann.chrom_names = names;
         ann.chrom_canonical = canons;
+        ann.chrom_canon_to_id = canon_to_id;
         Ok(ann)
     }
 
@@ -1469,11 +2100,13 @@ impl MmapAnn {
             sec_splice_flanks: get(LannSectionTag::SpliceFlanks),
             sec_microbial_taxa: get(LannSectionTag::MicrobialTaxa),
             sec_microbial_kmers: get(LannSectionTag::MicrobialKmers),
+            sec_msi_pon: AnnSectionEntry::zeroed(),
             gt_stride_bytes: header.gt_stride_bytes as usize,
             microbial_k: if mk == 0 { 25 } else { mk },
             microbial_stride_shift: if mk == 0 { 3 } else { ms },
             chrom_names: Vec::new(),
             chrom_canonical: Vec::new(),
+            chrom_canon_to_id: FxHashMap::default(),
         };
 
         check_section_layout::<LannChromRecord>(ann.sec_chroms, ".lann Chroms")?;
@@ -1494,16 +2127,19 @@ impl MmapAnn {
         let recs: &[LannChromRecord] = ann.cast_section(ann.sec_chroms);
         let mut names = Vec::with_capacity(recs.len());
         let mut canons = Vec::with_capacity(recs.len());
+        let mut canon_to_id = FxHashMap::with_capacity_and_hasher(recs.len(), Default::default());
         for (i, r) in recs.iter().enumerate() {
             check_str_ref(r.name, pool_len)
                 .map_err(|e| AnnoError::InvalidAnn(format!(".lann chrom {i} name: {e}")))?;
             let nm = ann.get_str(r.name).to_owned();
             let cn = canonical_chrom_bare(&nm);
+            canon_to_id.entry(cn.clone()).or_insert(i as u32);
             names.push(nm);
             canons.push(cn);
         }
         ann.chrom_names = names;
         ann.chrom_canonical = canons;
+        ann.chrom_canon_to_id = canon_to_id;
         Ok(ann)
     }
 
@@ -1583,6 +2219,7 @@ impl MmapAnn {
             sec_splice_flanks: AnnSectionEntry::zeroed(),
             sec_microbial_taxa: get(SannSectionTag::MicrobialTaxa),
             sec_microbial_kmers: get(SannSectionTag::MicrobialKmers),
+            sec_msi_pon: AnnSectionEntry::zeroed(),
             gt_stride_bytes: stride,
             microbial_k: if header.microbial_k == 0 {
                 25
@@ -1592,6 +2229,7 @@ impl MmapAnn {
             microbial_stride_shift: header.microbial_stride_shift,
             chrom_names: Vec::new(),
             chrom_canonical: Vec::new(),
+            chrom_canon_to_id: FxHashMap::default(),
         };
 
         check_section_layout::<SannChromRecord>(ann.sec_chroms, ".sann Chroms")?;
@@ -1611,16 +2249,19 @@ impl MmapAnn {
         let recs: &[SannChromRecord] = ann.cast_section(ann.sec_chroms);
         let mut names = Vec::with_capacity(recs.len());
         let mut canons = Vec::with_capacity(recs.len());
+        let mut canon_to_id = FxHashMap::with_capacity_and_hasher(recs.len(), Default::default());
         for (i, r) in recs.iter().enumerate() {
             check_str_ref(r.name, pool_len)
                 .map_err(|e| AnnoError::InvalidAnn(format!(".sann chrom {i} name: {e}")))?;
             let nm = ann.get_str(r.name).to_owned();
             let cn = canonical_chrom_bare(&nm);
+            canon_to_id.entry(cn.clone()).or_insert(i as u32);
             names.push(nm);
             canons.push(cn);
         }
         ann.chrom_names = names;
         ann.chrom_canonical = canons;
+        ann.chrom_canon_to_id = canon_to_id;
         Ok(ann)
     }
 
@@ -1753,6 +2394,12 @@ impl MmapAnn {
         !self.gnomad_indels().is_empty()
     }
 
+    /// Format-reconciled check: whether per-locus normal MSI Panel-of-Normals (`tag = 15`) is present.
+    #[inline]
+    pub fn has_msi_pon(&self) -> bool {
+        !self.msi_pon_records().is_empty()
+    }
+
     /// Total mapped file size in bytes.
     #[inline]
     pub fn file_size_bytes(&self) -> usize {
@@ -1800,6 +2447,15 @@ impl MmapAnn {
     #[inline]
     pub fn chrom_canonical_names(&self) -> &[String] {
         &self.chrom_canonical
+    }
+
+    /// O(1) chromosome ID lookup by any UCSC or Ensembl chromosome name (`"chr1"` / `"1"`,
+    /// `"chrX"` / `"X"`, `"chrM"` / `"MT"`).
+    #[inline]
+    pub fn chrom_id_by_name(&self, chrom: &str) -> Option<u32> {
+        self.chrom_canon_to_id
+            .get(&canonical_chrom_bare(chrom))
+            .copied()
     }
 
     /// Canonical `.gann v1` per-chromosome directory slice (`&[]` when opened from `.lann`/`.sann`).
@@ -1977,6 +2633,54 @@ impl MmapAnn {
     #[inline]
     pub fn chrom_gnomad_indels(&self, chrom_id: u32) -> &[GnomadIndelRecord] {
         chrom_slice_binary(self.gnomad_indels(), chrom_id, |r| r.chrom_id)
+    }
+
+    /// All per-locus normal MSI Panel-of-Normals records (`.gann v1` section `15`, sorted by
+    /// `(chrom_id, start_1based, end_1based)`; `&[]` when absent or on legacy `.lann`/`.sann`).
+    #[inline]
+    pub fn msi_pon_records(&self) -> &[MsiPonRecord] {
+        self.cast_section(self.sec_msi_pon)
+    }
+
+    /// Number of stored MSI Panel-of-Normals loci (`0` when `SECTION_MSI_PON` is absent).
+    #[inline]
+    pub fn msi_pon_len(&self) -> usize {
+        self.msi_pon_records().len()
+    }
+
+    /// Per-chromosome MSI Panel-of-Normals slice (`O(log N)` binary search on sorted `chrom_id`).
+    #[inline]
+    pub fn chrom_msi_pon_records(&self, chrom_id: u32) -> &[MsiPonRecord] {
+        chrom_slice_binary(self.msi_pon_records(), chrom_id, |r| r.chrom_id)
+    }
+
+    /// O(log N) binary search for an MSI Panel-of-Normals locus by `(chrom_id, start_1based, end_1based)`.
+    #[inline]
+    pub fn lookup_msi_pon(
+        &self,
+        chrom_id: u32,
+        start_1based: u32,
+        end_1based: u32,
+    ) -> Option<&MsiPonRecord> {
+        let recs = self.msi_pon_records();
+        recs.binary_search_by_key(&(chrom_id, start_1based, end_1based), |r| {
+            (r.chrom_id, r.start_1based, r.end_1based)
+        })
+        .ok()
+        .map(|idx| &recs[idx])
+    }
+
+    /// Lookup an MSI Panel-of-Normals locus by chromosome name (handling `chr`-prefix and
+    /// `chrM`/`MT` normalization automatically) and 1-based inclusive `[start_1based, end_1based]`.
+    #[inline]
+    pub fn lookup_msi_pon_by_name(
+        &self,
+        chrom: &str,
+        start_1based: u32,
+        end_1based: u32,
+    ) -> Option<&MsiPonRecord> {
+        let chrom_id = self.chrom_id_by_name(chrom)?;
+        self.lookup_msi_pon(chrom_id, start_1based, end_1based)
     }
 
     #[inline]
@@ -2292,6 +2996,7 @@ impl MmapAnn {
             num_splice_flanks: self.splice_flanks().len(),
             num_microbial_taxa: self.microbial_taxa().len(),
             num_microbial_kmers: self.microbial_kmers().len(),
+            num_msi_pon_loci: self.msi_pon_len(),
             microbial_k: self.microbial_k,
             microbial_stride_shift: self.microbial_stride_shift,
         }
@@ -2399,6 +3104,9 @@ pub struct GannBuffers {
     pub microbial_stride_shift: u8,
     pub microbial_taxa: Vec<MicrobialTaxonRecord>,
     pub microbial_kmers: Vec<u64>,
+    /// Optional sorted per-locus normal MSI Panel-of-Normals records (emitted as `.gann v1`
+    /// section `15` when non-empty).
+    pub msi_pon: Vec<MsiPonRecord>,
 }
 
 /// Write a validated, 64-byte-aligned canonical `.gann v1` (`GENANN01`) file atomically via
@@ -2406,10 +3114,10 @@ pub struct GannBuffers {
 ///
 /// Emits unified bitflags (`FLAG_HAS_SECTION_CRC32`, `FLAG_HAS_CELL_LINES`,
 /// `GANN_FLAG_HAS_SPLICE_FLANKS`, `GANN_FLAG_HAS_MICROBIAL`, `GANN_FLAG_HAS_PON`,
-/// `GANN_FLAG_HAS_REDI_SITES`, `GANN_FLAG_HAS_GNOMAD_INDELS`), 128-byte [`GannHeader`] +
-/// section-table CRC32, and per-section CRC32 checksums across 13 sections (or 14 sections when
-/// `buf.gnomad_indels` is non-empty, preserving full compatibility with 13-section readers when
-/// no indels are stored).
+/// `GANN_FLAG_HAS_REDI_SITES`, `GANN_FLAG_HAS_GNOMAD_INDELS`, `GANN_FLAG_HAS_MSI_PON`),
+/// 128-byte [`GannHeader`] + section-table CRC32, and per-section CRC32 checksums across 13 base
+/// sections plus optional additive `GnomadIndels` (`tag = 14`) and `MsiPon` (`tag = 15`) when
+/// non-empty, preserving full compatibility with 13-section readers when omitted.
 pub fn write_gann(path: &Path, buf: &GannBuffers) -> Result<u64> {
     let mut sections: Vec<SectionPayload<'_>> = Vec::with_capacity(GannSectionTag::COUNT);
     sections.extend_from_slice(&[
@@ -2486,6 +3194,38 @@ pub fn write_gann(path: &Path, buf: &GannBuffers) -> Result<u64> {
             elem_count: buf.gnomad_indels.len() as u64,
         });
     }
+    if !buf.msi_pon.is_empty() {
+        let mut prev_key: Option<(u32, u32, u32)> = None;
+        for (i, m) in buf.msi_pon.iter().enumerate() {
+            if m.start_1based == 0 || m.end_1based < m.start_1based {
+                return Err(AnnoError::InvalidAnn(format!(
+                    "write_gann MsiPon[{i}] invalid coordinates {}..={}",
+                    m.start_1based, m.end_1based
+                )));
+            }
+            if m.motif_len == 0 || m.ref_repeats == 0 {
+                return Err(AnnoError::InvalidAnn(format!(
+                    "write_gann MsiPon[{i}] invalid motif_len={} / ref_repeats={} (both must be >= 1)",
+                    m.motif_len, m.ref_repeats
+                )));
+            }
+            let key = (m.chrom_id, m.start_1based, m.end_1based);
+            if let Some(prev) = prev_key {
+                if prev >= key {
+                    return Err(AnnoError::InvalidAnn(format!(
+                        "write_gann MsiPon[{i}] must be strictly ascending without duplicates: prev {:?} >= cur {:?}",
+                        prev, key
+                    )));
+                }
+            }
+            prev_key = Some(key);
+        }
+        sections.push(SectionPayload {
+            tag: GannSectionTag::MsiPon as u32,
+            bytes: bytemuck::cast_slice(&buf.msi_pon),
+            elem_count: buf.msi_pon.len() as u64,
+        });
+    }
 
     let mut flags = buf.flags | FLAG_HAS_SECTION_CRC32;
     if !buf.cell_lines.is_empty() {
@@ -2505,6 +3245,9 @@ pub fn write_gann(path: &Path, buf: &GannBuffers) -> Result<u64> {
     }
     if !buf.gnomad_indels.is_empty() {
         flags |= GANN_FLAG_HAS_GNOMAD_INDELS;
+    }
+    if !buf.msi_pon.is_empty() {
+        flags |= GANN_FLAG_HAS_MSI_PON;
     }
 
     let gt_stride_bytes = if buf.gt_stride_bytes > 0 {
@@ -3430,6 +4173,7 @@ mod tests {
                 indexed_kmers: 1,
             }],
             microbial_kmers: vec![pack_microbial_entry(0xCAFEBABE, 0)],
+            msi_pon: Vec::new(),
         };
 
         let nbytes = write_gann(&path, &buf).unwrap();
@@ -3778,5 +4522,533 @@ mod tests {
             ""
         );
         assert_eq!(ann.cell_line_genotype(0, usize::MAX), CellLineGenotype::Missing);
+    }
+
+    #[test]
+    fn gann_v1_section15_msi_pon_roundtrip_crc_compat_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut pool = StringPoolBuilder::new();
+        let c0 = pool.push("chr1");
+        let c0_b = pool.push("1");
+        let c1 = pool.push("chrX");
+        let c1_b = pool.push("X");
+        let c2 = pool.push("chrM");
+        let c2_b = pool.push("MT");
+        let r_at = pool.push("AT");
+        let a_a = pool.push("A");
+        let pool_bytes = pool.into_bytes();
+
+        let chroms = vec![
+            GannChromRecord {
+                name: c0,
+                canonical_name: c0_b,
+                ..GannChromRecord::zeroed()
+            },
+            GannChromRecord {
+                name: c1,
+                canonical_name: c1_b,
+                ..GannChromRecord::zeroed()
+            },
+            GannChromRecord {
+                name: c2,
+                canonical_name: c2_b,
+                ..GannChromRecord::zeroed()
+            },
+        ];
+
+        // 1. Backward compatibility: 13-section .gann without MsiPon
+        let path13 = dir.path().join("no_msi.gann");
+        let buf13 = GannBuffers {
+            string_pool: pool_bytes.clone(),
+            chroms: chroms.clone(),
+            ..Default::default()
+        };
+        write_gann(&path13, &buf13).unwrap();
+        let ann13 = MmapAnn::open(&path13).unwrap();
+        ann13.verify_section_crcs().unwrap();
+        assert_eq!(ann13.gann_header().unwrap().section_count, 13);
+        assert_eq!(ann13.raw_flags() & FLAG_HAS_MSI_PON, 0);
+        assert!(!ann13.has_msi_pon());
+        assert_eq!(ann13.msi_pon_len(), 0);
+        assert!(ann13.msi_pon_records().is_empty());
+        assert!(ann13.lookup_msi_pon(0, 1000, 1012).is_none());
+        assert!(ann13.lookup_msi_pon_by_name("1", 1000, 1012).is_none());
+        assert_eq!(ann13.summary().num_msi_pon_loci, 0);
+        assert!(ann13.summary().to_string().contains("MSI PoN loci: 0"));
+
+        // 2. 14-section .gann WITH MsiPon ONLY (no GnomadIndels)
+        let e0 = MsiPonEntry {
+            chrom: "chr1".to_owned(),
+            start_1based: 10_000,
+            end_1based: 10_014,
+            motif_len: 1,
+            ref_repeats: 15,
+            n_normals: 120,
+            p_ref_mean: 0.873421,
+            p_ref_sd: 0.021500,
+            p_del1_mean: 0.091234,
+            p_del1_sd: 0.014200,
+            p_del2_mean: 0.024100,
+            p_del2_sd: 0.006100,
+            p_del3p_mean: 0.003150,
+            p_del3p_sd: 0.001800,
+            p_del3p_p95: 0.009500,
+            germline_poly_rate: 0.008333,
+        };
+        let e1 = MsiPonEntry {
+            chrom: "X".to_owned(),
+            start_1based: 50_000,
+            end_1based: 50_019,
+            motif_len: 2,
+            ref_repeats: 10,
+            n_normals: 85,
+            p_ref_mean: 0.912500,
+            p_ref_sd: 0.018000,
+            p_del1_mean: 0.052000,
+            p_del1_sd: 0.009000,
+            p_del2_mean: 0.019000,
+            p_del2_sd: 0.005000,
+            p_del3p_mean: 0.001200,
+            p_del3p_sd: 0.000900,
+            p_del3p_p95: 0.004000,
+            germline_poly_rate: 0.011765,
+        };
+        let e2 = MsiPonEntry {
+            chrom: "MT".to_owned(),
+            start_1based: 303,
+            end_1based: 315,
+            motif_len: 1,
+            ref_repeats: 13,
+            n_normals: 200,
+            p_ref_mean: 0.780000,
+            p_ref_sd: 0.045000,
+            p_del1_mean: 0.140000,
+            p_del1_sd: 0.025000,
+            p_del2_mean: 0.040000,
+            p_del2_sd: 0.012000,
+            p_del3p_mean: 0.010000,
+            p_del3p_sd: 0.004000,
+            p_del3p_p95: 0.022000,
+            germline_poly_rate: 0.125000,
+        };
+        let recs = vec![e0.to_record(0), e1.to_record(1), e2.to_record(2)];
+
+        let path14_msi = dir.path().join("only_msi.gann");
+        let buf14_msi = GannBuffers {
+            string_pool: pool_bytes.clone(),
+            chroms: chroms.clone(),
+            msi_pon: recs.clone(),
+            ..Default::default()
+        };
+        write_gann(&path14_msi, &buf14_msi).unwrap();
+        let ann14 = MmapAnn::open(&path14_msi).unwrap();
+        ann14.verify_section_crcs().unwrap();
+        assert_eq!(ann14.gann_header().unwrap().section_count, 14);
+        assert_ne!(ann14.raw_flags() & GANN_FLAG_HAS_MSI_PON, 0);
+        assert_eq!(ann14.raw_flags() & GANN_FLAG_HAS_GNOMAD_INDELS, 0);
+        assert!(ann14.has_msi_pon());
+        assert!(!ann14.has_gnomad_indels());
+        assert_eq!(ann14.msi_pon_len(), 3);
+        assert_eq!(ann14.summary().num_msi_pon_loci, 3);
+        assert!(ann14.summary().to_string().contains("MSI PoN loci: 3"));
+
+        // Exact Q16 precision (< 2e-5) + chr-prefix & MT/chrM normalization
+        let hit0 = ann14.lookup_msi_pon_by_name("1", 10_000, 10_014).unwrap();
+        assert_eq!(hit0.n_normals, 120);
+        assert_eq!(hit0.motif_len, 1);
+        assert_eq!(hit0.ref_repeats, 15);
+        assert!((hit0.p_ref_mean() - e0.p_ref_mean).abs() < 2e-5);
+        assert!((hit0.p_ref_sd() - e0.p_ref_sd).abs() < 2e-5);
+        assert!((hit0.p_del1_mean() - e0.p_del1_mean).abs() < 2e-5);
+        assert!((hit0.p_del1_sd() - e0.p_del1_sd).abs() < 2e-5);
+        assert!((hit0.p_del2_mean() - e0.p_del2_mean).abs() < 2e-5);
+        assert!((hit0.p_del2_sd() - e0.p_del2_sd).abs() < 2e-5);
+        assert!((hit0.p_del3p_mean() - e0.p_del3p_mean).abs() < 2e-5);
+        assert!((hit0.p_del3p_sd() - e0.p_del3p_sd).abs() < 2e-5);
+        assert!((hit0.p_del3p_p95() - e0.p_del3p_p95).abs() < 2e-5);
+        assert!((hit0.germline_poly_rate() - e0.germline_poly_rate).abs() < 2e-5);
+
+        assert!(ann14.lookup_msi_pon_by_name("chrX", 50_000, 50_019).is_some());
+        assert!(ann14.lookup_msi_pon_by_name("X", 50_000, 50_019).is_some());
+        assert!(ann14.lookup_msi_pon_by_name("chrM", 303, 315).is_some());
+        assert!(ann14.lookup_msi_pon_by_name("MT", 303, 315).is_some());
+        assert!(ann14.lookup_msi_pon_by_name("chr1", 10_000, 10_015).is_none());
+        assert!(ann14.lookup_msi_pon_by_name("chr22", 10_000, 10_014).is_none());
+
+        // 3. 15-section .gann WITH BOTH GnomadIndels AND MsiPon
+        let path15 = dir.path().join("both_14_15.gann");
+        let buf15 = GannBuffers {
+            string_pool: pool_bytes,
+            chroms,
+            gnomad_indels: vec![GnomadIndelRecord {
+                chrom_id: 0,
+                pos: 2000,
+                ref_seq: r_at,
+                alt_seq: a_a,
+                af_popmax: 0.05,
+                flags: 0,
+            }],
+            msi_pon: recs,
+            ..Default::default()
+        };
+        write_gann(&path15, &buf15).unwrap();
+        let ann15 = MmapAnn::open(&path15).unwrap();
+        ann15.verify_section_crcs().unwrap();
+        assert_eq!(ann15.gann_header().unwrap().section_count, 15);
+        assert!(ann15.has_gnomad_indels());
+        assert!(ann15.has_msi_pon());
+        assert_eq!(ann15.msi_pon_len(), 3);
+
+        // 4. CRC32 catches single-bit corruption inside SECTION_MSI_PON
+        let mut raw = std::fs::read(&path15).unwrap();
+        let msi_entry = ann15
+            .sections_all
+            .iter()
+            .find(|e| e.tag == GannSectionTag::MsiPon as u32)
+            .copied()
+            .unwrap();
+        raw[msi_entry.byte_offset as usize + 16] ^= 0x01;
+        let bad_crc_path = dir.path().join("bad_msi_crc.gann");
+        std::fs::write(&bad_crc_path, &raw).unwrap();
+        let ann_bad = MmapAnn::open(&bad_crc_path).unwrap();
+        assert!(ann_bad.verify_section_crcs().is_err());
+
+        // 5. OOB chrom_id in MsiPonRecord is rejected cleanly on open
+        let mut bad_cid_buf = buf15.clone();
+        bad_cid_buf.msi_pon = vec![e0.to_record(99)];
+        let bad_cid_path = dir.path().join("bad_msi_cid.gann");
+        write_gann(&bad_cid_path, &bad_cid_buf).unwrap();
+        assert!(MmapAnn::open(&bad_cid_path).is_err());
+
+        // 6. Malformed / NaN / out-of-range / truncated TSV error handling (zero panics)
+        let bad_nan = dir.path().join("bad_nan.tsv");
+        std::fs::write(
+            &bad_nan,
+            format!("{MSI_PON_TSV_HEADER}\nchr1\t100\t110\t1\t11\t50\tNaN\t0.01\t0.05\t0.01\t0.01\t0.01\t0.001\t0.001\t0.002\t0.0\n"),
+        )
+        .unwrap();
+        assert!(read_msi_pon_tsv(&bad_nan).is_err());
+
+        let bad_range = dir.path().join("bad_range.tsv");
+        std::fs::write(
+            &bad_range,
+            format!("{MSI_PON_TSV_HEADER}\nchr1\t100\t110\t1\t11\t50\t1.20\t0.01\t0.05\t0.01\t0.01\t0.01\t0.001\t0.001\t0.002\t0.0\n"),
+        )
+        .unwrap();
+        assert!(read_msi_pon_tsv(&bad_range).is_err());
+
+        let bad_trunc = dir.path().join("bad_trunc.tsv");
+        std::fs::write(&bad_trunc, format!("{MSI_PON_TSV_HEADER}\nchr1\t100\t110\t1\t11\n"))
+            .unwrap();
+        assert!(read_msi_pon_tsv(&bad_trunc).is_err());
+
+        let bad_coords = dir.path().join("bad_coords.tsv");
+        std::fs::write(
+            &bad_coords,
+            format!("{MSI_PON_TSV_HEADER}\nchr1\t200\t100\t1\t11\t50\t0.9\t0.01\t0.05\t0.01\t0.01\t0.01\t0.001\t0.001\t0.002\t0.0\n"),
+        )
+        .unwrap();
+        assert!(read_msi_pon_tsv(&bad_coords).is_err());
+
+        // write_msi_pon_tsv_gz rejects NaN cleanly without panicking
+        let mut nan_entry = e0.clone();
+        nan_entry.p_del3p_p95 = f64::NAN;
+        assert!(write_msi_pon_tsv_gz(&dir.path().join("should_fail.tsv.gz"), &[nan_entry]).is_err());
+    }
+
+    #[test]
+    fn msi_pon_tsv_gz_roundtrip_determinism_and_3000_loci_under_100kb() {
+        let dir = tempfile::tempdir().unwrap();
+        let chroms = [
+            "chr1", "chr2", "chr3", "chr4", "chr5", "chr6", "chr7", "chr8", "chr9", "chr10",
+            "chr11", "chr12", "chr13", "chr14", "chr15", "chr16", "chr17", "chr18", "chr19",
+            "chr20", "chr21", "chr22", "chrX",
+        ];
+        let mut entries = Vec::with_capacity(3_000);
+        for i in 0..3_000usize {
+            let chrom = chroms[i % chroms.len()].to_owned();
+            let start = 1_000_000u32 + (i as u32) * 10_000;
+            let repeats = 10u8 + (i % 12) as u8;
+            let motif_len = if i % 10 == 0 { 2 } else { 1 };
+            let end = start + (repeats as u32) * (motif_len as u32) - 1;
+            let frac = (i % 50) as f64 * 0.001;
+            entries.push(MsiPonEntry {
+                chrom,
+                start_1based: start,
+                end_1based: end,
+                motif_len,
+                ref_repeats: repeats,
+                n_normals: 100 + (i % 60) as u16,
+                p_ref_mean: (0.92 - frac).clamp(0.5, 0.99),
+                p_ref_sd: 0.015 + frac * 0.2,
+                p_del1_mean: 0.05 + frac * 0.5,
+                p_del1_sd: 0.010 + frac * 0.1,
+                p_del2_mean: 0.012 + frac * 0.2,
+                p_del2_sd: 0.004 + frac * 0.05,
+                p_del3p_mean: 0.002 + frac * 0.05,
+                p_del3p_sd: 0.001 + frac * 0.02,
+                p_del3p_p95: 0.006 + frac * 0.1,
+                germline_poly_rate: if i % 25 == 0 { 0.02 } else { 0.0 },
+            });
+        }
+
+        let gz_a = dir.path().join("pon_a.msipon.tsv.gz");
+        let gz_b = dir.path().join("pon_b.msipon.tsv.gz");
+        write_msi_pon_tsv_gz(&gz_a, &entries).unwrap();
+
+        let mut reversed = entries.clone();
+        reversed.reverse();
+        write_msi_pon_tsv_gz(&gz_b, &reversed).unwrap();
+
+        // Deterministic output independent of input order, and < 100 KB gzipped for 3,000 loci
+        let bytes_a = std::fs::read(&gz_a).unwrap();
+        let bytes_b = std::fs::read(&gz_b).unwrap();
+        assert_eq!(bytes_a, bytes_b, "MSI PoN .tsv.gz must be order-independent");
+        assert!(
+            bytes_a.len() < 100 * 1024,
+            "expected 3,000 MSI PoN loci < 100 KB gzipped, got {} bytes",
+            bytes_a.len()
+        );
+
+        let parsed = read_msi_pon_tsv(&gz_a).unwrap();
+        assert_eq!(parsed.len(), 3_000);
+        // Verify sorted canonical order
+        for w in parsed.windows(2) {
+            let ka = (
+                canonical_chrom_bare(&w[0].chrom),
+                w[0].start_1based,
+                w[0].end_1based,
+            );
+            let kb = (
+                canonical_chrom_bare(&w[1].chrom),
+                w[1].start_1based,
+                w[1].end_1based,
+            );
+            assert!(ka <= kb);
+        }
+
+        // Plain TSV with UTF-8 BOM and comment lines also parses cleanly
+        let plain = dir.path().join("bom_plain.msipon.tsv");
+        let e = &parsed[0];
+        std::fs::write(
+            &plain,
+            format!(
+                "\u{feff}# MSI Panel-of-Normals\n{MSI_PON_TSV_HEADER}\n{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\n",
+                e.chrom, e.start_1based, e.end_1based, e.motif_len, e.ref_repeats, e.n_normals,
+                e.p_ref_mean, e.p_ref_sd, e.p_del1_mean, e.p_del1_sd,
+                e.p_del2_mean, e.p_del2_sd, e.p_del3p_mean, e.p_del3p_sd,
+                e.p_del3p_p95, e.germline_poly_rate,
+            ),
+        )
+        .unwrap();
+        let parsed_plain = read_msi_pon_tsv(&plain).unwrap();
+        assert_eq!(parsed_plain.len(), 1);
+        assert_eq!(parsed_plain[0].start_1based, e.start_1based);
+    }
+
+    #[test]
+    fn test_msi_pon_phase2_audit_fixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pool = StringPoolBuilder::new();
+        let c0 = pool.push("chr1");
+        let c0_b = pool.push("1");
+        let c1 = pool.push("chr2");
+        let c1_b = pool.push("2");
+        let pool_bytes = pool.into_bytes();
+        let chroms = vec![
+            GannChromRecord {
+                name: c0,
+                canonical_name: c0_b,
+                ..GannChromRecord::zeroed()
+            },
+            GannChromRecord {
+                name: c1,
+                canonical_name: c1_b,
+                ..GannChromRecord::zeroed()
+            },
+        ];
+
+        let base_entry = MsiPonEntry {
+            chrom: "chr1".to_owned(),
+            start_1based: 1000,
+            end_1based: 1012,
+            motif_len: 1,
+            ref_repeats: 13,
+            n_normals: 100,
+            p_ref_mean: 0.85,
+            p_ref_sd: 0.02,
+            p_del1_mean: 0.10,
+            p_del1_sd: 0.01,
+            p_del2_mean: 0.03,
+            p_del2_sd: 0.005,
+            p_del3p_mean: 0.01,
+            p_del3p_sd: 0.002,
+            p_del3p_p95: 0.02,
+            germline_poly_rate: 0.01,
+        };
+        let r0 = base_entry.to_record(0);
+        let mut r1 = base_entry.to_record(0);
+        r1.start_1based = 2000;
+        r1.end_1based = 2012;
+
+        // P2-P1-1: write_gann rejects unsorted, duplicate, zero motif_len, zero ref_repeats
+        let mk_buf = |msi_pon: Vec<MsiPonRecord>| GannBuffers {
+            string_pool: pool_bytes.clone(),
+            chroms: chroms.clone(),
+            msi_pon,
+            ..Default::default()
+        };
+        assert!(write_gann(&dir.path().join("unsorted.gann"), &mk_buf(vec![r1, r0])).is_err());
+        assert!(write_gann(&dir.path().join("dup.gann"), &mk_buf(vec![r0, r0])).is_err());
+        let mut bad_motif = r0;
+        bad_motif.motif_len = 0;
+        assert!(write_gann(&dir.path().join("zero_motif.gann"), &mk_buf(vec![bad_motif])).is_err());
+        let mut bad_rep = r0;
+        bad_rep.ref_repeats = 0;
+        assert!(write_gann(&dir.path().join("zero_rep.gann"), &mk_buf(vec![bad_rep])).is_err());
+
+        // P2-P1-1 + P2-P2-3: open_gann rejects unsorted / duplicate / zero-motif binary sections
+        // even with valid header+section CRCs, and has_msi_pon() matches !msi_pon_records().is_empty().
+        let valid_path = dir.path().join("valid_two.gann");
+        write_gann(&valid_path, &mk_buf(vec![r0, r1])).unwrap();
+        let valid_bytes = std::fs::read(&valid_path).unwrap();
+        let valid_ann = MmapAnn::open(&valid_path).unwrap();
+        let msi_sec = valid_ann
+            .sections_all
+            .iter()
+            .find(|e| e.tag == GannSectionTag::MsiPon as u32)
+            .copied()
+            .unwrap();
+        let msi_off = msi_sec.byte_offset as usize;
+        let hdr_len = std::mem::size_of::<GannHeader>();
+        let sec_count = valid_ann.gann_header().unwrap().section_count as usize;
+        let tbl_end = hdr_len + sec_count * std::mem::size_of::<SectionEntry>();
+
+        let patch_and_open = |name: &str, recs_override: &[MsiPonRecord], clear_flag: bool| {
+            let mut raw = valid_bytes.clone();
+            let rec_bytes = bytemuck::cast_slice(recs_override);
+            raw[msi_off..msi_off + rec_bytes.len()].copy_from_slice(rec_bytes);
+            let mut hdr: GannHeader = *bytemuck::from_bytes(&raw[..hdr_len]);
+            if clear_flag {
+                hdr.flags &= !GANN_FLAG_HAS_MSI_PON;
+            }
+            let mut table: Vec<SectionEntry> =
+                bytemuck::cast_slice(&raw[hdr_len..tbl_end]).to_vec();
+            for e in &mut table {
+                if e.tag == GannSectionTag::MsiPon as u32 {
+                    e.crc32 = crc32fast::hash(rec_bytes);
+                }
+            }
+            hdr.header_crc32 = compute_gann_header_crc32(&hdr, &table);
+            raw[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
+            raw[hdr_len..tbl_end].copy_from_slice(bytemuck::cast_slice(&table));
+            let p = dir.path().join(name);
+            std::fs::write(&p, &raw).unwrap();
+            MmapAnn::open(&p)
+        };
+
+        assert!(patch_and_open("tamper_unsorted.gann", &[r1, r0], false).is_err());
+        assert!(patch_and_open("tamper_dup.gann", &[r0, r0], false).is_err());
+        assert!(patch_and_open("tamper_motif0.gann", &[bad_motif, r1], false).is_err());
+        assert!(patch_and_open("tamper_rep0.gann", &[bad_rep, r1], false).is_err());
+
+        // P2-P2-3: even if GANN_FLAG_HAS_MSI_PON flag bit is cleared, has_msi_pon() matches msi_pon_len() > 0
+        let ann_cleared_flag = patch_and_open("cleared_flag.gann", &[r0, r1], true).unwrap();
+        assert_eq!(ann_cleared_flag.raw_flags() & GANN_FLAG_HAS_MSI_PON, 0);
+        assert_eq!(ann_cleared_flag.msi_pon_len(), 2);
+        assert!(ann_cleared_flag.has_msi_pon());
+
+        // P2-P1-2: write_msi_pon_tsv_gz is order-independent when n_normals tie
+        let mut tie_a = base_entry.clone();
+        tie_a.p_ref_mean = 0.80;
+        let mut tie_b = base_entry.clone();
+        tie_b.p_ref_mean = 0.84;
+        let tie_ab = dir.path().join("tie_ab.tsv.gz");
+        let tie_ba = dir.path().join("tie_ba.tsv.gz");
+        write_msi_pon_tsv_gz(&tie_ab, &[tie_a.clone(), tie_b.clone()]).unwrap();
+        write_msi_pon_tsv_gz(&tie_ba, &[tie_b, tie_a]).unwrap();
+        assert_eq!(std::fs::read(&tie_ab).unwrap(), std::fs::read(&tie_ba).unwrap());
+
+        // P2-P1-3: simplex-sum & Popoviciu SD bounds + Q16 (0.25, 0.25, 0.25, 0.25) round-trip
+        let mut bad_sum = base_entry.clone();
+        bad_sum.p_ref_mean = 0.60;
+        bad_sum.p_del1_mean = 0.30;
+        bad_sum.p_del2_mean = 0.10;
+        bad_sum.p_del3p_mean = 0.05; // sum = 1.05 > 1.001
+        assert!(write_msi_pon_tsv_gz(&dir.path().join("bad_sum.tsv.gz"), &[bad_sum]).is_err());
+
+        let bad_sum_tsv = dir.path().join("bad_sum.tsv");
+        std::fs::write(
+            &bad_sum_tsv,
+            format!("{MSI_PON_TSV_HEADER}\nchr1\t100\t110\t1\t11\t50\t0.60\t0.01\t0.30\t0.01\t0.10\t0.01\t0.05\t0.01\t0.05\t0.0\n"),
+        )
+        .unwrap();
+        assert!(read_msi_pon_tsv(&bad_sum_tsv).is_err());
+
+        let mut bad_sd = base_entry.clone();
+        bad_sd.p_ref_sd = 0.55; // > 0.501 Popoviciu bound
+        assert!(write_msi_pon_tsv_gz(&dir.path().join("bad_sd.tsv.gz"), &[bad_sd]).is_err());
+
+        let bad_sd_tsv = dir.path().join("bad_sd.tsv");
+        std::fs::write(
+            &bad_sd_tsv,
+            format!("{MSI_PON_TSV_HEADER}\nchr1\t100\t110\t1\t11\t50\t0.50\t0.55\t0.10\t0.01\t0.05\t0.01\t0.01\t0.01\t0.02\t0.0\n"),
+        )
+        .unwrap();
+        assert!(read_msi_pon_tsv(&bad_sd_tsv).is_err());
+
+        // Q16 round-trip at (0.25, 0.25, 0.25, 0.25): sum after Q16 decode is 4*(16384/65535) = 1.00001526
+        let q16_quad = MsiPonEntry {
+            p_ref_mean: 0.25,
+            p_ref_sd: 0.5,
+            p_del1_mean: 0.25,
+            p_del1_sd: 0.5,
+            p_del2_mean: 0.25,
+            p_del2_sd: 0.5,
+            p_del3p_mean: 0.25,
+            p_del3p_sd: 0.5,
+            p_del3p_p95: 0.25,
+            germline_poly_rate: 0.0,
+            ..base_entry.clone()
+        };
+        let q16_decoded = MsiPonEntry::from_record("chr1", &q16_quad.to_record(0));
+        let q16_path = dir.path().join("q16_quad.tsv.gz");
+        write_msi_pon_tsv_gz(&q16_path, &[q16_decoded]).unwrap();
+        let q16_back = read_msi_pon_tsv(&q16_path).unwrap();
+        assert_eq!(q16_back.len(), 1);
+        assert!((q16_back[0].p_ref_mean - 0.25).abs() < 2e-5);
+
+        // P2-P2-1: -0.0 canonicalized to +0.0 on both parse and write (never emits "-0.000000")
+        let mut neg_zero = base_entry.clone();
+        neg_zero.germline_poly_rate = -0.0;
+        neg_zero.p_del3p_mean = -0.0;
+        let nz_gz = dir.path().join("neg_zero.tsv.gz");
+        write_msi_pon_tsv_gz(&nz_gz, &[neg_zero]).unwrap();
+        let mut gz_text = String::new();
+        MultiGzDecoder::new(File::open(&nz_gz).unwrap())
+            .read_to_string(&mut gz_text)
+            .unwrap();
+        assert!(!gz_text.contains("-0.000000"), "unexpected -0.000000 in output: {gz_text}");
+        let nz_tsv = dir.path().join("neg_zero_in.tsv");
+        std::fs::write(
+            &nz_tsv,
+            format!("{MSI_PON_TSV_HEADER}\nchr1\t100\t110\t1\t11\t50\t0.90\t-0.0\t0.05\t-0.0\t0.02\t-0.0\t-0.0\t-0.0\t-0.0\t-0.0\n"),
+        )
+        .unwrap();
+        let nz_parsed = read_msi_pon_tsv(&nz_tsv).unwrap();
+        assert!(!nz_parsed[0].p_ref_sd.is_sign_negative());
+        assert!(!nz_parsed[0].germline_poly_rate.is_sign_negative());
+
+        // P2-P2-2: reject '#' prefix and control chars (\t, \n, \r) in chrom
+        for bad_chrom in ["#chr1", " #chr1", "chr1\tbad", "chr1\nbad", "chr1\rbad"] {
+            let mut bad_e = base_entry.clone();
+            bad_e.chrom = bad_chrom.to_owned();
+            assert!(
+                write_msi_pon_tsv_gz(&dir.path().join("bad_chrom.tsv.gz"), &[bad_e]).is_err(),
+                "expected chrom {:?} to be rejected",
+                bad_chrom
+            );
+        }
     }
 }

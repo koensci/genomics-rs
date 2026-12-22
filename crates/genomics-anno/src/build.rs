@@ -21,13 +21,13 @@
 //! [`BuildGannHooks`] without coupling `genomics-anno` to any tool-specific index crate.
 
 use crate::ann::{
-    normalize_vcf_allele, pack_microbial_entry, write_gann, CellLineGenotype, CellLineRecord,
-    FpSnpRecord, GannBuffers, GannChromRecord, GnomadIndelRecord, GnomadSnpRecord, HotspotRecord,
-    MaskedRegionKind, MaskedRegionRecord, MicrobialCategory, MicrobialTaxonRecord, PonSiteRecord,
-    RediSiteRecord, SpliceFlankRecord, CELLLINE_FLAG_MSI_HIGH, CELLLINE_SEX_UNKNOWN,
-    CELLLINE_SEX_XX, CELLLINE_SEX_XY, FP_FLAG_3P_ENRICHED, FP_FLAG_CHRX, GNOMAD_FLAG_COMMON_BAF,
-    GNOMAD_FLAG_POP_BALANCED, HOTSPOT_FLAG_CANCER_HOTSPOT, HOTSPOT_FLAG_CIVIC,
-    HOTSPOT_FLAG_CLINVAR_PATH, HOTSPOT_FLAG_CUSTOM, HOTSPOT_FLAG_INDEL,
+    normalize_vcf_allele, pack_microbial_entry, read_msi_pon_tsv, write_gann, CellLineGenotype,
+    CellLineRecord, FpSnpRecord, GannBuffers, GannChromRecord, GnomadIndelRecord, GnomadSnpRecord,
+    HotspotRecord, MaskedRegionKind, MaskedRegionRecord, MicrobialCategory, MicrobialTaxonRecord,
+    MsiPonRecord, PonSiteRecord, RediSiteRecord, SpliceFlankRecord, CELLLINE_FLAG_MSI_HIGH,
+    CELLLINE_SEX_UNKNOWN, CELLLINE_SEX_XX, CELLLINE_SEX_XY, FP_FLAG_3P_ENRICHED, FP_FLAG_CHRX,
+    GNOMAD_FLAG_COMMON_BAF, GNOMAD_FLAG_POP_BALANCED, HOTSPOT_FLAG_CANCER_HOTSPOT,
+    HOTSPOT_FLAG_CIVIC, HOTSPOT_FLAG_CLINVAR_PATH, HOTSPOT_FLAG_CUSTOM, HOTSPOT_FLAG_INDEL,
     HOTSPOT_FLAG_TSG_NMD_RESCUE, TAXON_SHARED_CROSS_SPECIES, TAXON_SHARED_MYCOPLASMA,
 };
 use crate::error::{AnnoError, Result};
@@ -97,6 +97,9 @@ pub struct BuildGannConfig {
     pub hotspots_path: Option<PathBuf>,
     /// Optional Panel-of-Normals recurrent artifact VCF or TSV (`chrom pos ref alt [count]`).
     pub pon_path: Option<PathBuf>,
+    /// Optional per-locus normal MSI Panel-of-Normals TSV or `.tsv.gz` (`SECTION_MSI_PON`,
+    /// canonical 16-column schema matching [`crate::ann::MSI_PON_TSV_HEADER`]).
+    pub msi_pon_path: Option<PathBuf>,
     /// Optional explicit fingerprinting SNP panel TSV (`chrom pos ref alt [maf] [3p_enriched]`).
     ///
     /// When omitted and `cell_lines_gt_path` is supplied, SNP loci and empirical MAFs are
@@ -145,6 +148,7 @@ impl Default for BuildGannConfig {
             clinvar_path: None,
             hotspots_path: None,
             pon_path: None,
+            msi_pon_path: None,
             fp_snps_path: None,
             cell_lines_meta_path: None,
             cellosaurus_synonyms_path: None,
@@ -203,6 +207,7 @@ pub struct BuildGannStats {
     pub num_microbial_taxa: usize,
     pub num_microbial_kmers: usize,
     pub num_microbial_kmers_subtracted_human: usize,
+    pub num_msi_pon_loci: usize,
     pub file_size_bytes: u64,
 }
 
@@ -366,6 +371,7 @@ pub fn build_gann_from_files_with_hooks(
     let mut redi_sites: Vec<RediSiteRecord> = Vec::new();
     let mut raw_hotspots: Vec<RawHotspot> = Vec::new();
     let mut raw_pon: Vec<RawPonSite> = Vec::new();
+    let mut msi_pon: Vec<MsiPonRecord> = Vec::new();
     let mut fp_snps: Vec<FpSnpRecord> = Vec::new();
     let mut raw_masks: Vec<RawMaskedRegion> = Vec::new();
     let mut splice_flanks: Vec<SpliceFlankRecord> = Vec::new();
@@ -391,6 +397,12 @@ pub fn build_gann_from_files_with_hooks(
     }
     if let Some(ref p) = cfg.pon_path {
         ingest_pon(p, &mut chroms, &mut raw_pon)?;
+    }
+    if let Some(ref p) = cfg.msi_pon_path {
+        for entry in read_msi_pon_tsv(p)? {
+            let cid = chroms.get_or_insert(&entry.chrom);
+            msi_pon.push(MsiPonRecord::from_entry(cid, &entry));
+        }
     }
 
     let fp_locked = if let Some(ref p) = cfg.fp_snps_path {
@@ -496,6 +508,9 @@ pub fn build_gann_from_files_with_hooks(
     for r in &mut splice_flanks {
         r.chrom_id = old_to_new_chrom[r.chrom_id as usize];
     }
+    for r in &mut msi_pon {
+        r.chrom_id = old_to_new_chrom[r.chrom_id as usize];
+    }
 
     // Sort & deduplicate every chromosome-indexed track deterministically (keeping max AF on ties).
     gnomad_snps.sort_unstable_by(|a, b| {
@@ -577,6 +592,47 @@ pub fn build_gann_from_files_with_hooks(
     splice_flanks.sort_unstable_by_key(|r| (r.chrom_id, r.intron_pos, r.meta));
     splice_flanks.dedup_by(|a, b| {
         a.chrom_id == b.chrom_id && a.intron_pos == b.intron_pos && a.meta == b.meta
+    });
+
+    msi_pon.sort_unstable_by(|a, b| {
+        (a.chrom_id, a.start_1based, a.end_1based)
+            .cmp(&(b.chrom_id, b.start_1based, b.end_1based))
+            .then_with(|| b.n_normals.cmp(&a.n_normals))
+            .then_with(|| {
+                (
+                    a.motif_len,
+                    a.ref_repeats,
+                    a.p_ref_mean_q16,
+                    a.p_ref_sd_q16,
+                    a.p_del1_mean_q16,
+                    a.p_del1_sd_q16,
+                    a.p_del2_mean_q16,
+                    a.p_del2_sd_q16,
+                    a.p_del3p_mean_q16,
+                    a.p_del3p_sd_q16,
+                    a.p_del3p_p95_q16,
+                    a.germline_poly_q16,
+                )
+                    .cmp(&(
+                        b.motif_len,
+                        b.ref_repeats,
+                        b.p_ref_mean_q16,
+                        b.p_ref_sd_q16,
+                        b.p_del1_mean_q16,
+                        b.p_del1_sd_q16,
+                        b.p_del2_mean_q16,
+                        b.p_del2_sd_q16,
+                        b.p_del3p_mean_q16,
+                        b.p_del3p_sd_q16,
+                        b.p_del3p_p95_q16,
+                        b.germline_poly_q16,
+                    ))
+            })
+    });
+    msi_pon.dedup_by(|a, b| {
+        a.chrom_id == b.chrom_id
+            && a.start_1based == b.start_1based
+            && a.end_1based == b.end_1based
     });
 
     // Materialize string pool & records.
@@ -752,6 +808,7 @@ pub fn build_gann_from_files_with_hooks(
         microbial_stride_shift,
         microbial_taxa,
         microbial_kmers,
+        msi_pon,
     };
 
     let file_size_bytes = write_gann(out_path, &bufs)?;
@@ -772,6 +829,7 @@ pub fn build_gann_from_files_with_hooks(
         num_microbial_taxa: bufs.microbial_taxa.len(),
         num_microbial_kmers: bufs.microbial_kmers.len(),
         num_microbial_kmers_subtracted_human: microbial_subtracted,
+        num_msi_pon_loci: bufs.msi_pon.len(),
         file_size_bytes,
     })
 }
@@ -3276,5 +3334,196 @@ mod tests {
         .unwrap();
         assert_eq!(st_iupac.num_pon_sites, 3);
         assert_eq!(st_iupac.num_gnomad_snps, 2);
+    }
+
+    #[test]
+    fn build_gann_ingests_msi_pon_tsv_gz_and_preserves_backward_compat() {
+        use crate::ann::{
+            write_msi_pon_tsv_gz, MmapAnn, MsiPonEntry, FLAG_HAS_MSI_PON,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let msi_gz = dir.path().join("kit.msipon.tsv.gz");
+        let entries = vec![
+            MsiPonEntry {
+                chrom: "chr2".to_owned(),
+                start_1based: 47_641_559,
+                end_1based: 47_641_585,
+                motif_len: 1,
+                ref_repeats: 27,
+                n_normals: 140,
+                p_ref_mean: 0.721500,
+                p_ref_sd: 0.032000,
+                p_del1_mean: 0.195000,
+                p_del1_sd: 0.021000,
+                p_del2_mean: 0.048000,
+                p_del2_sd: 0.011000,
+                p_del3p_mean: 0.008500,
+                p_del3p_sd: 0.003200,
+                p_del3p_p95: 0.018000,
+                germline_poly_rate: 0.014286,
+            },
+            // Duplicate coordinate with fewer normals: dedup must retain n_normals = 140
+            MsiPonEntry {
+                chrom: "2".to_owned(),
+                start_1based: 47_641_559,
+                end_1based: 47_641_585,
+                motif_len: 1,
+                ref_repeats: 27,
+                n_normals: 12,
+                p_ref_mean: 0.500000,
+                p_ref_sd: 0.050000,
+                p_del1_mean: 0.200000,
+                p_del1_sd: 0.050000,
+                p_del2_mean: 0.100000,
+                p_del2_sd: 0.020000,
+                p_del3p_mean: 0.050000,
+                p_del3p_sd: 0.010000,
+                p_del3p_p95: 0.090000,
+                germline_poly_rate: 0.050000,
+            },
+            MsiPonEntry {
+                chrom: "chr1".to_owned(),
+                start_1based: 12_345,
+                end_1based: 12_356,
+                motif_len: 1,
+                ref_repeats: 12,
+                n_normals: 95,
+                p_ref_mean: 0.941200,
+                p_ref_sd: 0.011000,
+                p_del1_mean: 0.041000,
+                p_del1_sd: 0.007000,
+                p_del2_mean: 0.009000,
+                p_del2_sd: 0.002500,
+                p_del3p_mean: 0.000800,
+                p_del3p_sd: 0.000500,
+                p_del3p_p95: 0.002500,
+                germline_poly_rate: 0.000000,
+            },
+        ];
+        write_msi_pon_tsv_gz(&msi_gz, &entries).unwrap();
+
+        // Build WITH msi_pon_path
+        let out_with = dir.path().join("with_msi.gann");
+        let st_with = build_gann_from_files(
+            &out_with,
+            &BuildGannConfig {
+                msi_pon_path: Some(msi_gz),
+                include_builtin_grch38_masks: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(st_with.num_msi_pon_loci, 2);
+
+        let ann = MmapAnn::open(&out_with).unwrap();
+        ann.verify_section_crcs().unwrap();
+        assert!(ann.has_msi_pon());
+        assert_ne!(ann.raw_flags() & FLAG_HAS_MSI_PON, 0);
+        assert_eq!(ann.msi_pon_len(), 2);
+        assert_eq!(ann.summary().num_msi_pon_loci, 2);
+
+        // Verify BAT-26 lookup via both "chr2" and "2" retained n_normals=140 & < 2e-5 Q16 accuracy
+        let bat26 = ann
+            .lookup_msi_pon_by_name("2", 47_641_559, 47_641_585)
+            .unwrap();
+        assert_eq!(bat26.n_normals, 140);
+        assert!((bat26.p_ref_mean() - 0.721500).abs() < 2e-5);
+        assert!((bat26.p_del3p_p95() - 0.018000).abs() < 2e-5);
+        assert!((bat26.germline_poly_rate() - 0.014286).abs() < 2e-5);
+        assert_eq!(
+            ann.lookup_msi_pon_by_name("chr2", 47_641_559, 47_641_585),
+            Some(bat26)
+        );
+
+        let chr1_id = ann.chrom_id_by_name("chr1").unwrap();
+        let l1 = ann.lookup_msi_pon(chr1_id, 12_345, 12_356).unwrap();
+        assert_eq!(l1.n_normals, 95);
+        assert!((l1.p_ref_mean() - 0.941200).abs() < 2e-5);
+
+        // Build WITHOUT msi_pon_path: backward-compatible 13-section file, FLAG_HAS_MSI_PON == 0
+        let out_without = dir.path().join("without_msi.gann");
+        let st_without = build_gann_from_files(
+            &out_without,
+            &BuildGannConfig {
+                include_builtin_grch38_masks: false,
+                extra_chroms: vec!["chr1".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(st_without.num_msi_pon_loci, 0);
+        let ann0 = MmapAnn::open(&out_without).unwrap();
+        ann0.verify_section_crcs().unwrap();
+        assert_eq!(ann0.gann_header().unwrap().section_count, 13);
+        assert_eq!(ann0.raw_flags() & FLAG_HAS_MSI_PON, 0);
+        assert!(!ann0.has_msi_pon());
+        assert_eq!(ann0.msi_pon_len(), 0);
+        assert!(ann0.msi_pon_records().is_empty());
+        assert!(ann0.lookup_msi_pon(0, 12_345, 12_356).is_none());
+
+        // P2-P1-2: equal n_normals tie-breaker in build_gann is deterministic regardless of input order
+        let tie_1 = MsiPonEntry {
+            chrom: "chr1".to_owned(),
+            start_1based: 50_000,
+            end_1based: 50_012,
+            motif_len: 1,
+            ref_repeats: 13,
+            n_normals: 80,
+            p_ref_mean: 0.81,
+            p_ref_sd: 0.02,
+            p_del1_mean: 0.12,
+            p_del1_sd: 0.01,
+            p_del2_mean: 0.04,
+            p_del2_sd: 0.005,
+            p_del3p_mean: 0.01,
+            p_del3p_sd: 0.002,
+            p_del3p_p95: 0.02,
+            germline_poly_rate: 0.01,
+        };
+        let mut tie_2 = tie_1.clone();
+        tie_2.p_ref_mean = 0.82;
+        let tsv_12 = dir.path().join("tie_12.tsv");
+        let tsv_21 = dir.path().join("tie_21.tsv");
+        let fmt_row = |e: &MsiPonEntry| {
+            format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\n",
+                e.chrom, e.start_1based, e.end_1based, e.motif_len, e.ref_repeats, e.n_normals,
+                e.p_ref_mean, e.p_ref_sd, e.p_del1_mean, e.p_del1_sd,
+                e.p_del2_mean, e.p_del2_sd, e.p_del3p_mean, e.p_del3p_sd,
+                e.p_del3p_p95, e.germline_poly_rate,
+            )
+        };
+        std::fs::write(
+            &tsv_12,
+            format!("{}\n{}{}", crate::ann::MSI_PON_TSV_HEADER, fmt_row(&tie_1), fmt_row(&tie_2)),
+        )
+        .unwrap();
+        std::fs::write(
+            &tsv_21,
+            format!("{}\n{}{}", crate::ann::MSI_PON_TSV_HEADER, fmt_row(&tie_2), fmt_row(&tie_1)),
+        )
+        .unwrap();
+        let g12 = dir.path().join("tie_12.gann");
+        let g21 = dir.path().join("tie_21.gann");
+        build_gann_from_files(
+            &g12,
+            &BuildGannConfig {
+                msi_pon_path: Some(tsv_12),
+                include_builtin_grch38_masks: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        build_gann_from_files(
+            &g21,
+            &BuildGannConfig {
+                msi_pon_path: Some(tsv_21),
+                include_builtin_grch38_masks: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&g12).unwrap(), std::fs::read(&g21).unwrap());
     }
 }

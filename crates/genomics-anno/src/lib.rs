@@ -27,4 +27,8 @@ pub mod build;
 pub mod error;
 pub mod orf;
 
+pub use ann::{
+    read_msi_pon_tsv, write_msi_pon_tsv_gz, MsiPonEntry, MsiPonRecord, FLAG_HAS_MSI_PON,
+    GANN_FLAG_HAS_MSI_PON, MSI_PON_TSV_HEADER,
+};
 pub use error::{AnnoError, Result};
