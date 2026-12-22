@@ -2287,40 +2287,6 @@ fn annotate_on_tx(
     } else {
         (mut_start_tx, mut_end_tx)
     };
-    let pure_ins_before_cds = !tx.is_pos && r_len == 1 && a_len > 1 && mut_start_tx == cds_start;
-    let pure_ins_after_cds = tx.is_pos && r_len == 1 && a_len > 1 && mut_start_tx + 1 >= cds_end;
-
-    if pure_ins_before_cds {
-        out.consequence = CodingConsequence::Utr5;
-        out.hgvsc = format!("c.-1_1ins{}", String::from_utf8_lossy(&a_tx[..a_len - 1]));
-        return out;
-    }
-    if pure_ins_after_cds {
-        out.consequence = CodingConsequence::Utr3;
-        out.hgvsc = format!("c.*1_*2ins{}", String::from_utf8_lossy(&a_tx[1..]));
-        return out;
-    }
-    if eff_e <= cds_start {
-        out.consequence = CodingConsequence::Utr5;
-        let dist = cds_start - eff_s;
-        out.hgvsc = if r_len == 1 && a_len == 1 {
-            format!("c.-{dist}{}>{}", r_tx[0] as char, a_tx[0] as char)
-        } else {
-            format!("c.-{dist}")
-        };
-        return out;
-    }
-    if eff_s >= cds_end {
-        out.consequence = CodingConsequence::Utr3;
-        let dist = eff_s - cds_end + 1;
-        out.hgvsc = if r_len == 1 && a_len == 1 {
-            format!("c.*{dist}{}>{}", r_tx[0] as char, a_tx[0] as char)
-        } else {
-            format!("c.*{dist}")
-        };
-        return out;
-    }
-
     let fmt_cpos = |tx_off: usize| -> String {
         if tx_off < cds_start {
             format!("-{}", cds_start - tx_off)
@@ -2330,6 +2296,82 @@ fn annotate_on_tx(
             format!("{}", tx_off - cds_start + 1)
         }
     };
+
+    // Pure insertion (`r_len == 1 && a_len > 1`): in transcript 5'->3' coordinates, the inserted
+    // bases sit immediately between `ins_pos - 1` and `ins_pos` on BOTH strands:
+    //   + strand: anchor `mut_start_tx`, inserted bases `a_tx[1..]` sit after `mut_start_tx` (`ins_pos = mut_start_tx + 1`).
+    //   - strand: anchor `mut_start_tx`, inserted bases `a_tx[..a_len-1]` sit before `mut_start_tx` (`ins_pos = mut_start_tx`).
+    if r_len == 1 && a_len > 1 {
+        let ins_pos = if tx.is_pos {
+            mut_start_tx + 1
+        } else {
+            mut_start_tx
+        };
+        let ins_seq = if tx.is_pos {
+            String::from_utf8_lossy(&a_tx[1..])
+        } else {
+            String::from_utf8_lossy(&a_tx[..a_len - 1])
+        };
+        if ins_pos <= cds_start {
+            out.consequence = CodingConsequence::Utr5;
+            out.hgvsc = if ins_pos == 0 {
+                format!("c.-{}_{}ins{ins_seq}", cds_start + 1, fmt_cpos(0))
+            } else {
+                format!(
+                    "c.{}_{}ins{ins_seq}",
+                    fmt_cpos(ins_pos - 1),
+                    fmt_cpos(ins_pos)
+                )
+            };
+            return out;
+        }
+        if ins_pos >= cds_end {
+            out.consequence = CodingConsequence::Utr3;
+            out.hgvsc = format!(
+                "c.{}_{}ins{ins_seq}",
+                fmt_cpos(ins_pos - 1),
+                fmt_cpos(ins_pos)
+            );
+            return out;
+        }
+    }
+
+    if eff_e <= cds_start || eff_s >= cds_end {
+        out.consequence = if eff_e <= cds_start {
+            CodingConsequence::Utr5
+        } else {
+            CodingConsequence::Utr3
+        };
+        out.hgvsc = if r_len == 1 && a_len == 1 {
+            format!(
+                "c.{}{}>{}",
+                fmt_cpos(eff_s),
+                r_tx[0] as char,
+                a_tx[0] as char
+            )
+        } else if a_len == 1 && r_len > 1 {
+            let del_bp = eff_e - eff_s;
+            if del_bp <= 1 {
+                format!("c.{}del", fmt_cpos(eff_s))
+            } else {
+                format!("c.{}_{}del", fmt_cpos(eff_s), fmt_cpos(eff_e - 1))
+            }
+        } else if eff_e <= eff_s + 1 {
+            format!(
+                "c.{}delins{}",
+                fmt_cpos(eff_s),
+                String::from_utf8_lossy(&a_tx)
+            )
+        } else {
+            format!(
+                "c.{}_{}delins{}",
+                fmt_cpos(eff_s),
+                fmt_cpos(eff_e - 1),
+                String::from_utf8_lossy(&a_tx)
+            )
+        };
+        return out;
+    }
 
     out.hgvsc = if r_len == 1 && a_len == 1 {
         format!(
@@ -3467,5 +3509,89 @@ chr1\tGENCODE\tstop_codon\t358\t360\t.\t+\t0\tgene_id \"GI\"; gene_name \"INC\";
         assert_eq!(ann.consequence, CodingConsequence::NonsensePtc);
         assert!(ann.is_nmd_sensitive);
         assert_eq!(ann.nmd_escape, NmdEscape::None);
+    }
+
+    #[test]
+    fn test_pure_ins_anchored_on_stop_codon_last_base_emits_cds_len_star1() {
+        // + strand single-exon transcript: exon 1..=30, CDS 4..=12 (ATG CAG CAG -> 9 nt),
+        // stop_codon 13..=15 (TAA) => cds_len = 12, cds_end_tx = 15 (0-based exclusive).
+        let mut chrom = vec![b'A'; 40];
+        // 1-based pos 4..=15 -> 0-based 3..15
+        chrom[3..15].copy_from_slice(b"ATGCAGCAGTAA");
+        chrom[15..20].copy_from_slice(b"CCCCC");
+        let gtf = "\
+chr1\tGENCODE\texon\t1\t30\t.\t+\t.\tgene_id \"G1\"; gene_name \"STOPINS\"; transcript_id \"T1\"; transcript_type \"protein_coding\";
+chr1\tGENCODE\tCDS\t4\t12\t.\t+\t0\tgene_id \"G1\"; gene_name \"STOPINS\"; transcript_id \"T1\"; transcript_type \"protein_coding\";
+chr1\tGENCODE\tstop_codon\t13\t15\t.\t+\t0\tgene_id \"G1\"; gene_name \"STOPINS\"; transcript_id \"T1\"; transcript_type \"protein_coding\";
+";
+        let slices: [&[u8]; 1] = [&chrom];
+        let orf =
+            OrfAnnotator::from_gtf_bytes(gtf.as_bytes(), &["chr1"], &ChromSlicesProvider(&slices))
+                .unwrap();
+
+        // Insertion anchored on the last base of the stop codon (1-based pos 15 = 'A' -> "AG"):
+        // inserted strictly between c.12 and c.*1 -> must emit `c.12_*1insG`!
+        let ann_stop = orf.annotate(0, 15, b"A", b"AG");
+        assert_eq!(ann_stop.consequence, CodingConsequence::Utr3);
+        assert_eq!(ann_stop.hgvsc, "c.12_*1insG");
+
+        // Insertion anchored on the first 3'-UTR base (1-based pos 16 = 'C' -> "CT"):
+        // inserted between c.*1 and c.*2 -> must emit `c.*1_*2insT`!
+        let ann_utr = orf.annotate(0, 16, b"C", b"CT");
+        assert_eq!(ann_utr.consequence, CodingConsequence::Utr3);
+        assert_eq!(ann_utr.hgvsc, "c.*1_*2insT");
+
+        // GR2-P2-1: +strand insertion right before start codon (pos 3 = 'A' -> "AGGG"): c.-1_1insGGG
+        let ann_pre_start = orf.annotate(0, 3, b"A", b"AGGG");
+        assert_eq!(ann_pre_start.consequence, CodingConsequence::Utr5);
+        assert_eq!(ann_pre_start.hgvsc, "c.-1_1insGGG");
+
+        // GR2-P2-1: +strand 3'-UTR 1-bp deletion anchored at stop (pos 15 "AC" -> "A"): c.*1del
+        let ann_utr3_del = orf.annotate(0, 15, b"AC", b"A");
+        assert_eq!(ann_utr3_del.consequence, CodingConsequence::Utr3);
+        assert_eq!(ann_utr3_del.hgvsc, "c.*1del");
+
+        // GR2-P2-1: -strand symmetric UTR boundary insertions & deletions
+        // -strand transcript on chr2: exon 101..=160, CDS 124..=150 (27 nt), stop_codon 121..=123 -> cds_len = 30
+        let mut chrom_neg = vec![b'C'; 200];
+        // Reverse-complement of ATG(CAG*8)TAA -> TTA(CTG*8)CAT at 0-based 120..150 (1-based 121..=150)
+        chrom_neg[120..123].copy_from_slice(b"TTA");
+        for i in 0..8 {
+            chrom_neg[123 + i * 3..126 + i * 3].copy_from_slice(b"CTG");
+        }
+        chrom_neg[147..150].copy_from_slice(b"CAT");
+        let gtf_neg = "\
+chr2\tGENCODE\texon\t101\t160\t.\t-\t.\tgene_id \"G2\"; gene_name \"NEG\"; transcript_id \"T2\"; transcript_type \"protein_coding\";
+chr2\tGENCODE\tCDS\t124\t150\t.\t-\t0\tgene_id \"G2\"; gene_name \"NEG\"; transcript_id \"T2\"; transcript_type \"protein_coding\";
+chr2\tGENCODE\tstop_codon\t121\t123\t.\t-\t0\tgene_id \"G2\"; gene_name \"NEG\"; transcript_id \"T2\"; transcript_type \"protein_coding\";
+";
+        let slices_neg: [&[u8]; 1] = [&chrom_neg];
+        let orf_neg = OrfAnnotator::from_gtf_bytes(
+            gtf_neg.as_bytes(),
+            &["chr2"],
+            &ChromSlicesProvider(&slices_neg),
+        )
+        .unwrap();
+        // -strand insertion right after stop codon (1-based pos 120, C->CAAA => tx ins TTT between c.30 and c.*1)
+        let neg_stop = orf_neg.annotate(0, 120, b"C", b"CAAA");
+        assert_eq!(neg_stop.consequence, CodingConsequence::Utr3);
+        assert_eq!(neg_stop.hgvsc, "c.30_*1insTTT");
+        // -strand insertion at *1_*2 (1-based pos 119, C->CAAA => c.*1_*2insTTT)
+        let neg_utr3 = orf_neg.annotate(0, 119, b"C", b"CAAA");
+        assert_eq!(neg_utr3.consequence, CodingConsequence::Utr3);
+        assert_eq!(neg_utr3.hgvsc, "c.*1_*2insTTT");
+        // -strand insertion right before start (1-based pos 150, T->TGGG => c.-1_1insCCC)
+        let neg_pre = orf_neg.annotate(0, 150, b"T", b"TGGG");
+        assert_eq!(neg_pre.consequence, CodingConsequence::Utr5);
+        assert_eq!(neg_pre.hgvsc, "c.-1_1insCCC");
+        // -strand 5'-UTR 1-bp deletion of -1 anchored at start (1-based pos 150 "TC" -> "T" => deletes pos 151 = c.-1del)
+        let neg_utr5_del = orf_neg.annotate(0, 150, b"TC", b"T");
+        assert_eq!(neg_utr5_del.consequence, CodingConsequence::Utr5);
+        assert_eq!(neg_utr5_del.hgvsc, "c.-1del");
+        // GR4-P2-2: -strand 5'-most exon end insertion (ins_pos == 0, pos 160 C->CAA, cds_start = 10)
+        // must emit two-coordinate HGVS `c.-11_-10insTT`, never single-position `c.-10insTT`.
+        let neg_5p_end = orf_neg.annotate(0, 160, b"C", b"CAA");
+        assert_eq!(neg_5p_end.consequence, CodingConsequence::Utr5);
+        assert_eq!(neg_5p_end.hgvsc, "c.-11_-10insTT");
     }
 }

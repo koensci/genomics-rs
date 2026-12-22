@@ -2,6 +2,26 @@
 
 All notable changes to `genomics-rs` (`genomics-core`, `genomics-qc`, `genomics-anno`, and `genomics-qc-cli`) are documented in this file.
 
+## [0.4.4] - 2026-12-21
+
+### Fixed (`genomics-core`, `genomics-anno`, `genomics-qc`, `genomics-qc-cli`)
+- **Binary container & BGZF safety (`genomics-core`):**
+  - Clamped out-of-bounds `StrRef.offset` in `container::resolve_str` and `MmapAnn::get_str`, validated every `StrRef` on `.gann`/`.lann`/`.sann` open (`InvalidAnn` on corruption), and hardened `align_up` against `usize` overflow.
+  - Added deflate stored-block fallback in `io::bgzf::compress_bgzf_block` / `BgzfWriter` so incompressible 64 KiB payloads at `Compression::fast()` never fail the `BSIZE` 65,536-byte limit.
+- **Numerical tail accuracy (`genomics-core::stats`):**
+  - Added Temme asymptotic expansion for `regularized_gamma_p`/`q` at large shape `a`, fixed deep-tail catastrophic cancellation in `beta_log_bt`, and upgraded `beta_inverse_cdf` to log-space Newton + bisection bracketing (`0` errors across extreme tails).
+- **Gotoh long-alignment safety (`genomics-core::gotoh`):**
+  - Split `> 65,535 bp` CIGAR runs cleanly across `u16::MAX`-bounded ops and replaced unchecked `u16` mismatch/indel counters with `.saturating_add(1)` / saturating casts across both `traceback_antidiag` and `traceback_banded_gotoh`.
+- **Annotation DB ingestion & ORF/HGVS (`genomics-anno`):**
+  - Fixed multiallelic `AF_popmax`/`AF_grpmax` extraction in `build::ingest_gnomad`, deferred headerless VCF-vs-TSV locking across ambiguous rows (`"."`, `"NA"`, IUPAC `REF`), and validated IUPAC DNA alleles in `ingest_pon` so numeric counts are never written as alleles.
+  - Fixed 5'-UTR and 3'-UTR boundary insertion/deletion HGVS formatting on both `+` and `-` strands (`orf.rs`), including two-coordinate `c.-{N+1}_-{N}ins...` at transcript 5'-end (`ins_pos == 0`).
+- **QC screening, contamination & passthrough hardening (`genomics-qc`, `genomics-qc-cli`):**
+  - Fixed short-read (`< 50 bp`) vector screening in `MicrobialScreenIndex::screen_unmapped_pair`.
+  - Hardened FASTQ/FASTA passthrough (`passthrough.rs`): record-count validation (supporting multi-line FASTA and trailing blank lines past `--max-reads`), order-dependent rolling mate-name digest check on split R1/R2 passthrough, and strict EOF truncation errors on incomplete tail FASTQ records.
+  - Closed the `estimate_ref_free_contam` `10..=14` homozygous-site dead zone (`used_stage2`), preserved `extreme_hom_depleted` high-contamination rescue, and maintained `0.0%` FP across pure diploid, triploid, mixed-ploidy (`1:2+2:2`), pentaploid (`2:3`), and subclonal (`0.38`) aneuploid nulls.
+  - Wired `--json` and `--fail-on-hold` in `--cohort` mode, added complete `--fp-sites` flag conflict declarations, and stripped UTF-8 BOM (`\u{feff}`) on manifest line 0 across `--batch`, `--cohort`, `--expected-donors`, and `--fp-sites`.
+- **Tests:** Added regression suites across all 4 crates (`112/112` workspace release tests + debug Gotoh saturation test passing; `0` clippy/MSRV/rustdoc warnings).
+
 ## [0.4.3] - 2026-12-21
 
 ### Added & Optimized (`genomics-qc`, `genomics-qc-cli`)

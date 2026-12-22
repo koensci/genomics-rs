@@ -20,14 +20,17 @@ pub const SECTION_ALIGN: u64 = 64;
 
 const _: () = assert!(cfg!(target_endian = "little"));
 
-/// Round `v` up to the next multiple of `align` (must be non-zero).
+/// Round `v` up to the next multiple of `align` (saturating at `u64::MAX` on overflow).
 #[inline]
 pub const fn align_up(v: u64, align: u64) -> u64 {
+    if align <= 1 {
+        return v;
+    }
     let rem = v % align;
     if rem == 0 {
         v
     } else {
-        v + (align - rem)
+        v.saturating_add(align - rem)
     }
 }
 
@@ -207,7 +210,7 @@ pub fn validate_section_entry(
 /// Read a UTF-8 string referenced by [`StrRef`] from a string pool byte slice.
 #[inline]
 pub fn resolve_str(pool: &[u8], sref: StrRef) -> &str {
-    let s = sref.offset as usize;
+    let s = (sref.offset as usize).min(pool.len());
     let e = s.saturating_add(sref.len as usize).min(pool.len());
     std::str::from_utf8(&pool[s..e]).unwrap_or("")
 }
@@ -660,5 +663,35 @@ mod tests {
             let end = start + entry.byte_len as usize;
             assert_eq!(&raw[start..end], reader.section_bytes(entry.tag));
         }
+    }
+
+    #[test]
+    fn test_resolve_str_oob_offset_and_align_up_overflow() {
+        assert_eq!(resolve_str(b"", StrRef { offset: 1, len: 0 }), "");
+        assert_eq!(resolve_str(b"chr1", StrRef { offset: 10, len: 5 }), "");
+        assert_eq!(
+            resolve_str(
+                b"chr1",
+                StrRef {
+                    offset: u32::MAX,
+                    len: u32::MAX
+                }
+            ),
+            ""
+        );
+        assert_eq!(
+            resolve_str(
+                b"chr1",
+                StrRef {
+                    offset: 2,
+                    len: u32::MAX
+                }
+            ),
+            "r1"
+        );
+        assert_eq!(align_up(u64::MAX, SECTION_ALIGN), u64::MAX);
+        assert_eq!(align_up(u64::MAX - 10, SECTION_ALIGN), u64::MAX);
+        assert_eq!(align_up(123, 0), 123);
+        assert_eq!(align_up(65, SECTION_ALIGN), 128);
     }
 }

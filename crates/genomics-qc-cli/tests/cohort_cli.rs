@@ -378,3 +378,232 @@ fn test_cli_batch_json_expect_fail_on_hold_stdin_gz_and_ref_bank() {
     // Same expected donor -> 0 swaps flagged!
     assert_eq!(rb_swaps.lines().count(), 1);
 }
+
+#[test]
+fn test_audit_cli_cohort_json_fail_on_hold_and_expect_sex_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_genomics-qc");
+
+    // 1. Unrecognized --expect-sex must be rejected cleanly with non-zero exit code
+    let fq = dir.path().join("s.fq");
+    std::fs::write(&fq, "@R1\nACGTACGTACGTACGTACGTACGTACGT\n+\nIIIIIIIIIIIIIIIIIIIIIIIIIIII\n")
+        .unwrap();
+    let bad_sex = Command::new(bin)
+        .args([
+            "-1",
+            fq.to_str().unwrap(),
+            "-o",
+            dir.path().join("bad_sex").to_str().unwrap(),
+            "--expect-sex",
+            "Martian",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_sex.status.success());
+    assert!(String::from_utf8_lossy(&bad_sex.stderr).contains("invalid --expect-sex"));
+
+    // 2. --cohort with --json and --fail-on-hold emits <out>.cohort.json and exits 2 on swaps / 0 on clean
+    let panel = builtin_depmap_panel();
+    let norm = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_uppercase())
+            .collect::<String>()
+    };
+    let k562 = panel
+        .cell_lines()
+        .iter()
+        .position(|c| norm(&c.name) == "K562")
+        .unwrap();
+    let a549 = panel
+        .cell_lines()
+        .iter()
+        .position(|c| norm(&c.name) == "A549")
+        .unwrap();
+
+    let cdir = dir.path().join("cohort_in");
+    std::fs::create_dir_all(&cdir).unwrap();
+    for (stem, cl) in [("K1", k562), ("A1", a549)] {
+        let counts: Vec<SiteCounts> = (0..panel.num_snps())
+            .map(|si| {
+                if si >= 80 {
+                    return SiteCounts::default();
+                }
+                match panel.cell_line_genotype(cl, si) {
+                    CellLineGenotype::HomRef => SiteCounts::from_ref_alt(30, 0),
+                    CellLineGenotype::Het => SiteCounts::from_ref_alt(15, 15),
+                    CellLineGenotype::HomAlt => SiteCounts::from_ref_alt(0, 30),
+                    CellLineGenotype::Missing => SiteCounts::default(),
+                }
+            })
+            .collect();
+        write_fp_sites_tsv_gz(&cdir.join(format!("{stem}.fp_sites.tsv.gz")), panel, &counts, 1)
+            .unwrap();
+    }
+
+    // Expect both K1 and A1 to be the SAME donor -> 1 swap flagged -> exit 2 + verdict=HOLD in .cohort.json!
+    let swap_donors = dir.path().join("swap_donors.tsv");
+    std::fs::write(&swap_donors, "Sample\tDonor\nK1\tSAME_DONOR\nA1\tSAME_DONOR\n").unwrap();
+    let swap_out = dir.path().join("swap_out/c");
+    let st_swap = Command::new(bin)
+        .args([
+            "--cohort",
+            cdir.to_str().unwrap(),
+            "--expected-donors",
+            swap_donors.to_str().unwrap(),
+            "--json",
+            "--fail-on-hold",
+            "-o",
+            swap_out.to_str().unwrap(),
+            "-t",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(st_swap.status.code(), Some(2));
+    let j_swap = std::fs::read_to_string(format!("{}.cohort.json", swap_out.display())).unwrap();
+    assert!(j_swap.contains("\"verdict\": \"HOLD\""));
+    assert!(j_swap.contains("\"num_flagged_swaps\": 1"));
+
+    // Distinct expected donors -> 0 swaps flagged -> exit 0 + verdict=PASS!
+    let ok_donors = dir.path().join("ok_donors.tsv");
+    std::fs::write(&ok_donors, "Sample\tDonor\nK1\tD_K\nA1\tD_A\n").unwrap();
+    let ok_out = dir.path().join("ok_out/c");
+    let st_ok = Command::new(bin)
+        .args([
+            "--cohort",
+            cdir.to_str().unwrap(),
+            "--expected-donors",
+            ok_donors.to_str().unwrap(),
+            "--json",
+            "--fail-on-hold",
+            "-o",
+            ok_out.to_str().unwrap(),
+            "-t",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(st_ok.status.code(), Some(0));
+    let j_ok = std::fs::read_to_string(format!("{}.cohort.json", ok_out.display())).unwrap();
+    assert!(j_ok.contains("\"verdict\": \"PASS\""));
+    assert!(j_ok.contains("\"num_flagged_swaps\": 0"));
+
+    // 3. --cohort combined with --expect-sex must be rejected by clap
+    let bad_combo = Command::new(bin)
+        .args([
+            "--cohort",
+            cdir.to_str().unwrap(),
+            "--expect-sex",
+            "Female",
+            "-o",
+            dir.path().join("bad_combo").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_combo.status.success());
+}
+
+#[test]
+fn test_round3_fp_sites_flag_conflicts_and_commented_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_genomics-qc");
+
+    // 1. GR2-P2-2: --fp-sites must reject --json, --fail-on-hold, --expect-line, --expect-sex
+    let fp = dir.path().join("s1.fp_sites.tsv");
+    std::fs::write(&fp, "Chrom\tPos\tGT\tVAF\tDP\nchr1\t10000\t0\t0.0\t40\n").unwrap();
+    for extra in [
+        &["--json"][..],
+        &["--fail-on-hold"][..],
+        &["--expect-line", "K562"][..],
+        &["--expect-sex", "Female"][..],
+    ] {
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "--fp-sites",
+            fp.to_str().unwrap(),
+            "-o",
+            dir.path().join("rescore_bad").to_str().unwrap(),
+        ]);
+        cmd.args(extra);
+        let out = cmd.output().unwrap();
+        assert!(
+            !out.status.success(),
+            "--fp-sites + {extra:?} must be rejected, got exit {:?}",
+            out.status.code()
+        );
+    }
+
+    // 2. GR2-P2-3: --batch manifest with leading # comment and blank line before header must succeed
+    let fq = dir.path().join("s1.fq");
+    std::fs::write(&fq, "@R1\nACGTACGTACGTACGTACGTACGTACGT\n+\nIIIIIIIIIIIIIIIIIIIIIIIIIIII\n")
+        .unwrap();
+    let batch_tsv = dir.path().join("batch_comment.tsv");
+    std::fs::write(
+        &batch_tsv,
+        format!("# leading comment\n\nsample\tr1\nS1\t{}\n", fq.display()),
+    )
+    .unwrap();
+    let bout = dir.path().join("bout");
+    let st_b = Command::new(bin)
+        .args([
+            "--batch",
+            batch_tsv.to_str().unwrap(),
+            "-o",
+            bout.to_str().unwrap(),
+            "-t",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        st_b.status.success(),
+        "--batch with leading comment failed: {}",
+        String::from_utf8_lossy(&st_b.stderr)
+    );
+
+    // 3. GR2-P2-3: parse_expected_donors_tsv with leading # comment and blank line skips header
+    let donors_tsv = dir.path().join("donors_comment.tsv");
+    std::fs::write(
+        &donors_tsv,
+        "# generated by pipeline\n\nSample\tDonor\nS1\tD1\nS2\tD2\n",
+    )
+    .unwrap();
+    let parsed = genomics_qc::cohort::parse_expected_donors_tsv(&donors_tsv).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert!(!parsed.contains_key("Sample"));
+    assert_eq!(parsed.get("S1").map(String::as_str), Some("D1"));
+    assert_eq!(parsed.get("S2").map(String::as_str), Some("D2"));
+
+    // 4. GR4-P2-1: UTF-8 BOM on sibling discover_cohort_samples & --fp-sites manifests
+    let cohort_bom_manifest = dir.path().join("cohort_bom.tsv");
+    std::fs::write(
+        &cohort_bom_manifest,
+        format!("\u{feff}# comment\nSample\tPrefix\nS1\t{}\n", fp.display()),
+    )
+    .unwrap();
+    let disc = genomics_qc::cohort::discover_cohort_samples(&[cohort_bom_manifest]).unwrap();
+    assert_eq!(disc.len(), 1);
+    assert_eq!(disc[0].sample_name, "S1");
+
+    let fp_bom_manifest = dir.path().join("fp_bom.tsv");
+    std::fs::write(
+        &fp_bom_manifest,
+        format!("\u{feff}Sample\tPath\nS1\t{}\n", fp.display()),
+    )
+    .unwrap();
+    let st_fp_bom = Command::new(bin)
+        .args([
+            "--fp-sites",
+            fp_bom_manifest.to_str().unwrap(),
+            "-o",
+            dir.path().join("fp_bom_out").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        st_fp_bom.status.success(),
+        "--fp-sites BOM manifest failed: {}",
+        String::from_utf8_lossy(&st_fp_bom.stderr)
+    );
+}

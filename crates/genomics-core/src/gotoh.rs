@@ -259,7 +259,7 @@ pub fn extend_ungapped_ascii(q: &[u8], r: &[u8], q_in_r: i32, cfg: &GotohConfig)
                         best_score = total;
                         best_s = s;
                         best_e = e;
-                        best_mm = seg_mm as u16;
+                        best_mm = seg_mm.min(u16::MAX as usize) as u16;
                     }
                 }
             }
@@ -267,24 +267,20 @@ pub fn extend_ungapped_ascii(q: &[u8], r: &[u8], q_in_r: i32, cfg: &GotohConfig)
                 return None;
             }
             let aln_len = best_e - best_s;
-            let left_clip = (q_start + best_s) as u16;
-            let right_clip = (q.len() - (q_start + best_e)) as u16;
+            let left_clip_usize = q_start + best_s;
+            let right_clip_usize = q.len() - (q_start + best_e);
             let mut cigar = SmallVec::new();
-            if left_clip > 0 {
-                cigar.push(CigarOp::SoftClip(left_clip));
-            }
-            cigar.push(CigarOp::Match(aln_len as u16));
-            if right_clip > 0 {
-                cigar.push(CigarOp::SoftClip(right_clip));
-            }
+            push_cigar_run(&mut cigar, left_clip_usize, CigarOp::SoftClip);
+            push_cigar_run(&mut cigar, aln_len, CigarOp::Match);
+            push_cigar_run(&mut cigar, right_clip_usize, CigarOp::SoftClip);
             return Some(LinearHit {
                 score: best_score,
                 ref_start: r_start + best_s,
                 ref_len: aln_len,
                 mismatches: best_mm,
                 indels: 0,
-                left_clip,
-                right_clip,
+                left_clip: left_clip_usize.min(u16::MAX as usize) as u16,
+                right_clip: right_clip_usize.min(u16::MAX as usize) as u16,
                 cigar,
             });
         }
@@ -350,24 +346,20 @@ fn extend_ungapped_ascii_scalar(
             mismatches = mismatches.saturating_add(1);
         }
     }
-    let left_clip = (q_start + best_s) as u16;
-    let right_clip = (q.len() - (q_start + best_e)) as u16;
+    let left_clip_usize = q_start + best_s;
+    let right_clip_usize = q.len() - (q_start + best_e);
     let mut cigar = SmallVec::new();
-    if left_clip > 0 {
-        cigar.push(CigarOp::SoftClip(left_clip));
-    }
-    cigar.push(CigarOp::Match(aln_len as u16));
-    if right_clip > 0 {
-        cigar.push(CigarOp::SoftClip(right_clip));
-    }
+    push_cigar_run(&mut cigar, left_clip_usize, CigarOp::SoftClip);
+    push_cigar_run(&mut cigar, aln_len, CigarOp::Match);
+    push_cigar_run(&mut cigar, right_clip_usize, CigarOp::SoftClip);
     Some(LinearHit {
         score: best_score,
         ref_start: r_start + best_s,
         ref_len: aln_len,
         mismatches,
         indels: 0,
-        left_clip,
-        right_clip,
+        left_clip: left_clip_usize.min(u16::MAX as usize) as u16,
+        right_clip: right_clip_usize.min(u16::MAX as usize) as u16,
         cigar,
     })
 }
@@ -2354,10 +2346,9 @@ fn traceback_banded_gotoh_antidiag<const HAS_N: bool, const BAND: usize, const W
     let qlen = q.len();
     let bp1 = BAND + 1;
     let mut ops_rev: SmallVec<[CigarOp; 8]> = SmallVec::new();
-    let right_clip = (qlen - best_i) as u16;
-    if right_clip > 0 {
-        ops_rev.push(CigarOp::SoftClip(right_clip));
-    }
+    let right_clip_usize = qlen - best_i;
+    let right_clip = right_clip_usize.min(u16::MAX as usize) as u16;
+    push_cigar_run(&mut ops_rev, right_clip_usize, CigarOp::SoftClip);
 
     let mut ci = best_i;
     let mut cj = best_j;
@@ -2367,14 +2358,14 @@ fn traceback_banded_gotoh_antidiag<const HAS_N: bool, const BAND: usize, const W
 
     // Register run-length accumulator (0=none, 1=Match, 2=Ins, 3=Del) to avoid 150× `SmallVec` ops.
     let mut cur_op = 0u8;
-    let mut cur_len = 0u16;
+    let mut cur_len = 0usize;
     #[inline(always)]
-    fn flush_run(ops: &mut SmallVec<[CigarOp; 8]>, op: u8, len: u16) {
+    fn flush_run(ops: &mut SmallVec<[CigarOp; 8]>, op: u8, len: usize) {
         if len > 0 {
             match op {
-                1 => ops.push(CigarOp::Match(len)),
-                2 => ops.push(CigarOp::Ins(len)),
-                _ => ops.push(CigarOp::Del(len)),
+                1 => push_cigar_run(ops, len, CigarOp::Match),
+                2 => push_cigar_run(ops, len, CigarOp::Ins),
+                _ => push_cigar_run(ops, len, CigarOp::Del),
             }
         }
     }
@@ -2405,7 +2396,7 @@ fn traceback_banded_gotoh_antidiag<const HAS_N: bool, const BAND: usize, const W
                     let qb = q[ci - 1];
                     let rb = r[cj - 1];
                     if qb != rb && (!HAS_N || (qb != b'N' && rb != b'N')) {
-                        mismatches += 1;
+                        mismatches = mismatches.saturating_add(1);
                     }
                     cur_len += 1;
                     ci -= 1;
@@ -2423,7 +2414,7 @@ fn traceback_banded_gotoh_antidiag<const HAS_N: bool, const BAND: usize, const W
                 let qb = q[ci - 1];
                 let rb = r[cj - 1];
                 if qb != rb && (!HAS_N || (qb != b'N' && rb != b'N')) {
-                    mismatches += 1;
+                    mismatches = mismatches.saturating_add(1);
                 }
                 if cur_op == 1 {
                     cur_len += 1;
@@ -2443,7 +2434,7 @@ fn traceback_banded_gotoh_antidiag<const HAS_N: bool, const BAND: usize, const W
                     cur_op = 2;
                     cur_len = 1;
                 }
-                indels += 1;
+                indels = indels.saturating_add(1);
                 let ext = (tb & (1 << 3)) != 0;
                 ci -= 1;
                 state = if ext { 2 } else { 0 };
@@ -2455,7 +2446,7 @@ fn traceback_banded_gotoh_antidiag<const HAS_N: bool, const BAND: usize, const W
                     cur_op = 3;
                     cur_len = 1;
                 }
-                indels += 1;
+                indels = indels.saturating_add(1);
                 let ext = (tb & (1 << 2)) != 0;
                 cj -= 1;
                 state = if ext { 1 } else { 0 };
@@ -2470,7 +2461,7 @@ fn traceback_banded_gotoh_antidiag<const HAS_N: bool, const BAND: usize, const W
                 cur_op = 3;
                 cur_len = 1;
             }
-            indels += 1;
+            indels = indels.saturating_add(1);
             cj -= 1;
             state = if ext { 1 } else { 0 };
         } else {
@@ -2483,17 +2474,15 @@ fn traceback_banded_gotoh_antidiag<const HAS_N: bool, const BAND: usize, const W
                 cur_op = 2;
                 cur_len = 1;
             }
-            indels += 1;
+            indels = indels.saturating_add(1);
             ci -= 1;
             state = if ext { 2 } else { 0 };
         }
     }
     flush_run(&mut ops_rev, cur_op, cur_len);
 
-    let mut left_clip = ci as u16;
-    if left_clip > 0 {
-        ops_rev.push(CigarOp::SoftClip(left_clip));
-    }
+    let mut left_clip = ci.min(u16::MAX as usize) as u16;
+    push_cigar_run(&mut ops_rev, ci, CigarOp::SoftClip);
     ops_rev.reverse();
 
     let mut ref_start = cj;
@@ -2701,6 +2690,15 @@ pub fn extend_banded_gotoh_i32(
 }
 
 #[inline]
+fn push_cigar_run(ops: &mut SmallVec<[CigarOp; 8]>, mut len: usize, make: fn(u16) -> CigarOp) {
+    while len > 0 {
+        let take = len.min(u16::MAX as usize) as u16;
+        ops.push(make(take));
+        len -= take as usize;
+    }
+}
+
+#[inline]
 fn push_cigar(ops: &mut SmallVec<[CigarOp; 8]>, op: CigarOp) {
     if let Some(last) = ops.last_mut() {
         match (last, op) {
@@ -2708,7 +2706,21 @@ fn push_cigar(ops: &mut SmallVec<[CigarOp; 8]>, op: CigarOp) {
             | (CigarOp::Ins(a), CigarOp::Ins(b))
             | (CigarOp::Del(a), CigarOp::Del(b))
             | (CigarOp::SoftClip(a), CigarOp::SoftClip(b)) => {
-                *a = a.saturating_add(b);
+                if let Some(sum) = a.checked_add(b) {
+                    *a = sum;
+                    return;
+                }
+                let rem = b - (u16::MAX - *a);
+                *a = u16::MAX;
+                if rem > 0 {
+                    let tail = match op {
+                        CigarOp::Match(_) => CigarOp::Match(rem),
+                        CigarOp::Ins(_) => CigarOp::Ins(rem),
+                        CigarOp::Del(_) => CigarOp::Del(rem),
+                        CigarOp::SoftClip(_) => CigarOp::SoftClip(rem),
+                    };
+                    ops.push(tail);
+                }
                 return;
             }
             _ => {}
@@ -2731,10 +2743,9 @@ fn traceback_banded_gotoh(
     let qlen = q.len();
     let width = 2 * band + 1;
     let mut ops_rev: SmallVec<[CigarOp; 8]> = SmallVec::new();
-    let right_clip = (qlen - best_i) as u16;
-    if right_clip > 0 {
-        ops_rev.push(CigarOp::SoftClip(right_clip));
-    }
+    let right_clip_usize = qlen - best_i;
+    let right_clip = right_clip_usize.min(u16::MAX as usize) as u16;
+    push_cigar_run(&mut ops_rev, right_clip_usize, CigarOp::SoftClip);
 
     let mut ci = best_i;
     let mut cj = best_j;
@@ -2753,7 +2764,7 @@ fn traceback_banded_gotoh(
             0 => match tb & 0x03 {
                 0 => {
                     if q[ci - 1] != r[cj - 1] && q[ci - 1] != b'N' && r[cj - 1] != b'N' {
-                        mismatches += 1;
+                        mismatches = mismatches.saturating_add(1);
                     }
                     push_cigar(&mut ops_rev, CigarOp::Match(1));
                     ci -= 1;
@@ -2762,7 +2773,7 @@ fn traceback_banded_gotoh(
                 }
                 1 => {
                     if q[ci - 1] != r[cj - 1] && q[ci - 1] != b'N' && r[cj - 1] != b'N' {
-                        mismatches += 1;
+                        mismatches = mismatches.saturating_add(1);
                     }
                     push_cigar(&mut ops_rev, CigarOp::Match(1));
                     ci -= 1;
@@ -2770,14 +2781,14 @@ fn traceback_banded_gotoh(
                 }
                 2 => {
                     push_cigar(&mut ops_rev, CigarOp::Ins(1));
-                    indels += 1;
+                    indels = indels.saturating_add(1);
                     let ext = (tb & (1 << 3)) != 0;
                     ci -= 1;
                     state = if ext { 2 } else { 0 };
                 }
                 _ => {
                     push_cigar(&mut ops_rev, CigarOp::Del(1));
-                    indels += 1;
+                    indels = indels.saturating_add(1);
                     let ext = (tb & (1 << 2)) != 0;
                     cj -= 1;
                     state = if ext { 1 } else { 0 };
@@ -2786,24 +2797,22 @@ fn traceback_banded_gotoh(
             1 => {
                 let ext = (tb & (1 << 2)) != 0;
                 push_cigar(&mut ops_rev, CigarOp::Del(1));
-                indels += 1;
+                indels = indels.saturating_add(1);
                 cj -= 1;
                 state = if ext { 1 } else { 0 };
             }
             _ => {
                 let ext = (tb & (1 << 3)) != 0;
                 push_cigar(&mut ops_rev, CigarOp::Ins(1));
-                indels += 1;
+                indels = indels.saturating_add(1);
                 ci -= 1;
                 state = if ext { 2 } else { 0 };
             }
         }
     }
 
-    let mut left_clip = ci as u16;
-    if left_clip > 0 {
-        ops_rev.push(CigarOp::SoftClip(left_clip));
-    }
+    let mut left_clip = ci.min(u16::MAX as usize) as u16;
+    push_cigar_run(&mut ops_rev, ci, CigarOp::SoftClip);
     ops_rev.reverse();
 
     let mut ref_start = cj;
@@ -3158,5 +3167,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_round3_long_cigar_run_splitting_above_u16_max() {
+        let q = vec![b'A'; 70_000];
+        let r = vec![b'A'; 70_000];
+        let cfg = GotohConfig::default();
+        let hit = extend_ungapped_ascii(&q, &r, 0, &cfg).expect("70kb ungapped match must succeed");
+        assert_eq!(hit.ref_len, 70_000);
+        assert_eq!(hit.score, 140_000);
+        let cigar_sum: usize = hit
+            .cigar
+            .iter()
+            .map(|op| match *op {
+                CigarOp::Match(n) | CigarOp::Ins(n) | CigarOp::Del(n) | CigarOp::SoftClip(n) => {
+                    n as usize
+                }
+            })
+            .sum();
+        assert_eq!(cigar_sum, 70_000);
+        assert_eq!(
+            hit.cigar.as_slice(),
+            &[CigarOp::Match(u16::MAX), CigarOp::Match(4_465)]
+        );
+
+        // Also verify sibling `push_cigar` splits without u16 saturation loss.
+        let mut ops: SmallVec<[CigarOp; 8]> = SmallVec::new();
+        push_cigar(&mut ops, CigarOp::Match(50_000));
+        push_cigar(&mut ops, CigarOp::Match(20_000));
+        assert_eq!(
+            ops.as_slice(),
+            &[CigarOp::Match(u16::MAX), CigarOp::Match(4_465)]
+        );
+
+        // GR4-P1-2: 66,000 mismatches & 66,000 indels saturate to u16::MAX without overflow panic
+        let mm_cfg = GotohConfig {
+            match_score: 10,
+            mismatch_penalty: 1,
+            gap_open: -100,
+            gap_extend: -100,
+            min_score_frac: 0.01,
+            ..Default::default()
+        };
+        let q_mm = vec![b'C'; 66_000];
+        let r_mm = vec![b'A'; 66_000];
+        let mut scratch = GotohScratch::new();
+        let h_mm = extend_banded_gotoh_i32(&q_mm, &r_mm, 0, 2, &mm_cfg, &mut scratch).unwrap();
+        assert_eq!(h_mm.mismatches, u16::MAX);
+
+        let mut q_ind = Vec::with_capacity(132_000);
+        let mut r_ind = Vec::with_capacity(132_000);
+        for _ in 0..33_000 {
+            q_ind.extend_from_slice(b"TAGC");
+            r_ind.extend_from_slice(b"AGCG");
+        }
+        let ind_cfg = GotohConfig {
+            match_score: 10,
+            mismatch_penalty: -50,
+            gap_open: -1,
+            gap_extend: -1,
+            min_score_frac: 0.01,
+            ..Default::default()
+        };
+        let h_ind = extend_banded_gotoh_i32(&q_ind, &r_ind, 0, 4, &ind_cfg, &mut scratch).unwrap();
+        assert_eq!(h_ind.indels, u16::MAX);
     }
 }

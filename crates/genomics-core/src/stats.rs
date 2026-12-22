@@ -19,8 +19,11 @@ pub fn ln_gamma(x: f64) -> f64 {
     const G: f64 = 7.0;
     const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
 
-    if x <= 0.0 || !x.is_finite() {
+    if x.is_nan() || x <= 0.0 {
         return f64::NAN;
+    }
+    if x.is_infinite() {
+        return f64::INFINITY;
     }
     if x < 0.5 {
         return ln_gamma_reflect(x);
@@ -109,17 +112,193 @@ fn digamma_pos(x: f64) -> f64 {
     acc + y.ln() - 0.5 * inv + poly
 }
 
+/// Stirling remainder `delta(x) = ln_gamma(x) - ((x - 0.5) * ln(x) - x + 0.5 * ln(2*pi))`
+/// for `x >= 10.0` (accuracy `< 1e-16`).
+#[inline]
+fn stirling_delta(x: f64) -> f64 {
+    let inv = 1.0 / x;
+    let inv2 = inv * inv;
+    inv * (1.0 / 12.0
+        + inv2
+            * (-1.0 / 360.0
+                + inv2 * (1.0 / 1260.0 + inv2 * (-1.0 / 1680.0 + inv2 * (1.0 / 1188.0)))))
+}
+
+/// Cancellation-free `phi(mu) = mu - ln(1 + mu) >= 0` for `mu > -1.0`.
+#[inline]
+fn phi_mu(mu: f64) -> f64 {
+    if mu.abs() < 0.05 {
+        // Taylor series: mu^2/2 - mu^3/3 + mu^4/4 - ... (error < 1e-18 for |mu| < 0.05)
+        let mut sum = 0.0_f64;
+        let mut term = mu * mu;
+        for k in 2..=16 {
+            let dk = k as f64;
+            if k & 1 == 0 {
+                sum += term / dk;
+            } else {
+                sum -= term / dk;
+            }
+            term *= mu;
+        }
+        sum
+    } else {
+        mu - mu.ln_1p()
+    }
+}
+
+/// Exact `log(-x + a * ln(x) - ln_gamma(a))` without `O(a * ln(a))` cancellation for large `a`.
+#[inline]
+fn gamma_log_pref(a: f64, x: f64) -> f64 {
+    const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
+    if a >= 20.0 {
+        let mu = (x - a) / a;
+        -a * phi_mu(mu) - HALF_LN_2PI + 0.5 * a.ln() - stirling_delta(a)
+    } else {
+        -x + a * x.ln() - ln_gamma(a)
+    }
+}
+
+/// Full-precision `0.5 * erfc(u)` for `u >= 0.0` via `regularized_gamma_q(0.5, u^2)` (< 1e-15).
+#[inline]
+fn half_erfc_pos(u: f64) -> f64 {
+    if u == 0.0 {
+        return 0.5;
+    }
+    let u2 = u * u;
+    if u2 < 1.5 {
+        0.5 * (1.0 - gamma_p_series(0.5, u2))
+    } else {
+        0.5 * gamma_q_cf(0.5, u2)
+    }
+}
+
+/// Temme's uniform asymptotic expansion for `(P(a, x), Q(a, x))` when `a >= 100.0` and
+/// `|x / a - 1.0| <= 0.35`, achieving `< 1e-13` relative accuracy up to `a >= 1e12`.
+fn gamma_pq_temme(a: f64, x: f64) -> (f64, f64) {
+    const C0: [f64; 15] = [
+        -3.333_333_333_333_333e-01,
+        8.333_333_333_333_333e-02,
+        -1.481_481_481_481_481_5e-02,
+        1.157_407_407_407_407_3e-03,
+        3.527_336_860_670_194e-04,
+        -1.787_551_440_329_218e-04,
+        3.919_263_178_522_438e-05,
+        -2.185_448_510_679_992e-06,
+        -1.854_062_210_715_16e-06,
+        8.296_711_340_953_087e-07,
+        -1.766_595_273_682_607_8e-07,
+        6.707_853_543_401_498e-09,
+        1.026_180_978_424_030_9e-08,
+        -4.382_036_018_453_353e-09,
+        9.147_699_582_236_79e-10,
+    ];
+    const C1: [f64; 13] = [
+        -2.962_962_962_962_963e-02,
+        3.472_222_222_222_222e-03,
+        1.410_934_744_268_077_7e-03,
+        -8.937_757_201_646_09e-04,
+        2.351_557_907_113_462_7e-04,
+        -1.529_813_957_475_994_4e-05,
+        -1.483_249_768_572_128e-05,
+        7.467_040_206_857_778e-06,
+        -1.766_595_273_682_608e-06,
+        7.378_638_897_741_648e-08,
+        1.231_417_174_108_837e-07,
+        -5.696_646_823_989_359e-08,
+        1.280_677_941_513_150_7e-08,
+    ];
+    const C2: [f64; 11] = [
+        2.821_869_488_536_155_4e-03,
+        -2.681_327_160_493_827_3e-03,
+        9.406_231_628_453_851e-04,
+        -7.649_069_787_379_973e-05,
+        -8.899_498_611_432_768e-05,
+        5.226_928_144_800_444e-05,
+        -1.413_276_218_946_086_4e-05,
+        6.640_775_007_967_483e-07,
+        1.231_417_174_108_837e-06,
+        -6.266_311_506_388_295e-07,
+        1.536_813_529_815_781e-07,
+    ];
+    const C3: [f64; 9] = [
+        1.881_246_325_690_770_2e-03,
+        -2.294_720_936_213_991_7e-04,
+        -3.559_799_444_573_107e-04,
+        2.613_464_072_400_222e-04,
+        -8.479_657_313_676_519e-05,
+        4.648_542_505_577_238_5e-06,
+        9.851_337_392_870_696e-06,
+        -5.639_680_355_749_465e-06,
+        1.536_813_529_815_780_7e-06,
+    ];
+    const C4: [f64; 7] = [
+        -7.119_598_889_146_215e-04,
+        7.840_392_217_200_666e-04,
+        -3.391_862_925_470_607_4e-04,
+        2.324_271_252_788_619_3e-05,
+        5.910_802_435_722_417_5e-05,
+        -3.947_776_249_024_626e-05,
+        1.229_450_823_852_624_6e-05,
+    ];
+    const C5: [f64; 5] = [
+        -6.783_725_850_941_215e-04,
+        6.972_813_758_365_857e-05,
+        2.364_320_974_288_967e-04,
+        -1.973_888_124_512_313e-04,
+        7.376_704_943_115_748e-05,
+    ];
+
+    #[inline(always)]
+    fn horner(coefs: &[f64], eta: f64) -> f64 {
+        let mut acc = 0.0_f64;
+        for &c in coefs.iter().rev() {
+            acc = acc * eta + c;
+        }
+        acc
+    }
+
+    let mu = (x - a) / a;
+    let phi = phi_mu(mu);
+    let eta = (2.0 * phi).sqrt().copysign(mu);
+    let inv_a = 1.0 / a;
+    let s = horner(&C0, eta)
+        + inv_a
+            * (horner(&C1, eta)
+                + inv_a
+                    * (horner(&C2, eta)
+                        + inv_a
+                            * (horner(&C3, eta)
+                                + inv_a * (horner(&C4, eta) + inv_a * horner(&C5, eta)))));
+    let log_r = -a * phi - stirling_delta(a);
+    let r = (log_r.exp() / (2.0 * PI * a).sqrt()) * s;
+    let u = eta * (0.5 * a).sqrt();
+    if u >= 0.0 {
+        let q = (half_erfc_pos(u) + r).clamp(0.0, 1.0);
+        ((1.0 - q).clamp(0.0, 1.0), q)
+    } else {
+        let p = (half_erfc_pos(-u) - r).clamp(0.0, 1.0);
+        (p, (1.0 - p).clamp(0.0, 1.0))
+    }
+}
+
 /// Lower regularized incomplete gamma function `P(a, x) = gamma(a, x) / Gamma(a)` for `a > 0, x >= 0`.
 ///
-/// Uses the power series expansion when `x < a + 1` and modified Lentz continued fraction
-/// (`1 - Q(a, x)`) when `x >= a + 1`, achieving `< 1e-13` accuracy without `statrs`.
+/// Uses Temme's uniform asymptotic expansion for large `a >= 100` near `x ≈ a`, power series
+/// when `x < a + 1`, and modified Lentz continued fraction (`1 - Q(a, x)`) when `x >= a + 1`,
+/// achieving `< 1e-13` accuracy across small and extreme parameters (`a` up to `>= 1e10`).
 #[inline]
 pub fn regularized_gamma_p(a: f64, x: f64) -> f64 {
-    if a <= 0.0 || x < 0.0 || !a.is_finite() || !x.is_finite() {
+    if a <= 0.0 || x < 0.0 || !a.is_finite() || x.is_nan() {
         return f64::NAN;
     }
     if x == 0.0 {
         return 0.0;
+    }
+    if x.is_infinite() {
+        return 1.0;
+    }
+    if a >= 100.0 && ((x - a) / a).abs() <= 0.35 {
+        return gamma_pq_temme(a, x).0;
     }
     if x < a + 1.0 {
         gamma_p_series(a, x)
@@ -130,15 +309,22 @@ pub fn regularized_gamma_p(a: f64, x: f64) -> f64 {
 
 /// Upper regularized incomplete gamma function `Q(a, x) = 1 - P(a, x)` for `a > 0, x >= 0`.
 ///
-/// Computes directly via modified Lentz continued fraction when `x >= a + 1` to avoid
-/// catastrophic cancellation in extreme upper tails (`< 1e-13` relative accuracy).
+/// Computes directly via Temme's uniform asymptotic expansion (`a >= 100`, `|x/a - 1| <= 0.35`)
+/// or modified Lentz continued fraction when `x >= a + 1` to avoid catastrophic cancellation in
+/// extreme upper tails (`< 1e-13` relative accuracy).
 #[inline]
 pub fn regularized_gamma_q(a: f64, x: f64) -> f64 {
-    if a <= 0.0 || x < 0.0 || !a.is_finite() || !x.is_finite() {
+    if a <= 0.0 || x < 0.0 || !a.is_finite() || x.is_nan() {
         return f64::NAN;
     }
     if x == 0.0 {
         return 1.0;
+    }
+    if x.is_infinite() {
+        return 0.0;
+    }
+    if a >= 100.0 && ((x - a) / a).abs() <= 0.35 {
+        return gamma_pq_temme(a, x).1;
     }
     if x < a + 1.0 {
         (1.0 - gamma_p_series(a, x)).clamp(0.0, 1.0)
@@ -148,9 +334,8 @@ pub fn regularized_gamma_q(a: f64, x: f64) -> f64 {
 }
 
 fn gamma_p_series(a: f64, x: f64) -> f64 {
-    const MAX_ITERS: usize = 500;
+    const MAX_ITERS: usize = 2000;
     const EPS: f64 = 1e-15;
-    let gln = ln_gamma(a);
     let mut ap = a;
     let mut sum = 1.0 / a;
     let mut del = sum;
@@ -162,15 +347,14 @@ fn gamma_p_series(a: f64, x: f64) -> f64 {
             break;
         }
     }
-    let log_pref = -x + a * x.ln() - gln;
+    let log_pref = gamma_log_pref(a, x);
     (sum * log_pref.exp()).clamp(0.0, 1.0)
 }
 
 fn gamma_q_cf(a: f64, x: f64) -> f64 {
-    const MAX_ITERS: usize = 500;
+    const MAX_ITERS: usize = 2000;
     const EPS: f64 = 1e-15;
     const FPMIN: f64 = 1e-300;
-    let gln = ln_gamma(a);
     let mut b = x + 1.0 - a;
     let mut c = 1.0 / FPMIN;
     let mut d = 1.0 / b.max(FPMIN);
@@ -193,7 +377,7 @@ fn gamma_q_cf(a: f64, x: f64) -> f64 {
             break;
         }
     }
-    let log_pref = -x + a * x.ln() - gln;
+    let log_pref = gamma_log_pref(a, x);
     (h * log_pref.exp()).clamp(0.0, 1.0)
 }
 
@@ -226,11 +410,14 @@ pub fn poisson_sf(k: u64, lambda: f64) -> f64 {
 /// Upper-tail chi-square survival function `P(Chi2(df) >= x)` for arbitrary `df > 0`.
 #[inline]
 pub fn chi2_sf(x: f64, df: f64) -> f64 {
-    if !x.is_finite() || !df.is_finite() || df <= 0.0 {
+    if x.is_nan() || !df.is_finite() || df <= 0.0 {
         return f64::NAN;
     }
     if x <= 0.0 {
         return 1.0;
+    }
+    if x.is_infinite() {
+        return 0.0;
     }
     regularized_gamma_q(0.5 * df, 0.5 * x)
 }
@@ -385,6 +572,75 @@ pub fn beta_cdf(x: f64, a: f64, b: f64) -> f64 {
 }
 
 #[inline]
+fn beta_log_bt(x: f64, one_minus_x: f64, a: f64, b: f64) -> f64 {
+    const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
+    if a >= 10.0 && b >= 10.0 {
+        // Exact cancellation-free identity:
+        // ln(x^a * (1-x)^b / B(a,b)) = -0.5*ln(2*pi) + 0.5*ln(a*b/(a+b))
+        //   + (delta(a+b) - delta(a) - delta(b)) - a*phi(u) - b*phi(v)
+        // where u = (x*b - (1-x)*a) / a, v = -(x*b - (1-x)*a) / b.
+        // Near the mode (`|u| < 0.25 && |v| < 0.25`), `phi_mu` avoids `a*ln(...) + b*ln(...)`
+        // cancellation. In the deep tails (`|u| >= 0.25 || |v| >= 0.25`), `1 + u = x*(a+b)/a`
+        // can lose precision in `x*b - (1-x)*a`, so evaluate the identical algebraic form
+        // `a*(ln(x) + ln1p(b/a)) + b*(ln(1-x) + ln1p(a/b))` directly.
+        let diff = x * b - one_minus_x * a;
+        let u = diff / a;
+        let v = -diff / b;
+        let log_pow_term = if u.abs() < 0.25 && v.abs() < 0.25 {
+            -a * phi_mu(u) - b * phi_mu(v)
+        } else {
+            let ln_x = if x < 0.5 { x.ln() } else { (-one_minus_x).ln_1p() };
+            let ln_1mx = if one_minus_x < 0.5 {
+                one_minus_x.ln()
+            } else {
+                (-x).ln_1p()
+            };
+            a * (ln_x + (b / a).ln_1p()) + b * (ln_1mx + (a / b).ln_1p())
+        };
+        -HALF_LN_2PI
+            + 0.5 * (a * (b / (a + b))).ln()
+            + (stirling_delta(a + b) - stirling_delta(a) - stirling_delta(b))
+            + log_pow_term
+    } else if a >= 10.0 && b < 10.0 {
+        // Cancellation-free when `a` is huge and `b` is moderate/small (e.g. F(1, 1e8)):
+        // ln_gamma(a+b) - ln_gamma(a) = b*ln(a) + (b - 0.5)*ln1p(b/a) - a*phi(b/a) + delta(a+b) - delta(a)
+        let r = b / a;
+        let lg_diff = (b - 0.5) * r.ln_1p() - a * phi_mu(r)
+            + (stirling_delta(a + b) - stirling_delta(a));
+        let ln_x = if x < 0.5 { x.ln() } else { (-one_minus_x).ln_1p() };
+        let ln_a_1mx = if one_minus_x < 0.5 {
+            (a * one_minus_x).ln()
+        } else {
+            a.ln() + (-x).ln_1p()
+        };
+        lg_diff - ln_gamma(b) + a * ln_x + b * ln_a_1mx
+    } else if b >= 10.0 && a < 10.0 {
+        let r = a / b;
+        let lg_diff = (a - 0.5) * r.ln_1p() - b * phi_mu(r)
+            + (stirling_delta(a + b) - stirling_delta(b));
+        let ln_1mx = if one_minus_x < 0.5 {
+            one_minus_x.ln()
+        } else {
+            (-x).ln_1p()
+        };
+        let ln_b_x = if x < 0.5 {
+            (b * x).ln()
+        } else {
+            b.ln() + (-one_minus_x).ln_1p()
+        };
+        lg_diff - ln_gamma(a) + b * ln_1mx + a * ln_b_x
+    } else {
+        let ln_x = if x < 0.5 { x.ln() } else { (-one_minus_x).ln_1p() };
+        let ln_1mx = if one_minus_x < 0.5 {
+            one_minus_x.ln()
+        } else {
+            (-x).ln_1p()
+        };
+        ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b) + a * ln_x + b * ln_1mx
+    }
+}
+
+#[inline]
 fn regularized_beta_xy(x: f64, one_minus_x: f64, a: f64, b: f64) -> f64 {
     if x <= 0.0 {
         return 0.0;
@@ -392,13 +648,10 @@ fn regularized_beta_xy(x: f64, one_minus_x: f64, a: f64, b: f64) -> f64 {
     if one_minus_x <= 0.0 {
         return 1.0;
     }
-    let ln_x = if x < 0.5 { x.ln() } else { (-one_minus_x).ln_1p() };
-    let ln_1mx = if one_minus_x < 0.5 {
-        one_minus_x.ln()
-    } else {
-        (-x).ln_1p()
-    };
-    let log_bt = ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b) + a * ln_x + b * ln_1mx;
+    if a == b && x == one_minus_x {
+        return 0.5;
+    }
+    let log_bt = beta_log_bt(x, one_minus_x, a, b);
     let bt = log_bt.exp();
     let use_direct = x < (a + 1.0) / (a + b + 2.0);
     if bt == 0.0 {
@@ -412,7 +665,7 @@ fn regularized_beta_xy(x: f64, one_minus_x: f64, a: f64, b: f64) -> f64 {
 }
 
 fn beta_cf(a: f64, b: f64, x: f64) -> f64 {
-    const MAX_ITERS: usize = 1000;
+    const MAX_ITERS: usize = 10_000;
     const EPS: f64 = 1e-15;
     const FPMIN: f64 = 1e-300;
 
@@ -519,77 +772,147 @@ pub fn beta_inverse_cdf(p: f64, a: f64, b: f64) -> f64 {
     if p == 0.5 && (a - b).abs() == 0.0 {
         return 0.5;
     }
-    // Always solve for the tail in [0, 0.5] so quantiles near 1.0 benefit from full f64
-    // exponent range near 0.0 (exact symmetry: Q(p; a, b) == 1 - Q(1 - p; b, a)).
-    if regularized_beta(0.5, a, b) < p {
-        return 1.0 - beta_inverse_cdf_lower(1.0 - p, b, a);
+    // Check exact closed forms BEFORE reflection so extreme tails with `a == 1` or `b == 1`
+    // (e.g. `p = 1e-100, a = 1000, b = 1`) never suffer `1 - p` rounding to `1.0`.
+    if (b - 1.0).abs() == 0.0 {
+        return if p <= 0.5 {
+            (p.ln() / a).exp().clamp(0.0, 1.0)
+        } else {
+            ((-(1.0 - p)).ln_1p() / a).exp().clamp(0.0, 1.0)
+        };
+    }
+    if (a - 1.0).abs() == 0.0 {
+        return if p <= 0.5 {
+            (-((-p).ln_1p() / b).exp_m1()).clamp(0.0, 1.0)
+        } else {
+            (1.0 - ((1.0 - p).ln() / b).exp()).clamp(0.0, 1.0)
+        };
+    }
+    // Reflect strictly on `p > 0.5` (or `p == 0.5 && a > b`, where `1 - p == 0.5` is exact and
+    // reflection places the median near 0 instead of 1) so `beta_inverse_cdf_lower` always
+    // receives `p in (0, 0.5]` with full exponent precision.
+    if p > 0.5 || (p == 0.5 && a > b) {
+        return (1.0 - beta_inverse_cdf_lower(1.0 - p, b, a)).clamp(0.0, 1.0);
     }
     beta_inverse_cdf_lower(p, a, b)
 }
 
+/// Compute `(ln(I_x(a, b)), d/d(ln x) ln(I_x(a, b)))` without underflow even in extreme tails
+/// (`I_x << 1e-308`).
+#[inline]
+fn ln_regularized_beta_and_deriv(x: f64, one_minus_x: f64, a: f64, b: f64) -> (f64, f64) {
+    if x <= 0.0 {
+        return (f64::NEG_INFINITY, a);
+    }
+    if one_minus_x <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let log_bt = beta_log_bt(x, one_minus_x, a, b);
+    if x < (a + 1.0) / (a + b + 2.0) {
+        let cf = beta_cf(a, b, x);
+        let ln_cdf = log_bt + (cf / a).ln();
+        // Exact identity: x * pdf(x) / I_x(a, b) = (bt / (1 - x)) / (bt * cf / a) = a / ((1 - x) * cf)
+        let deriv = a / (one_minus_x * cf);
+        (ln_cdf, deriv)
+    } else {
+        let q_tail = regularized_beta_xy(one_minus_x, x, b, a);
+        let ln_cdf = if q_tail < 0.5 {
+            (-q_tail).ln_1p()
+        } else {
+            (1.0 - q_tail).max(f64::MIN_POSITIVE).ln()
+        };
+        let log_x_pdf = log_bt - one_minus_x.ln();
+        let deriv = (log_x_pdf - ln_cdf).exp();
+        (ln_cdf, deriv)
+    }
+}
+
 fn beta_inverse_cdf_lower(p: f64, a: f64, b: f64) -> f64 {
-    // Exact closed forms when either shape parameter is 1.
-    if (b - 1.0).abs() == 0.0 {
-        return (p.ln() / a).exp().clamp(0.0, 1.0);
-    }
-    if (a - 1.0).abs() == 0.0 {
-        // 1 - (1 - p)^(1 / b) = -expm1(ln1p(-p) / b)
-        return (-((-p).ln_1p() / b).exp_m1()).clamp(0.0, 1.0);
-    }
     if p == 0.5 && (a - b).abs() == 0.0 {
         return 0.5;
     }
 
+    let ln_p = p.ln();
     let ln_beta = ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b);
 
-    // Initial guess x0 in (0, 0.5].
+    // Tail asymptote: I_x(a, b) ~ x^a / (a * B(a, b)) as x -> 0.
+    let log_x_asymp = (ln_p + a.ln() + ln_beta) / a;
+    let asymp_cand = if log_x_asymp.is_finite() && log_x_asymp < -1e-6 && log_x_asymp > -708.0 {
+        let v = log_x_asymp.exp();
+        if v.is_finite() && v > 0.0 && v < 1.0 {
+            Some(v)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Initial guess x0 in (0, 1). Note `x` can exceed 0.5 even when `p <= 0.5` (e.g., `a >> b`).
     let mut x = if a >= 1.0 && b >= 1.0 {
         let z = normal_inverse_cdf(p);
         let al = (z * z - 3.0) / 6.0;
         let h = 2.0 / (1.0 / (2.0 * a - 1.0) + 1.0 / (2.0 * b - 1.0));
         let w = (z * (h + al).sqrt() / h)
             - (1.0 / (2.0 * b - 1.0) - 1.0 / (2.0 * a - 1.0)) * (al + 5.0 / 6.0 - 2.0 / (3.0 * h));
-        let cand = a / (a + b * (2.0 * w).exp());
-        if cand.is_finite() && cand > 0.0 && cand < 0.5 {
-            cand
+        let cf_cand = a / (a + b * (2.0 * w).exp());
+        let cf_valid = if cf_cand.is_finite() && cf_cand > 0.0 && cf_cand < 1.0 {
+            Some(cf_cand)
         } else {
-            (a / (a + b)).min(0.49)
-        }
-    } else {
-        // Small-shape asymptotic approximation: I_x(a, b) ~ x^a / (a * B(a, b)) near x -> 0.
-        let log_x_asymp = (p.ln() + a.ln() + ln_beta) / a;
-        if log_x_asymp < -708.0 {
-            if regularized_beta(f64::MIN_POSITIVE, a, b) >= p {
-                return 0.0;
+            None
+        };
+        if p < 1e-12 {
+            match (asymp_cand, cf_valid) {
+                (Some(xa), Some(xc)) => {
+                    let ea = (ln_regularized_beta_and_deriv(xa, 1.0 - xa, a, b).0 - ln_p).abs();
+                    let ec = (ln_regularized_beta_and_deriv(xc, 1.0 - xc, a, b).0 - ln_p).abs();
+                    if ea.is_finite() && (!ec.is_finite() || ea <= ec) {
+                        xa
+                    } else {
+                        xc
+                    }
+                }
+                (Some(xa), None) => xa,
+                (None, Some(xc)) => xc,
+                (None, None) => (a / (a + b)).clamp(1e-12, 1.0 - 1e-12),
             }
-            1e-150
-        } else if log_x_asymp < -0.7 {
-            log_x_asymp.exp()
         } else {
-            (a / (a + b)).clamp(1e-12, 0.49)
+            cf_valid
+                .or(asymp_cand)
+                .unwrap_or_else(|| (a / (a + b)).clamp(1e-12, 1.0 - 1e-12))
         }
+    } else if log_x_asymp < -708.0 {
+        if ln_regularized_beta_and_deriv(f64::MIN_POSITIVE, 1.0, a, b).0 >= ln_p {
+            return 0.0;
+        }
+        1e-150
+    } else {
+        asymp_cand.unwrap_or_else(|| (a / (a + b)).clamp(1e-12, 1.0 - 1e-12))
     };
 
     if x <= f64::MIN_POSITIVE {
-        if regularized_beta(f64::MIN_POSITIVE, a, b) >= p {
+        if ln_regularized_beta_and_deriv(f64::MIN_POSITIVE, 1.0, a, b).0 >= ln_p {
             return 0.0;
         }
         x = f64::MIN_POSITIVE.sqrt();
-    } else if x >= 0.5 {
-        x = 0.25;
+    } else if x >= 1.0 {
+        x = 1.0 - 1e-12;
     }
 
     let mut lo = 0.0_f64;
-    let mut hi = 0.5_f64;
-    let tol_p = 1e-14 * p;
+    let mut hi = 1.0_f64;
+    let mut prev_abs_err = f64::INFINITY;
+    let mut stall_steps = 0u32;
 
     for _ in 0..128 {
-        let cdf = regularized_beta(x, a, b);
-        let err = cdf - p;
-        if err == 0.0 || err.abs() <= tol_p {
+        let one_minus_x = 1.0 - x;
+        let (ln_cdf, deriv) = ln_regularized_beta_and_deriv(x, one_minus_x, a, b);
+        let ln_err = ln_cdf - ln_p;
+        let abs_err = ln_err.abs();
+        if ln_err == 0.0 || abs_err <= 1e-14 {
             return x;
         }
-        if err < 0.0 {
+        if ln_err < 0.0 {
             lo = x;
         } else {
             hi = x;
@@ -598,15 +921,26 @@ fn beta_inverse_cdf_lower(p: f64, a: f64, b: f64) -> f64 {
             return 0.5 * (lo + hi);
         }
 
-        // Log-safe Newton-Raphson step using ln(pdf(x)).
-        let log_pdf = (a - 1.0) * x.ln() + (b - 1.0) * (-x).ln_1p() - ln_beta;
-        let newton_cand = if log_pdf.is_finite() {
-            let log_step = err.abs().ln() - log_pdf;
-            if log_step < 700.0 {
-                let step = err.signum() * log_step.exp();
-                x - step
+        if abs_err > 0.5 * prev_abs_err {
+            stall_steps += 1;
+        } else {
+            stall_steps = 0;
+        }
+        prev_abs_err = abs_err;
+
+        // Newton step in log-x / log-probability space: u_next = ln(x) - (ln I_x - ln p) / deriv.
+        let newton_cand = if stall_steps < 2 && ln_err.is_finite() && deriv.is_finite() && deriv > 0.0
+        {
+            let du = ln_err / deriv;
+            if du.abs() < 1e-4 {
+                x * (1.0 - du)
             } else {
-                f64::NAN
+                let next_u = x.ln() - du;
+                if next_u > -708.0 && next_u < 0.0 {
+                    next_u.exp()
+                } else {
+                    f64::NAN
+                }
             }
         } else {
             f64::NAN
@@ -614,22 +948,34 @@ fn beta_inverse_cdf_lower(p: f64, a: f64, b: f64) -> f64 {
 
         let next = if newton_cand.is_finite() && newton_cand > lo && newton_cand < hi {
             newton_cand
-        } else if lo > 0.0 && hi / lo > 1e4 {
-            // Geometric bisection when bracket spans many orders of magnitude.
-            (0.5 * (lo.ln() + hi.ln())).exp()
-        } else if lo == 0.0 && hi > f64::MIN_POSITIVE && a < 0.5 {
-            // Rapidly bracket tiny quantiles near 0 for small `a`.
-            let probe = (0.5 * (hi.ln() + (-708.0_f64))).exp();
-            if probe > lo && probe < hi {
-                probe
-            } else {
-                0.5 * hi
-            }
         } else {
-            0.5 * (lo + hi)
+            stall_steps = 0;
+            if lo > 0.0 && hi / lo > 1.5 {
+                // Geometric bisection when bracket spans wide scales.
+                let mid = (0.5 * (lo.ln() + hi.ln())).exp();
+                if mid > lo && mid < hi {
+                    mid
+                } else {
+                    0.5 * (lo + hi)
+                }
+            } else if lo == 0.0 && hi > f64::MIN_POSITIVE {
+                let target_u = if log_x_asymp.is_finite() && log_x_asymp < hi.ln() {
+                    0.5 * (hi.ln() + log_x_asymp.max(-708.0))
+                } else {
+                    0.5 * (hi.ln() + (-708.0_f64))
+                };
+                let probe = target_u.exp();
+                if probe > lo && probe < hi {
+                    probe
+                } else {
+                    0.5 * hi
+                }
+            } else {
+                0.5 * (lo + hi)
+            }
         };
 
-        if (next - x).abs() <= 1e-14 * x.max(f64::MIN_POSITIVE) && err.abs() <= 1e-12 * p {
+        if (next - x).abs() <= 4.0 * f64::EPSILON * x.max(f64::MIN_POSITIVE) && abs_err <= 1e-11 {
             return next;
         }
         x = next;
@@ -691,18 +1037,20 @@ pub fn log_binomial_pmf(k: u32, n: u32, p: f64) -> f64 {
 /// `I_{1 - p}(n - k_max, k_max + 1)` ([`regularized_beta`]).
 #[inline]
 pub fn binomial_cdf(n: u32, k_max: u32, p: f64) -> f64 {
-    if !p.is_finite() {
+    if !p.is_finite() || !(0.0..=1.0).contains(&p) {
         return f64::NAN;
     }
-    if k_max >= n {
+    if k_max >= n || p == 0.0 {
         return 1.0;
     }
-    let pc = p.clamp(1e-12, 1.0 - 1e-12);
-    let cdf = regularized_beta(1.0 - pc, (n - k_max) as f64, (k_max as f64) + 1.0);
-    if !cdf.is_finite() {
-        return 1e-15;
+    if p == 1.0 {
+        return 0.0;
     }
-    cdf.clamp(1e-15, 1.0)
+    let cdf = regularized_beta_xy(1.0 - p, p, (n - k_max) as f64, (k_max as f64) + 1.0);
+    if !cdf.is_finite() {
+        return 0.0;
+    }
+    cdf.clamp(0.0, 1.0)
 }
 
 /// Exact Beta-Binomial log-PMF parameterized by mean `mu` in `(0, 1)` and overdispersion
@@ -1180,5 +1528,76 @@ mod tests {
         }
         assert!(binomial_cdf(20, 5, f64::NAN).is_nan());
         assert!(log_binomial_pmf(5, 20, f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn test_audit_extreme_tails_temme_gamma_beta_inv_and_boundaries() {
+        // GR-P2-2: extreme boundaries
+        assert_eq!(ln_gamma(f64::INFINITY), f64::INFINITY);
+        assert_eq!(chi2_sf(f64::INFINITY, 1.0), 0.0);
+        assert_eq!(regularized_gamma_p(5.0, f64::INFINITY), 1.0);
+        assert_eq!(regularized_gamma_q(5.0, f64::INFINITY), 0.0);
+        assert_eq!(regularized_beta(0.5, 1e8, 1e8), 0.5);
+        assert!((f_dist_sf(1.0005, 1e8, 1e8) - 6.220_625_758_116_538e-3).abs() < 1e-11);
+        assert_eq!(binomial_cdf(1_000_000_000, 0, 0.0), 1.0);
+        assert_eq!(binomial_cdf(1_000_000_000, 999_999_999, 1.0), 0.0);
+        assert!(binomial_cdf(10, 3, -0.5).is_nan());
+        assert!(binomial_cdf(10, 3, 1.5).is_nan());
+
+        // GR-P0-4: Temme uniform asymptotic expansion for large a / df / lambda up to 1e8
+        assert!((chi2_sf(100.0, 100.0) - 0.481_191_684_528_09).abs() < 1e-11);
+        assert!((chi2_sf(1e5, 1e5) - 0.499_405_291_895_206_7).abs() < 1e-11);
+        assert!((chi2_sf(1e6, 1e6) - 0.499_811_936_803_394_5).abs() < 1e-11);
+        assert!((chi2_sf(1e8, 1e8) - 0.499_981_193_680_546_3).abs() < 1e-11);
+        assert!((poisson_cdf(100_000, 1e5) - 0.500_841_043_099_340_1).abs() < 1e-11);
+        assert!((poisson_sf(100_000, 1e5) - 0.499_158_956_900_659_9).abs() < 1e-11);
+        assert!((poisson_cdf(100_000_000, 1e8) - 0.500_026_596_151_992_7).abs() < 1e-11);
+        assert!((poisson_sf(100_000_000, 1e8) - 0.499_973_403_848_007_2).abs() < 1e-11);
+
+        // GR-P0-3: beta_inverse_cdf extreme tails (closed forms + p > 0.5 reflection + [0, 1] bracket)
+        assert!((beta_inverse_cdf(1e-17, 60.0, 1.0) - 0.520_794_832_859_546_3).abs() < 1e-12);
+        assert!((beta_inverse_cdf(1e-100, 1000.0, 1.0) - 0.794_328_234_724_281_5).abs() < 1e-12);
+        assert!((beta_inverse_cdf(1e-200, 1000.0, 2.0) - 0.627_230_829_476_228_1).abs() < 1e-11);
+        assert!(
+            (beta_inverse_cdf(1.0 - 1e-15, 2.0, 1000.0) - 0.037_469_417_764_888_32).abs() < 1e-11
+        );
+        assert!(
+            (beta_inverse_cdf(1.0 - 1e-15, 0.5, 100.0) - 0.275_986_209_102_702_1).abs() < 1e-11
+        );
+
+        // GR2-P1-2: extreme-tail monotonicity and accuracy for p down to 1e-300, a up to 1e6, b up to 1e6
+        let cases = [
+            (1e-30, 10.0, 1000.0, 4.510_306_231_9e-6_f64),
+            (1e-50, 10.0, 1000.0, 4.508_477_596_2e-8),
+            (1e-100, 10.0, 1000.0, 4.508_459_136_4e-13),
+            (1e-300, 10.0, 1000.0, 4.508_459_136_2e-33),
+            (1e-100, 100.0, 100.0, 2.660_211_283_5e-2),
+            (1e-300, 100.0, 100.0, 2.591_503_618_5e-4),
+            (1e-300, 10.0, 1e6, 4.528_708_308_9e-36),
+        ];
+        for (p, a, b, expected) in cases {
+            let x = beta_inverse_cdf(p, a, b);
+            let rel = (x - expected).abs() / expected;
+            assert!(
+                rel < 1e-10,
+                "beta_inverse_cdf({p:e}, {a}, {b}) = {x:e}, expected {expected:e} (rel={rel:e})"
+            );
+            let rt = regularized_beta(x, a, b);
+            let rt_rel = (rt - p).abs() / p;
+            assert!(
+                rt_rel < 1e-10,
+                "roundtrip regularized_beta({x:e}, {a}, {b}) = {rt:e}, target {p:e} (rel={rt_rel:e})"
+            );
+        }
+        assert!(beta_inverse_cdf(1e-300, 10.0, 1000.0) < beta_inverse_cdf(1e-100, 10.0, 1000.0));
+        assert!(beta_inverse_cdf(1e-300, 100.0, 100.0) < beta_inverse_cdf(1e-100, 100.0, 100.0));
+        // Exact finite-polynomial check for a=1e6, b=10, p=1e-300: ln(I_x) == ln(1e-300)
+        let x_hi = beta_inverse_cdf(1e-300, 1e6, 10.0);
+        let (ln_cdf_hi, _) = ln_regularized_beta_and_deriv(x_hi, 1.0 - x_hi, 1e6, 10.0);
+        assert!(
+            (ln_cdf_hi - (1e-300_f64).ln()).abs() < 1e-8,
+            "ln_cdf_hi={ln_cdf_hi}, target={}",
+            (1e-300_f64).ln()
+        );
     }
 }

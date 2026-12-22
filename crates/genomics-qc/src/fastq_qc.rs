@@ -172,7 +172,7 @@ fn read_leb128_u64(raw: &[u8], pos: &mut usize) -> Result<u64> {
         }
         let b = raw[*pos];
         *pos += 1;
-        if shift >= 64 {
+        if shift >= 64 || (shift == 63 && (b & 0x7E) != 0) {
             return Err(QcError::InvalidParam(
                 "overflow in GQPRB LEB128 varint".into(),
             ));
@@ -230,6 +230,25 @@ impl OwnedKmerQcProbes {
         let _reserved = read_exact(&mut pos, 3)?;
         let num_snp = u32::from_le_bytes(read_exact(&mut pos, 4)?.try_into().unwrap()) as usize;
         let num_sex = u32::from_le_bytes(read_exact(&mut pos, 4)?.try_into().unwrap()) as usize;
+
+        // Bounds-check counts against remaining payload bytes before reserving capacity:
+        // each SNP probe requires >= 4 bytes (1 LEB128 + 2 snp_idx + 1 flags),
+        // each sex probe requires >= 2 bytes (1 LEB128 + 1 class).
+        let rem_bytes = raw.len().saturating_sub(pos);
+        let min_snp_bytes = num_snp
+            .checked_mul(4)
+            .ok_or_else(|| QcError::InvalidParam("GQPRB num_snp overflow".into()))?;
+        let min_sex_bytes = num_sex
+            .checked_mul(2)
+            .ok_or_else(|| QcError::InvalidParam("GQPRB num_sex overflow".into()))?;
+        let min_total = min_snp_bytes
+            .checked_add(min_sex_bytes)
+            .ok_or_else(|| QcError::InvalidParam("GQPRB probe count overflow".into()))?;
+        if min_total > rem_bytes {
+            return Err(QcError::InvalidParam(format!(
+                "truncated GQPRB payload: need >= {min_total} bytes for {num_snp} SNP + {num_sex} sex probes, have {rem_bytes}"
+            )));
+        }
 
         let mut snp_kmers = Vec::with_capacity(num_snp);
         let mut prev = 0u64;
@@ -909,7 +928,7 @@ impl<'a> FastqQcScanner<'a> {
 
             // Coarse-to-fine built-in 17-cassette 21-mer vector screen (first/last 21-mer +
             // stride 16/8/4); any Bloom hit triggers full stride-1 `probe_vector_21mers` below.
-            if valid >= 21 && ((valid & vec_stride_mask) == 5 || i + 1 == len) {
+            if valid >= 21 && (((valid - 21) & vec_stride_mask) == 0 || i + 1 == len) {
                 let fwd21 = fwd & K21_MASK;
                 let rc21 = rc >> 8;
                 vec_hit_bloom |= self.microbial.vector_bloom_contains(fwd21.min(rc21));
@@ -2891,5 +2910,59 @@ mod tests {
         let acc = scanner.new_accum();
         assert_eq!(acc.site_counts.len(), builtin.num_snps());
         assert_eq!(acc.microbial.taxon_reads.len(), 1);
+    }
+
+    #[test]
+    fn test_audit_short_read_36bp_vector_and_gqprb_oom_leb128_guards() {
+        // GR-P0-5: 36 bp short reads in FastqQcScanner (Cas9 + adapter and EGFP w/ 1 error)
+        let scanner = FastqQcScanner::new(FastqQcExternalPanels::default(), 20);
+        let cas9_idx = crate::vector_cassettes::BUILTIN_VECTOR_CASSETTES
+            .iter()
+            .position(|&(n, _, _)| n == "SpCas9_core")
+            .unwrap();
+        let egfp_idx = crate::vector_cassettes::BUILTIN_VECTOR_CASSETTES
+            .iter()
+            .position(|&(n, _, _)| n == "EGFP")
+            .unwrap();
+        let cas9 = crate::vector_cassettes::BUILTIN_VECTOR_CASSETTES[cas9_idx].2;
+        let egfp = crate::vector_cassettes::BUILTIN_VECTOR_CASSETTES[egfp_idx].2;
+        let q36 = vec![b'I'; 36];
+        let adapter = b"AGATCGGAAGA";
+
+        let mut acc1 = scanner.new_accum();
+        let mut acc2 = scanner.new_accum();
+        for i in 0..50 {
+            let off_c = (i * 20) % (cas9.len() - 30);
+            let mut r1 = Vec::with_capacity(36);
+            r1.extend_from_slice(&cas9[off_c..off_c + 25]);
+            r1.extend_from_slice(adapter);
+            scanner.scan_pair_into(&r1, &q36, &[], &[], &mut acc1);
+
+            let off_e = (i * 10) % (egfp.len() - 40);
+            let mut r2 = egfp[off_e..off_e + 36].to_vec();
+            r2[25] = if r2[25] == b'A' { b'C' } else { b'A' };
+            scanner.scan_pair_into(&r2, &q36, &[], &[], &mut acc2);
+        }
+        assert_eq!(acc1.microbial.vector_reads[cas9_idx], 50);
+        assert_eq!(acc2.microbial.vector_reads[egfp_idx], 50);
+
+        // GR-P2-1: OOM guard on huge num_snp/num_sex & non-zero high bits at shift == 63
+        let mut oom_raw = Vec::new();
+        oom_raw.extend_from_slice(b"GQPRB001");
+        oom_raw.extend_from_slice(&1u32.to_le_bytes());
+        oom_raw.push(25);
+        oom_raw.extend_from_slice(&[0, 0, 0]);
+        oom_raw.extend_from_slice(&u32::MAX.to_le_bytes());
+        oom_raw.extend_from_slice(&0u32.to_le_bytes());
+        assert!(OwnedKmerQcProbes::from_bytes(&oom_raw).is_err());
+
+        // 10th byte with bit 1 set (0x02 at shift == 63) overflows u64 -> must be rejected!
+        let bad_leb = [0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        let mut pos = 0;
+        assert!(read_leb128_u64(&bad_leb, &mut pos).is_err());
+        // Exact u64::MAX (0x01 at shift == 63) must succeed!
+        let max_leb = [0xFFu8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+        let mut pos2 = 0;
+        assert_eq!(read_leb128_u64(&max_leb, &mut pos2).unwrap(), u64::MAX);
     }
 }

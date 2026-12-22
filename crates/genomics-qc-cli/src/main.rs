@@ -139,7 +139,7 @@ struct Cli {
         long = "fp-sites",
         num_args = 1..,
         value_name = "PATH",
-        conflicts_with_all = ["cohort", "batch"]
+        conflicts_with_all = ["cohort", "batch", "json", "fail_on_hold", "expect_line", "expect_sex"]
     )]
     fp_sites: Option<Vec<PathBuf>>,
 
@@ -150,7 +150,7 @@ struct Cli {
         long = "cohort",
         num_args = 1..,
         value_name = "PATH",
-        conflicts_with_all = ["r1", "r2", "interleaved", "fp_sites", "batch"]
+        conflicts_with_all = ["r1", "r2", "interleaved", "fp_sites", "batch", "expect_line", "expect_sex"]
     )]
     cohort: Option<Vec<PathBuf>>,
 
@@ -375,9 +375,14 @@ fn discover_fp_sites_inputs(inputs: &[PathBuf]) -> Result<Vec<RescoreItem>, Box<
                 .map_err(|e| format!("failed to open --fp-sites input {}: {e}", inp.display()))?;
             let br = BufReader::new(f);
             let manifest_dir = inp.parent().unwrap_or_else(|| Path::new(""));
-            for line_res in br.lines() {
+            for (li, line_res) in br.lines().enumerate() {
                 let line = line_res?;
-                let s = line.trim();
+                let trimmed = line.trim();
+                let s = if li == 0 {
+                    trimmed.strip_prefix('\u{feff}').unwrap_or(trimmed).trim()
+                } else {
+                    trimmed
+                };
                 if s.is_empty() || s.starts_with('#') {
                     continue;
                 }
@@ -680,6 +685,13 @@ fn norm_sex_token(s: &str) -> Option<&'static str> {
     }
 }
 
+fn is_ambiguous_or_mixed_sex(obs_sex: &str) -> bool {
+    matches!(
+        obs_sex,
+        "Ambiguous_XX_XY" | "XXY_or_Mixed_Sex" | "Mixed_Sex_or_ChrY_Loss"
+    )
+}
+
 fn evaluate_verdict(
     report: &FastqQcReport,
     expect_line: Option<&str>,
@@ -771,7 +783,7 @@ fn evaluate_verdict(
         if let Some(exp_sex) = norm_sex_token(exp_sex_raw) {
             let obs_sex = report.sex.inferred_sex;
             let obs_norm = norm_sex_token(obs_sex);
-            if obs_sex == "Ambiguous_XX_XY" {
+            if is_ambiguous_or_mixed_sex(obs_sex) {
                 holds.push(format!(
                     "expected_sex_mismatch:expected={exp_sex},observed={obs_sex}"
                 ));
@@ -783,8 +795,11 @@ fn evaluate_verdict(
                 }
             }
         }
-    } else if report.sex.inferred_sex == "Ambiguous_XX_XY" {
-        disclosures.push("sex_ambiguous_xx_xy".to_owned());
+    } else if is_ambiguous_or_mixed_sex(report.sex.inferred_sex) {
+        disclosures.push(format!(
+            "sex_{}",
+            report.sex.inferred_sex.to_ascii_lowercase()
+        ));
     }
 
     let verdict = if !holds.is_empty() {
@@ -939,12 +954,20 @@ fn parse_batch_manifest(
         p
     };
 
+    let mut seen_non_comment = false;
     for (li, line_res) in BufReader::new(f).lines().enumerate() {
         let raw = line_res?;
-        let s = raw.trim();
+        let trimmed = raw.trim();
+        let s = if li == 0 {
+            trimmed.strip_prefix('\u{feff}').unwrap_or(trimmed).trim()
+        } else {
+            trimmed
+        };
         if s.is_empty() || s.starts_with('#') {
             continue;
         }
+        let is_first_data_or_header = !seen_non_comment;
+        seen_non_comment = true;
         let cols: Vec<&str> = s.split('\t').map(str::trim).collect();
         if cols.len() < 2 {
             return Err(format!(
@@ -955,7 +978,7 @@ fn parse_batch_manifest(
         }
         let c0 = cols[0].to_ascii_lowercase();
         let c1 = cols[1].to_ascii_lowercase();
-        if li == 0
+        if is_first_data_or_header
             && (c0 == "sample" || c0 == "sample_name" || c0 == "id")
             && (c1 == "r1" || c1 == "fastq" || c1 == "fastq_1" || c1 == "path" || c1 == "input")
         {
@@ -998,6 +1021,15 @@ fn parse_batch_manifest(
             .filter(|v| !v.is_empty() && *v != ".")
             .map(ToOwned::to_owned)
             .or_else(|| default_expect_sex.map(ToOwned::to_owned));
+        if let Some(ref es) = expect_sex {
+            if norm_sex_token(es).is_none() {
+                return Err(format!(
+                    "invalid expect_sex {es:?} on --batch manifest row {} (expected Female, Male, F, M, XX, or XY)",
+                    li + 1
+                )
+                .into());
+            }
+        }
 
         jobs.push(BatchJob {
             sample_name,
@@ -1016,6 +1048,14 @@ fn parse_batch_manifest(
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let t0 = Instant::now();
     let cli = Cli::parse();
+    if let Some(ref exp_sex) = cli.expect_sex {
+        if norm_sex_token(exp_sex).is_none() {
+            return Err(format!(
+                "invalid --expect-sex {exp_sex:?} (expected Female, Male, F, M, XX, or XY)"
+            )
+            .into());
+        }
+    }
     let threads = cli.threads.max(1);
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
@@ -1038,8 +1078,26 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             ..CohortQcConfig::default()
         };
         let stats = run_cohort_qc(&all_inputs, &cli.out, &cfg)?;
+        let cohort_verdict = if stats.num_flagged_swaps > 0 {
+            "HOLD"
+        } else {
+            "PASS"
+        };
+        if cli.json {
+            let json_path = PathBuf::from(format!("{}.cohort.json", cli.out.display()));
+            let jstr = format!(
+                "{{\n  \"tool\": \"genomics-qc\",\n  \"version\": \"{}\",\n  \"mode\": \"cohort\",\n  \"verdict\": \"{cohort_verdict}\",\n  \"num_samples\": {},\n  \"num_fp_samples\": {},\n  \"num_pairs_tested\": {},\n  \"num_same_donor_pairs\": {},\n  \"num_flagged_swaps\": {}\n}}\n",
+                env!("CARGO_PKG_VERSION"),
+                stats.num_samples,
+                stats.num_fp_samples,
+                stats.num_pairs_tested,
+                stats.num_same_donor_pairs,
+                stats.num_flagged_swaps,
+            );
+            std::fs::write(&json_path, jstr)?;
+        }
         eprintln!(
-            "[genomics-qc] cohort samples={} fp_samples={} pairs={} same_donor={} flagged_swaps={} threads={} elapsed={:.2}s -> {}.cohort_{{qc,kinship,swaps,clusters}}.tsv",
+            "[genomics-qc] cohort verdict={cohort_verdict} samples={} fp_samples={} pairs={} same_donor={} flagged_swaps={} threads={} elapsed={:.2}s -> {}.cohort_{{qc,kinship,swaps,clusters}}.tsv",
             stats.num_samples,
             stats.num_fp_samples,
             stats.num_pairs_tested,
@@ -1049,7 +1107,11 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             t0.elapsed().as_secs_f64(),
             cli.out.display(),
         );
-        return Ok(ExitCode::SUCCESS);
+        return Ok(if cli.fail_on_hold && stats.num_flagged_swaps > 0 {
+            ExitCode::from(2)
+        } else {
+            ExitCode::SUCCESS
+        });
     }
 
     // Optionally open external .gann/.lann companion DB

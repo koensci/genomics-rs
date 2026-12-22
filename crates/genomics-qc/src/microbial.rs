@@ -195,11 +195,21 @@ impl OwnedMicrobialPanel {
             )));
         }
         let k = read_exact(&mut pos, 1)?[0] as usize;
+        if !(15..=25).contains(&k) {
+            return Err(QcError::InvalidParam(format!(
+                "unsupported GQMCR k={k} (expected 15..=25)"
+            )));
+        }
         let stride_shift = read_exact(&mut pos, 1)?[0];
+        if stride_shift > 12 {
+            return Err(QcError::InvalidParam(format!(
+                "unsupported GQMCR stride_shift={stride_shift} (expected <= 12)"
+            )));
+        }
         let num_taxa = u16::from_le_bytes(read_exact(&mut pos, 2)?.try_into().unwrap()) as usize;
         let num_kmers = u32::from_le_bytes(read_exact(&mut pos, 4)?.try_into().unwrap()) as usize;
 
-        let mut taxa = Vec::with_capacity(num_taxa);
+        let mut taxa = Vec::with_capacity(num_taxa.min(raw.len().saturating_sub(pos) / 9 + 1));
         for _ in 0..num_taxa {
             let nlen = u16::from_le_bytes(read_exact(&mut pos, 2)?.try_into().unwrap()) as usize;
             let name = std::str::from_utf8(read_exact(&mut pos, nlen)?)
@@ -219,7 +229,10 @@ impl OwnedMicrobialPanel {
             });
         }
 
-        let low32_bytes = read_exact(&mut pos, num_kmers * 4)?;
+        let low32_len = num_kmers
+            .checked_mul(4)
+            .ok_or_else(|| QcError::InvalidParam("GQMCR num_kmers overflow".into()))?;
+        let low32_bytes = read_exact(&mut pos, low32_len)?;
         let quot_len = u32::from_le_bytes(read_exact(&mut pos, 4)?.try_into().unwrap()) as usize;
         let quot_bits = read_exact(&mut pos, quot_len)?;
         let taxon_payload = if version == GQMCR_VERSION_V1 {
@@ -228,6 +241,12 @@ impl OwnedMicrobialPanel {
             read_exact(&mut pos, num_kmers)?
         };
 
+        let max_kmer: u64 = 1u64 << (2 * k);
+        let max_q: u64 = if 2 * k > 32 {
+            1u64 << (2 * k - 32)
+        } else {
+            1u64
+        };
         let mut kmers = Vec::with_capacity(num_kmers);
         let mut prev = 0u64;
         let mut q_byte_idx = 0usize;
@@ -252,8 +271,22 @@ impl OwnedMicrobialPanel {
                     break;
                 }
                 q += 1;
+                if q >= max_q {
+                    return Err(QcError::InvalidParam(
+                        "GQMCR Golomb-Rice quotient exceeds 2*k-bit k-mer range".into(),
+                    ));
+                }
             }
-            let km = prev + ((q << 32) | lo);
+            let delta = (q << 32) | lo;
+            let km = prev
+                .checked_add(delta)
+                .ok_or_else(|| QcError::InvalidParam("GQMCR k-mer delta overflow".into()))?;
+            if km >= max_kmer {
+                return Err(QcError::InvalidParam(format!(
+                    "GQMCR decoded k-mer {km:#x} exceeds {}-bit range for k={k}",
+                    2 * k
+                )));
+            }
             prev = km;
 
             let tc: u16 = if version == GQMCR_VERSION_V1 {
@@ -276,6 +309,19 @@ impl OwnedMicrobialPanel {
                     other => other as u16,
                 }
             };
+            let tc_valid = (tc as usize) < num_taxa
+                || matches!(
+                    tc,
+                    TAXON_SHARED_MYCOPLASMA
+                        | TAXON_SHARED_VIRUS
+                        | TAXON_SHARED_CROSS_SPECIES
+                        | TAXON_SHARED_BACTERIA
+                );
+            if !tc_valid {
+                return Err(QcError::InvalidParam(format!(
+                    "invalid GQMCR taxon code {tc} (num_taxa={num_taxa})"
+                )));
+            }
             kmers.push(pack_microbial_entry(km, tc));
         }
 
@@ -897,7 +943,10 @@ impl<'a> MicrobialScreenIndex<'a> {
                     let rc_all = rc | (p_rc << 48);
 
                     if short_read {
+                        // Probe at +1 (exact stride-4 from valid=21) and +4 within the 8-base chunk.
+                        let c21_first = ((fwd_all >> 14) & K21_MASK).min((rc_all >> 8) & K21_MASK);
                         let c21_mid = ((fwd_all >> 8) & K21_MASK).min((rc_all >> 14) & K21_MASK);
+                        vec_hit_bloom |= vec_bloom.contains_mixed(mix64(c21_first));
                         vec_hit_bloom |= vec_bloom.contains_mixed(mix64(c21_mid));
                     }
                     chunk_parity = chunk_parity.wrapping_add(1);
@@ -973,7 +1022,7 @@ impl<'a> MicrobialScreenIndex<'a> {
             rc = (rc_25 >> 2) & PREV24_MASK;
             valid += 1;
 
-            if valid >= 21 && ((valid & scalar_vec_mask) == 5 || i == len) {
+            if valid >= 21 && (((valid - 21) & scalar_vec_mask) == 0 || i == len) {
                 let c21 = (fwd_25 & K21_MASK).min(rc_25 >> 8);
                 vec_hit_bloom |= vec_bloom.contains_mixed(mix64(c21));
                 if i == len {
@@ -2337,5 +2386,76 @@ mod tests {
         {
             assert_eq!(a, b);
         }
+    }
+
+    #[test]
+    fn test_audit_short_read_36bp_vector_and_gqmcr_malformed_bounds() {
+        // GR-P0-5: 36 bp short reads (both clean warmup and leading-N scalar paths) must hit 50/50!
+        let screen = builtin_microbial_screen();
+        let cas9_idx = BUILTIN_VECTOR_CASSETTES
+            .iter()
+            .position(|&(n, _, _)| n == "SpCas9_core")
+            .unwrap();
+        let egfp_idx = BUILTIN_VECTOR_CASSETTES
+            .iter()
+            .position(|&(n, _, _)| n == "EGFP")
+            .unwrap();
+        let cas9 = BUILTIN_VECTOR_CASSETTES[cas9_idx].2;
+        let egfp = BUILTIN_VECTOR_CASSETTES[egfp_idx].2;
+        let adapter = b"AGATCGGAAGA";
+
+        let mut acc_cas = MicrobialAccum::new(screen.num_taxa());
+        let mut acc_egfp = MicrobialAccum::new(screen.num_taxa());
+        for i in 0..50 {
+            let off_c = (i * 20) % (cas9.len() - 30);
+            let mut rc = Vec::with_capacity(36);
+            rc.extend_from_slice(&cas9[off_c..off_c + 25]);
+            rc.extend_from_slice(adapter);
+            screen.screen_unmapped_pair(&rc, &[], &mut acc_cas);
+
+            let off_e = (i * 10) % (egfp.len() - 40);
+            let mut re = Vec::with_capacity(36);
+            re.push(b'N');
+            re.extend_from_slice(&egfp[off_e..off_e + 25]);
+            re.extend_from_slice(&adapter[..10]);
+            screen.screen_unmapped_pair(&re, &[], &mut acc_egfp);
+        }
+        assert_eq!(acc_cas.vector_reads[cas9_idx], 50);
+        assert_eq!(acc_egfp.vector_reads[egfp_idx], 50);
+
+        // GR-P1-5: Malformed GQMCR Golomb-Rice overflow, bad k/stride_shift, and OOB taxon code
+        let make_gqmcr = |k: u8, stride: u8, qb: &[u8], tc: u8| -> Vec<u8> {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(b"GQMCR001");
+            raw.extend_from_slice(&2u32.to_le_bytes());
+            raw.push(k);
+            raw.push(stride);
+            raw.extend_from_slice(&1u16.to_le_bytes());
+            raw.extend_from_slice(&2u32.to_le_bytes());
+            raw.extend_from_slice(&4u16.to_le_bytes());
+            raw.extend_from_slice(b"Test");
+            raw.extend_from_slice(&3u16.to_le_bytes());
+            raw.extend_from_slice(b"ACC");
+            raw.push(0);
+            raw.extend_from_slice(&100u32.to_le_bytes());
+            raw.extend_from_slice(&100u32.to_le_bytes());
+            raw.extend_from_slice(&0u32.to_le_bytes());
+            raw.extend_from_slice(&(qb.len() as u32).to_le_bytes());
+            raw.extend_from_slice(qb);
+            raw.extend_from_slice(&[0u8, tc]);
+            raw
+        };
+        // Huge quotient (52-bit wraparound attack)
+        let mut huge_qb = Vec::with_capacity(131_075);
+        huge_qb.push(0xFD);
+        huge_qb.extend(std::iter::repeat_n(0xFFu8, 131_071));
+        huge_qb.push(0x01);
+        assert!(OwnedMicrobialPanel::from_bytes(&make_gqmcr(25, 5, &huge_qb, 0)).is_err());
+        // Invalid k (< 15 or > 25) and stride_shift (> 12)
+        assert!(OwnedMicrobialPanel::from_bytes(&make_gqmcr(10, 5, &[0x00], 0)).is_err());
+        assert!(OwnedMicrobialPanel::from_bytes(&make_gqmcr(30, 5, &[0x00], 0)).is_err());
+        assert!(OwnedMicrobialPanel::from_bytes(&make_gqmcr(25, 13, &[0x00], 0)).is_err());
+        // Out-of-range taxon code (tc=5 with num_taxa=1)
+        assert!(OwnedMicrobialPanel::from_bytes(&make_gqmcr(25, 5, &[0x00], 5)).is_err());
     }
 }

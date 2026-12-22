@@ -17,8 +17,19 @@ pub const BGZF_EOF_BLOCK: [u8; 28] = [
 ];
 
 /// Compress a single `<= BGZF_MAX_BLOCK_SIZE` slice into a complete SAMv1-compliant BGZF block.
+///
+/// Automatically falls back to a stored DEFLATE block (`Compression::none()`) if fast compression
+/// expands an incompressible high-entropy payload past the 64 KiB SAMv1 `BSIZE` limit.
 pub fn compress_bgzf_block(raw: &[u8], level: Compression) -> std::io::Result<Vec<u8>> {
-    debug_assert!(raw.len() <= BGZF_MAX_BLOCK_SIZE);
+    if raw.len() > BGZF_MAX_BLOCK_SIZE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "BGZF raw block size {} exceeds BGZF_MAX_BLOCK_SIZE ({BGZF_MAX_BLOCK_SIZE})",
+                raw.len()
+            ),
+        ));
+    }
     let isize_val = raw.len() as u32;
     let crc = crc32fast::hash(raw);
     let mut comp = Compress::new(level, false);
@@ -26,10 +37,20 @@ pub fn compress_bgzf_block(raw: &[u8], level: Compression) -> std::io::Result<Ve
     let status = comp
         .compress(raw, &mut out[18..], FlushCompress::Finish)
         .map_err(|e| std::io::Error::other(format!("BGZF deflate error: {e}")))?;
-    if status != flate2::Status::StreamEnd {
-        return Err(std::io::Error::other("BGZF deflate did not finish cleanly"));
+    let mut cdata_len = comp.total_out() as usize;
+    if status != flate2::Status::StreamEnd || 26 + cdata_len - 1 > u16::MAX as usize {
+        // Fallback to stored DEFLATE block (`Compression::none()`): guaranteed <= raw.len() + 10 bytes.
+        let mut stored = Compress::new(Compression::none(), false);
+        let st2 = stored
+            .compress(raw, &mut out[18..], FlushCompress::Finish)
+            .map_err(|e| std::io::Error::other(format!("BGZF stored deflate error: {e}")))?;
+        if st2 != flate2::Status::StreamEnd {
+            return Err(std::io::Error::other(
+                "BGZF stored deflate did not finish cleanly",
+            ));
+        }
+        cdata_len = stored.total_out() as usize;
     }
-    let cdata_len = comp.total_out() as usize;
     let bsize = u16::try_from(26 + cdata_len - 1)
         .map_err(|_| std::io::Error::other("BGZF block exceeds 64 KiB BSIZE limit"))?;
     out[0] = 31;
@@ -94,10 +115,19 @@ impl<W: Write> BgzfWriter<W> {
             .comp
             .compress(&self.buf, &mut self.comp_buf, FlushCompress::Finish)
             .map_err(|e| std::io::Error::other(format!("BGZF deflate error: {e}")))?;
-        if status != flate2::Status::StreamEnd {
-            return Err(std::io::Error::other("BGZF deflate did not finish cleanly"));
+        let mut cdata_len = self.comp.total_out() as usize;
+        if status != flate2::Status::StreamEnd || 26 + cdata_len - 1 > u16::MAX as usize {
+            let mut stored = Compress::new(Compression::none(), false);
+            let st2 = stored
+                .compress(&self.buf, &mut self.comp_buf, FlushCompress::Finish)
+                .map_err(|e| std::io::Error::other(format!("BGZF stored deflate error: {e}")))?;
+            if st2 != flate2::Status::StreamEnd {
+                return Err(std::io::Error::other(
+                    "BGZF stored deflate did not finish cleanly",
+                ));
+            }
+            cdata_len = stored.total_out() as usize;
         }
-        let cdata_len = self.comp.total_out() as usize;
         let bsize = u16::try_from(26 + cdata_len - 1)
             .map_err(|_| std::io::Error::other("BGZF block exceeds 64 KiB BSIZE limit"))?;
 
@@ -256,5 +286,45 @@ mod tests {
         let mut decoded2 = Vec::new();
         dec2.read_to_end(&mut decoded2).unwrap();
         assert_eq!(decoded2, b"chr1\t10\t20\n");
+    }
+
+    #[test]
+    fn test_bgzf_incompressible_fast_fallback_and_oversized_reject() {
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let rand_full: Vec<u8> = (0..BGZF_MAX_BLOCK_SIZE)
+            .map(|_| {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (rng >> 32) as u8
+            })
+            .collect();
+
+        for level in [
+            Compression::none(),
+            Compression::fast(),
+            Compression::default(),
+            Compression::best(),
+        ] {
+            let blk = compress_bgzf_block(&rand_full, level).expect("incompressible block ok");
+            assert!(blk.len() <= u16::MAX as usize + 1);
+            let mut dec = MultiGzDecoder::new(&blk[..]);
+            let mut back = Vec::new();
+            dec.read_to_end(&mut back).unwrap();
+            assert_eq!(back, rand_full);
+
+            let mut out = Vec::new();
+            {
+                let mut bw = BgzfWriter::new(&mut out, level);
+                bw.write_all(&rand_full).unwrap();
+                bw.finish().unwrap();
+            }
+            let mut dec2 = MultiGzDecoder::new(&out[..]);
+            let mut back2 = Vec::new();
+            dec2.read_to_end(&mut back2).unwrap();
+            assert_eq!(back2, rand_full);
+        }
+
+        // Oversized input past BGZF_MAX_BLOCK_SIZE must return a clean InvalidInput error.
+        let oversized = vec![b'A'; BGZF_MAX_BLOCK_SIZE + 1];
+        assert!(compress_bgzf_block(&oversized, Compression::fast()).is_err());
     }
 }

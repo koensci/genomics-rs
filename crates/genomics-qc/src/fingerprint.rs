@@ -419,10 +419,7 @@ impl BbParams {
 ///   `(1,0)/(1,1)/(1,2)`: `0.65 * BB(p, rho) + 0.35 * BB(p, max(rho, 0.07))`.
 /// - **Profile MLE over `rho`**: automatically adapts across clean DNA, aneuploid cancer lines,
 ///   and DE/ASE RNA-seq without fixed-variance collapse or spread bias.
-fn estimate_ref_free_contam_stage2(
-    all_sites: &[(u32, u32, f64)],
-    eps: f64,
-) -> Option<f64> {
+fn estimate_ref_free_contam_stage2(all_sites: &[(u32, u32, f64)], eps: f64) -> Option<f64> {
     const RHO_PURE: f64 = 0.003;
     const RHO_HET_TAIL: f64 = 0.070;
     const RHO_GRID: [f64; 5] = [0.003, 0.008, 0.020, 0.045, 0.085];
@@ -726,13 +723,20 @@ fn estimate_ref_free_contam_stage2(
 /// - **Stage 1 (aneuploidy-safe clean gate):** truncation-conditioned 3-component contaminant
 ///   genotype mixture MLE inside the homozygous band (`vaf <= 0.25 || vaf >= 0.75`) with a 2%
 ///   uniform outlier floor. Keeps pure diploid and triploid/aneuploid lines (`1:2`/`2:1` hets at
-///   `VAF ≈ 0.33/0.67`) cleanly at `~0%`.
+///   `VAF ≈ 0.33/0.67`, pentaploid `2:3` at `0.40/0.60`, and partial-triploid mixtures) cleanly at
+///   `~0%`.
 /// - **Stage 2 (high-contamination full-spectrum refinement):** triggered only when Stage 1
-///   detects substantial contamination (`stage1_alpha >= 0.08`, or severe homozygous-band
-///   depletion paired with `stage1_alpha >= 0.05`). Fits a full-spectrum 3×3 HWE Beta-Binomial
-///   mixture across all covered autosomal sites with ploidy-/ASE-aware component overdispersion,
-///   blending smoothly over `[0.08, 0.16]` to eliminate truncation saturation/dip above 20% while
-///   tracking monotonically up to `0.50`.
+///   detects substantial contamination (`stage1_alpha >= 0.08`, homozygous-band depletion paired
+///   with `stage1_alpha >= 0.05`, or severe homozygous-band depletion `obs_hom / exp_hom < 0.55`).
+///   Fits a full-spectrum 3×3 HWE Beta-Binomial mixture across all covered autosomal sites with
+///   ploidy-/ASE-aware component overdispersion, blending smoothly over `[0.08, 0.16]` to eliminate
+///   truncation saturation/dip above 20% while tracking monotonically up to `0.50`.
+///
+/// **Identifiability note:** Without external genotypes or chromosome segmentation, a
+/// single-sample site-independent `35%–50%` mixture of two near-haploid (`F_LOH >= 0.90`) lines
+/// produces the same `{0, alpha, 1 - alpha, 1}` VAF spectrum as a pure aneuploid genome with
+/// allelic ratio `p = alpha` and is therefore structurally non-identifiable reference-free
+/// (panel cell lines in this regime are still caught by the 2-line DepMap mixture solver).
 ///
 /// Accepts `&[SiteCounts]` + per-site population MAFs (`&[f32]`) on autosomal sites (`!is_chrx`).
 pub fn estimate_ref_free_contam(
@@ -1036,17 +1040,25 @@ pub fn estimate_ref_free_contam(
 
     // Stage 2: Full-spectrum 3×3 Wright-LOH Beta-Binomial refinement when Stage 1 detects
     // substantial contamination (`stage1_alpha >= 0.08`), homozygous-band depletion paired with
-    // elevated Stage 1 minor reads (`stage1_alpha >= 0.05` and `obs_hom / exp_hom < 0.75`), or
-    // shallow-depth elevated signal (`stage1_alpha >= 0.04 && med_dp <= 15`, cross-checking
-    // truncated HOM_BAND against the full 0..1 spectrum so extreme-aneuploidy/ASCA chromatin
-    // libraries cannot false-positive).
+    // elevated Stage 1 minor reads (`stage1_alpha >= 0.05` and `obs_hom / exp_hom < 0.75`),
+    // severe homozygous-band depletion (`obs_hom / exp_hom < 0.55`, catching 40–50% mixtures
+    // whose minor-bearing homs migrated out of `HOM_BAND` leaving `stage1_alpha < 0.05`, gated by
+    // Stage 2's `best_ll - best_ll0 >= 3.0` LRT), or shallow-depth elevated signal
+    // (`stage1_alpha >= 0.04 && med_dp <= 15`, cross-checking truncated HOM_BAND against the full
+    // 0..1 spectrum so extreme-aneuploidy/ASCA chromatin libraries cannot false-positive).
     let depl_ratio = (n_tested as f64) / exp_hom_sum.max(1.0);
-    let hom_depleted = all_sites.len() >= 25 && depl_ratio < 0.75 && stage1_alpha >= 0.05;
+    let extreme_hom_depleted = all_sites.len() >= 25 && depl_ratio < 0.55;
+    let hom_depleted =
+        extreme_hom_depleted || (all_sites.len() >= 25 && depl_ratio < 0.75 && stage1_alpha >= 0.05);
     let shallow_crosscheck = stage1_alpha >= 0.04 && med_dp <= 15;
+    let mut used_stage2 = false;
     let best_alpha = if shallow_crosscheck {
         if let Some(stage2_alpha) = estimate_ref_free_contam_stage2(&all_sites, eps) {
+            used_stage2 = true;
             if stage2_alpha < 0.02 {
                 stage2_alpha
+            } else if extreme_hom_depleted && stage1_alpha < 0.05 {
+                stage2_alpha.clamp(0.0, 0.50)
             } else if stage1_alpha >= STAGE2_LO || hom_depleted {
                 let w_alpha =
                     ((stage1_alpha - STAGE2_LO) / (STAGE2_HI - STAGE2_LO)).clamp(0.0, 1.0);
@@ -1065,14 +1077,20 @@ pub fn estimate_ref_free_contam(
         }
     } else if stage1_alpha >= STAGE2_LO || hom_depleted {
         if let Some(stage2_alpha) = estimate_ref_free_contam_stage2(&all_sites, eps) {
-            let w_alpha = ((stage1_alpha - STAGE2_LO) / (STAGE2_HI - STAGE2_LO)).clamp(0.0, 1.0);
-            let w_depl = if hom_depleted {
-                ((0.75 - depl_ratio) / 0.25).clamp(0.0, 1.0)
+            used_stage2 = true;
+            if extreme_hom_depleted && stage1_alpha < 0.05 {
+                stage2_alpha.clamp(0.0, 0.50)
             } else {
-                0.0
-            };
-            let w = w_alpha.max(w_depl);
-            ((1.0 - w) * stage1_alpha + w * stage2_alpha).clamp(0.0, 0.50)
+                let w_alpha =
+                    ((stage1_alpha - STAGE2_LO) / (STAGE2_HI - STAGE2_LO)).clamp(0.0, 1.0);
+                let w_depl = if hom_depleted {
+                    ((0.75 - depl_ratio) / 0.25).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let w = w_alpha.max(w_depl);
+                ((1.0 - w) * stage1_alpha + w * stage2_alpha).clamp(0.0, 0.50)
+            }
         } else {
             stage1_alpha
         }
@@ -1080,7 +1098,12 @@ pub fn estimate_ref_free_contam(
         stage1_alpha
     };
 
-    let status = if n_tested < MIN_SITES_STATUS {
+    let eff_sites_tested = if used_stage2 {
+        all_sites.len()
+    } else {
+        n_tested
+    };
+    let status = if eff_sites_tested < MIN_SITES_STATUS {
         "Insufficient"
     } else if best_alpha >= 0.05 {
         "Contaminated"
@@ -1092,7 +1115,7 @@ pub fn estimate_ref_free_contam(
 
     RefFreeContamReport {
         estimated_alpha: best_alpha,
-        hom_sites_tested: n_tested,
+        hom_sites_tested: eff_sites_tested,
         hom_sites_with_minor: hom_with_minor,
         mean_hom_minor_frac: minor_frac_sum / (n_tested as f64),
         status,
@@ -6407,5 +6430,183 @@ mod tests {
             hd_dist >= 98,
             "expected >= 98/100 unrelated high-depth swaps detected as Distinct, got {hd_dist}/100"
         );
+    }
+
+    #[test]
+    fn test_audit_contam_deadzone_10_14_monotonic_and_extreme_depletion_zero_fp() {
+        let n_snps = 100usize;
+        let mafs = vec![0.45f32; n_snps];
+        let is_x = vec![false; n_snps];
+
+        // 1. GR-P1-1: Monotonic "Contaminated" across n_hom_band = 8..=16 (no 10..=14 dead zone!)
+        for &n_hom in &[8usize, 9, 10, 12, 14, 15, 16] {
+            let mut counts = Vec::with_capacity(n_snps);
+            for i in 0..n_snps {
+                if i < n_hom {
+                    if i % 2 == 0 {
+                        counts.push(SiteCounts::from_ref_alt(40, 0));
+                    } else {
+                        counts.push(SiteCounts::from_ref_alt(32, 8));
+                    }
+                } else {
+                    let alt = match i % 3 {
+                        0 => 14,
+                        1 => 20,
+                        _ => 26,
+                    };
+                    counts.push(SiteCounts::from_ref_alt(40 - alt, alt));
+                }
+            }
+            let rep = estimate_ref_free_contam(&counts, &mafs, &is_x, 10, 0.003);
+            assert_eq!(
+                rep.status, "Contaminated",
+                "n_hom={n_hom} must stay Contaminated (alpha={:.4})",
+                rep.estimated_alpha
+            );
+            assert_eq!(rep.hom_sites_tested, n_snps);
+        }
+
+        // 2. GR-P1-2: Severe HOM_BAND depletion with 0 minor reads inside HOM_BAND -> Stage 2 catches 50:50 mix!
+        for &n_hom in &[8usize, 10, 12, 14, 15, 20] {
+            let mut counts = Vec::with_capacity(n_snps);
+            for i in 0..n_snps {
+                if i < n_hom {
+                    if i % 2 == 0 {
+                        counts.push(SiteCounts::from_ref_alt(40, 0));
+                    } else {
+                        counts.push(SiteCounts::from_ref_alt(0, 40));
+                    }
+                } else {
+                    let alt = match i % 3 {
+                        0 => 11,
+                        1 => 20,
+                        _ => 29,
+                    };
+                    counts.push(SiteCounts::from_ref_alt(40 - alt, alt));
+                }
+            }
+            let rep = estimate_ref_free_contam(&counts, &mafs, &is_x, 10, 0.003);
+            assert_eq!(rep.status, "Contaminated", "depleted n_hom={n_hom} missed");
+            assert!(
+                rep.estimated_alpha >= 0.40,
+                "depleted n_hom={n_hom} alpha={:.4} too low",
+                rep.estimated_alpha
+            );
+        }
+
+        // 3. Negative controls: pure diploid, pure triploid, pure 90%/100%-LOH -> 0% FP!
+        let mut rng = 0x517c_c1b7_2722_0a95u64;
+        let draw_binom = |rng: &mut u64, dp: u32, p: f64| -> u32 {
+            let mut k = 0u32;
+            for _ in 0..dp {
+                *rng = genomics_core::seq::mix64(*rng);
+                let u = ((*rng >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                if u < p {
+                    k += 1;
+                }
+            }
+            k
+        };
+        for &(label, f_loh, triploid) in &[
+            ("pure_diploid", 0.0f64, false),
+            ("pure_triploid", 0.0, true),
+            ("pure_90_loh", 0.90, false),
+            ("pure_100_loh", 1.00, false),
+        ] {
+            let mut counts = Vec::with_capacity(200);
+            let m200 = vec![0.40f32; 200];
+            let x200 = vec![false; 200];
+            for _ in 0..200 {
+                rng = genomics_core::seq::mix64(rng);
+                let u = ((rng >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                let p0 = 0.36 + f_loh * 0.24;
+                let p1 = (1.0 - f_loh) * 0.48;
+                let true_p = if u < p0 {
+                    0.0
+                } else if u < p0 + p1 {
+                    if triploid {
+                        if (rng & 1) == 0 {
+                            1.0 / 3.0
+                        } else {
+                            2.0 / 3.0
+                        }
+                    } else {
+                        0.5
+                    }
+                } else {
+                    1.0
+                };
+                let p = true_p * 0.997 + (1.0 - true_p) * 0.003;
+                let alt = draw_binom(&mut rng, 40, p);
+                counts.push(SiteCounts::from_ref_alt(40 - alt, alt));
+            }
+            let rep = estimate_ref_free_contam(&counts, &m200, &x200, 10, 0.003);
+            assert_eq!(
+                rep.status, "Clean",
+                "negative control {label} false-positived: alpha={:.4} status={}",
+                rep.estimated_alpha, rep.status
+            );
+        }
+    }
+
+    #[test]
+    fn test_polish_aneuploid_pentaploid_subclonal_zero_fp() {
+        let draw_binom = |rng: &mut u64, dp: u32, p: f64| -> u32 {
+            let mut k = 0u32;
+            for _ in 0..dp {
+                *rng = genomics_core::seq::mix64(*rng);
+                let u = ((*rng >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                if u < p {
+                    k += 1;
+                }
+            }
+            k
+        };
+
+        // GR4-P0-1 regression guard: pure uncontaminated aneuploid genomes (partial triploid across
+        // arbitrary w_tri fractions, pentaploid 2:3 at 0.40/0.60, and subclonal 0.38/0.62) must stay
+        // 0% false-positive Contaminated.
+        let scenarios: &[(&str, f64, f64)] = &[
+            ("mix_1:2+2:2_w0.20", 1.0 / 3.0, 0.20),
+            ("mix_1:2+2:2_w0.75", 1.0 / 3.0, 0.75),
+            ("mix_1:2+2:2_w0.85", 1.0 / 3.0, 0.85),
+            ("pentaploid_2:3", 0.40, 1.00),
+            ("subclonal_0.38", 0.38, 1.00),
+        ];
+        for &(label, alt_het_vaf, w_alt) in scenarios {
+            let mut rng = 0xA11E_0000_u64 ^ (label.len() as u64 * 0x9E37_79B9);
+            for rep_i in 0..15 {
+                let mut counts = Vec::with_capacity(400);
+                let mut mafs = Vec::with_capacity(400);
+                let is_x = vec![false; 400];
+                for _ in 0..400 {
+                    rng = genomics_core::seq::mix64(rng);
+                    let maf = 0.15 + 0.35 * (((rng >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)));
+                    let q = 1.0 - maf;
+                    rng = genomics_core::seq::mix64(rng);
+                    let u = ((rng >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                    let p_true = if u < q * q {
+                        0.0
+                    } else if u < q * q + 2.0 * maf * q {
+                        rng = genomics_core::seq::mix64(rng);
+                        let use_alt =
+                            (((rng >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))) < w_alt;
+                        let hv = if use_alt { alt_het_vaf } else { 0.5 };
+                        if (rng & 1) == 0 { hv } else { 1.0 - hv }
+                    } else {
+                        1.0
+                    };
+                    let alt = draw_binom(&mut rng, 100, p_true * 0.998 + 0.001);
+                    counts.push(SiteCounts::from_ref_alt(100 - alt, alt));
+                    mafs.push(maf as f32);
+                }
+                let rep = estimate_ref_free_contam(&counts, &mafs, &is_x, 10, 0.003);
+                assert_ne!(
+                    rep.status, "Contaminated",
+                    "{label} rep={rep_i} false-positived: alpha={:.4} status={}",
+                    rep.estimated_alpha, rep.status
+                );
+            }
+        }
     }
 }

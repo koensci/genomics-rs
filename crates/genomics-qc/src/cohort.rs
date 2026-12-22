@@ -302,19 +302,27 @@ pub fn discover_cohort_samples(inputs: &[PathBuf]) -> Result<Vec<CohortSampleInp
 pub fn parse_expected_donors_tsv(path: &Path) -> Result<BTreeMap<String, String>> {
     let f = File::open(path).map_err(|e| QcError::io_path(path, e))?;
     let mut map = BTreeMap::new();
+    let mut seen_non_comment = false;
     for (li, line_res) in BufReader::new(f).lines().enumerate() {
         let raw = line_res.map_err(|e| QcError::io_path(path, e))?;
-        let s = raw.trim();
+        let trimmed = raw.trim();
+        let s = if li == 0 {
+            trimmed.strip_prefix('\u{feff}').unwrap_or(trimmed).trim()
+        } else {
+            trimmed
+        };
         if s.is_empty() || s.starts_with('#') {
             continue;
         }
+        let is_first_non_comment = !seen_non_comment;
+        seen_non_comment = true;
         let mut it = s.split('\t');
         let (Some(sample), Some(donor)) = (it.next(), it.next()) else {
             continue;
         };
         let sample = sample.trim();
         let donor = donor.trim();
-        if li == 0
+        if is_first_non_comment
             && (sample.eq_ignore_ascii_case("sample") || sample.eq_ignore_ascii_case("sample_id"))
             && (donor.eq_ignore_ascii_case("donor")
                 || donor.eq_ignore_ascii_case("donor_id")
@@ -1030,9 +1038,14 @@ fn collect_input_prefixes(
         let f = File::open(inp).map_err(|e| QcError::io_path(inp, e))?;
         let base_dir = inp.parent().unwrap_or_else(|| Path::new("."));
         let mut first_non_empty = true;
-        for line_res in BufReader::new(f).lines() {
+        for (li, line_res) in BufReader::new(f).lines().enumerate() {
             let line = line_res.map_err(|e| QcError::io_path(inp, e))?;
-            let s = line.trim();
+            let trimmed = line.trim();
+            let s = if li == 0 {
+                trimmed.strip_prefix('\u{feff}').unwrap_or(trimmed).trim()
+            } else {
+                trimmed
+            };
             if s.is_empty() || s.starts_with('#') {
                 continue;
             }

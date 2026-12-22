@@ -968,6 +968,61 @@ fn push_gnomad_allele(
     }
 }
 
+fn is_iupac_dna_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            matches!(
+                b.to_ascii_uppercase(),
+                b'A' | b'C'
+                    | b'G'
+                    | b'T'
+                    | b'N'
+                    | b'R'
+                    | b'Y'
+                    | b'M'
+                    | b'K'
+                    | b'S'
+                    | b'W'
+                    | b'B'
+                    | b'D'
+                    | b'H'
+                    | b'V'
+            )
+        })
+}
+
+fn is_vcf_alt_field(s: &str) -> bool {
+    if s.is_empty() || s == "." || s.parse::<f64>().is_ok() {
+        return false;
+    }
+    s.split(',').all(|tok| {
+        let t = tok.trim();
+        !t.is_empty()
+            && (is_iupac_dna_token(t)
+                || t == "*"
+                || (t.len() >= 3 && t.starts_with('<') && t.ends_with('>')))
+    })
+}
+
+/// Classify a headerless row as VCF (`Some(true)`), TSV (`Some(false)`), or ambiguous (`None` —
+/// defer locking `is_vcf` until an unambiguous row arrives).
+fn classify_headerless_vcf_or_tsv(cols: &[&str]) -> Option<bool> {
+    if cols.len() < 8 {
+        return Some(false);
+    }
+    let col2_is_tsv_ref = is_iupac_dna_token(cols[2]) && !cols[2].eq_ignore_ascii_case("na");
+    let col3_is_dna = is_iupac_dna_token(cols[3]);
+    let col4_is_vcf_alt = is_vcf_alt_field(cols[4]);
+    let col4_is_num = cols[4].parse::<f64>().is_ok();
+    if !col2_is_tsv_ref && col3_is_dna && col4_is_vcf_alt {
+        Some(true)
+    } else if col2_is_tsv_ref && is_vcf_alt_field(cols[3]) && col4_is_num {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn ingest_gnomad(
     path: &Path,
     cfg: &BuildGannConfig,
@@ -979,6 +1034,7 @@ fn ingest_gnomad(
     let mut rdr = open_text_reader(path)?;
     let mut line = String::new();
     let mut first = true;
+    let mut is_vcf: Option<bool> = None;
     while rdr
         .read_line(&mut line)
         .map_err(|e| AnnoError::io_path(path, e))?
@@ -991,16 +1047,46 @@ fn ingest_gnomad(
         } else {
             raw
         };
-        if s.is_empty() || s.starts_with('#') {
+        if s.is_empty() {
+            line.clear();
+            continue;
+        }
+        if s.starts_with('#') {
+            if s.starts_with("#CHROM\t") || s.starts_with("##fileformat=VCF") {
+                is_vcf = Some(true);
+            }
             line.clear();
             continue;
         }
         let cols: Vec<&str> = s.split('\t').collect();
         if cols.len() >= 2 && cols[1].eq_ignore_ascii_case("pos") {
+            if is_vcf.is_none() {
+                if cols.len() >= 8
+                    && cols[3].eq_ignore_ascii_case("ref")
+                    && cols[4].eq_ignore_ascii_case("alt")
+                {
+                    is_vcf = Some(true);
+                } else if cols.len() >= 4
+                    && cols[2].eq_ignore_ascii_case("ref")
+                    && cols[3].eq_ignore_ascii_case("alt")
+                {
+                    is_vcf = Some(false);
+                }
+            }
             line.clear();
             continue;
         }
-        if cols.len() >= 8 {
+        let row_is_vcf = match is_vcf {
+            Some(v) => v,
+            None => match classify_headerless_vcf_or_tsv(&cols) {
+                Some(detected) => {
+                    is_vcf = Some(detected);
+                    detected
+                }
+                None => false,
+            },
+        };
+        if row_is_vcf && cols.len() >= 8 {
             // Standard VCF format: CHROM POS ID REF ALT QUAL FILTER INFO
             let filter = cols[6];
             if filter != "." && filter != "PASS" {
@@ -1024,10 +1110,14 @@ fn ingest_gnomad(
                 .map(|v| v.split(',').collect())
                 .unwrap_or_default();
 
+            let is_biallelic = !cols[4].contains(',');
             let parse_at = |vals: &[&str], ai: usize| -> Option<f32> {
-                vals.get(ai)
-                    .or_else(|| vals.first())
-                    .and_then(|v| v.parse::<f32>().ok())
+                let tok = if is_biallelic {
+                    vals.get(ai).or_else(|| vals.first())
+                } else {
+                    vals.get(ai)
+                };
+                tok.and_then(|v| v.parse::<f32>().ok())
                     .filter(|x| x.is_finite())
             };
 
@@ -1050,8 +1140,8 @@ fn ingest_gnomad(
                     out_indels,
                 );
             }
-        } else if cols.len() >= 5 {
-            // Lightweight TSV: chrom pos ref alt af_popmax
+        } else if !row_is_vcf && cols.len() >= 5 {
+            // Lightweight TSV: chrom pos ref alt af_popmax [extra columns...]
             let Ok(pos) = cols[1].parse::<u32>() else {
                 line.clear();
                 continue;
@@ -1325,6 +1415,7 @@ fn ingest_pon(path: &Path, chroms: &mut ChromRegistry, out: &mut Vec<RawPonSite>
     let mut rdr = open_text_reader(path)?;
     let mut line = String::new();
     let mut first = true;
+    let mut is_vcf: Option<bool> = None;
     while rdr
         .read_line(&mut line)
         .map_err(|e| AnnoError::io_path(path, e))?
@@ -1337,48 +1428,115 @@ fn ingest_pon(path: &Path, chroms: &mut ChromRegistry, out: &mut Vec<RawPonSite>
         } else {
             raw
         };
-        if s.is_empty() || s.starts_with('#') {
+        if s.is_empty() {
+            line.clear();
+            continue;
+        }
+        if s.starts_with('#') {
+            if s.starts_with("#CHROM\t") || s.starts_with("##fileformat=VCF") {
+                is_vcf = Some(true);
+            }
             line.clear();
             continue;
         }
         let cols: Vec<&str> = s.split('\t').collect();
         if cols.len() < 4 || cols[1].eq_ignore_ascii_case("pos") {
+            if is_vcf.is_none() && cols.len() >= 2 && cols[1].eq_ignore_ascii_case("pos") {
+                if cols.len() >= 8
+                    && cols[3].eq_ignore_ascii_case("ref")
+                    && cols[4].eq_ignore_ascii_case("alt")
+                {
+                    is_vcf = Some(true);
+                } else if cols.len() >= 4
+                    && cols[2].eq_ignore_ascii_case("ref")
+                    && cols[3].eq_ignore_ascii_case("alt")
+                {
+                    is_vcf = Some(false);
+                }
+            }
             line.clear();
             continue;
         }
-        let (chrom, pos_s, ref_s, alts_raw, pon_count) = if cols.len() >= 8 {
-            let cnt = parse_info_str(cols[7], "PON_COUNT")
-                .or_else(|| parse_info_str(cols[7], "AC"))
-                .and_then(|v| v.split(',').next())
-                .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(2u32);
-            (cols[0], cols[1], cols[3], cols[4], cnt)
-        } else {
-            let cnt = cols.get(4).and_then(|v| v.parse::<u32>().ok()).unwrap_or(2u32);
-            (cols[0], cols[1], cols[2], cols[3], cnt)
+        let row_is_vcf = match is_vcf {
+            Some(v) => v,
+            None => match classify_headerless_vcf_or_tsv(&cols) {
+                Some(detected) => {
+                    is_vcf = Some(detected);
+                    detected
+                }
+                None => false,
+            },
         };
-        let Ok(pos) = pos_s.parse::<u32>() else {
-            line.clear();
-            continue;
-        };
-        let ref_seq = ref_s.to_ascii_uppercase();
-        if ref_seq.is_empty() || ref_seq == "." {
-            line.clear();
-            continue;
-        }
-        let cid = chroms.get_or_insert(chrom);
-        for alt_raw in alts_raw.split(',') {
-            let alt_seq = alt_raw.trim().to_ascii_uppercase();
-            if alt_seq.is_empty() || alt_seq == "." || alt_seq == "*" {
+        if row_is_vcf && cols.len() >= 8 {
+            let Ok(pos) = cols[1].parse::<u32>() else {
+                line.clear();
+                continue;
+            };
+            let ref_seq = cols[3].to_ascii_uppercase();
+            if !is_iupac_dna_token(&ref_seq) {
+                line.clear();
                 continue;
             }
-            out.push(RawPonSite {
-                chrom_id: cid,
-                pos,
-                ref_seq: ref_seq.clone(),
-                alt_seq,
-                pon_count,
-            });
+            let pon_vals: Vec<&str> = parse_info_str(cols[7], "PON_COUNT")
+                .map(|v| v.split(',').collect())
+                .unwrap_or_default();
+            let ac_vals: Vec<&str> = parse_info_str(cols[7], "AC")
+                .map(|v| v.split(',').collect())
+                .unwrap_or_default();
+            let is_biallelic = !cols[4].contains(',');
+            let parse_cnt = |vals: &[&str], ai: usize| -> Option<u32> {
+                let tok = if is_biallelic {
+                    vals.get(ai).or_else(|| vals.first())
+                } else {
+                    vals.get(ai)
+                };
+                tok.and_then(|v| v.parse::<u32>().ok())
+            };
+            let cid = chroms.get_or_insert(cols[0]);
+            for (ai, alt_raw) in cols[4].split(',').enumerate() {
+                let alt_seq = alt_raw.trim().to_ascii_uppercase();
+                if !is_iupac_dna_token(&alt_seq) {
+                    continue;
+                }
+                let pon_count = parse_cnt(&pon_vals, ai)
+                    .or_else(|| parse_cnt(&ac_vals, ai))
+                    .unwrap_or(2u32);
+                out.push(RawPonSite {
+                    chrom_id: cid,
+                    pos,
+                    ref_seq: ref_seq.clone(),
+                    alt_seq,
+                    pon_count,
+                });
+            }
+        } else {
+            let Ok(pos) = cols[1].parse::<u32>() else {
+                line.clear();
+                continue;
+            };
+            let ref_seq = cols[2].to_ascii_uppercase();
+            if !is_iupac_dna_token(&ref_seq) {
+                line.clear();
+                continue;
+            }
+            let pon_count = cols
+                .get(4)
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(2u32);
+            let cid = chroms.get_or_insert(cols[0]);
+            for alt_raw in cols[3].split(',') {
+                let alt_seq = alt_raw.trim().to_ascii_uppercase();
+                if !is_iupac_dna_token(&alt_seq) {
+                    continue;
+                }
+                out.push(RawPonSite {
+                    chrom_id: cid,
+                    pos,
+                    ref_seq: ref_seq.clone(),
+                    alt_seq,
+                    pon_count,
+                });
+            }
         }
         line.clear();
     }
@@ -2956,5 +3114,167 @@ mod tests {
         );
         assert_eq!(ann.find_gnomad_variant_af(cid1, 600, b"AT", b"A"), None);
         assert_eq!(ann.find_gnomad_variant_af(cid1, 700, b"AT", b"A"), None);
+    }
+
+    #[test]
+    fn test_round3_ingest_gnomad_and_pon_multiallelic_and_8col_tsv() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. GR2-P1-1: Multi-allelic VCF with scalar AF_popmax must not copy ALT0's AF onto rare ALT1
+        let vcf = dir.path().join("gnomad_multi.vcf");
+        std::fs::write(
+            &vcf,
+            "##fileformat=VCFv4.2\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             chr1\t10000\t.\tA\tG,T\t.\tPASS\tAF_popmax=0.45;AF=0.45,0.00001\n",
+        )
+        .unwrap();
+        let gann_vcf = dir.path().join("gnomad_multi.gann");
+        let st_vcf = build_gann_from_files(
+            &gann_vcf,
+            &BuildGannConfig {
+                gnomad_path: Some(vcf),
+                min_gnomad_af: 1e-4,
+                include_builtin_grch38_masks: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(st_vcf.num_gnomad_snps, 1);
+        let ann_vcf = MmapAnn::open(&gann_vcf).unwrap();
+        assert!(ann_vcf.find_gnomad(0, 10000, b'A', b'G').is_some());
+        assert!(ann_vcf.find_gnomad(0, 10000, b'A', b'T').is_none());
+
+        // 2. GR2-P1-1: 8-column gnomAD TSV must NOT be misclassified as VCF and dropped
+        let tsv = dir.path().join("gnomad_8col.tsv");
+        std::fs::write(
+            &tsv,
+            "chrom\tpos\tref\talt\taf_popmax\tac\tan\tnhomalt\n\
+             chr1\t10000\tA\tG\t0.45\t900\t2000\t200\n\
+             chr1\t20000\tC\tT\t0.30\t600\t2000\t90\n",
+        )
+        .unwrap();
+        let gann_tsv = dir.path().join("gnomad_8col.gann");
+        let st_tsv = build_gann_from_files(
+            &gann_tsv,
+            &BuildGannConfig {
+                gnomad_path: Some(tsv),
+                include_builtin_grch38_masks: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(st_tsv.num_gnomad_snps, 2);
+
+        // 3. Sibling ingest_pon: multi-allelic AC per-allele + 8-column PoN TSV
+        let pon_vcf = dir.path().join("pon_multi.vcf");
+        std::fs::write(
+            &pon_vcf,
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             chr1\t5000\t.\tA\tG,T\t.\tPASS\tAC=50,3\n",
+        )
+        .unwrap();
+        let gann_pon_vcf = dir.path().join("pon_vcf.gann");
+        let st_pv = build_gann_from_files(
+            &gann_pon_vcf,
+            &BuildGannConfig {
+                pon_path: Some(pon_vcf),
+                include_builtin_grch38_masks: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(st_pv.num_pon_sites, 2);
+        let ann_pv = MmapAnn::open(&gann_pon_vcf).unwrap();
+        assert_eq!(ann_pv.find_pon(0, 5000, "A", "G").map(|r| r.pon_count), Some(50));
+        assert_eq!(ann_pv.find_pon(0, 5000, "A", "T").map(|r| r.pon_count), Some(3));
+
+        let pon_tsv = dir.path().join("pon_8col.tsv");
+        std::fs::write(
+            &pon_tsv,
+            "chrom\tpos\tref\talt\tpon_count\tc5\tc6\tc7\n\
+             chr1\t6000\tC\tT\t12\tx\ty\tz\n",
+        )
+        .unwrap();
+        let gann_pon_tsv = dir.path().join("pon_tsv.gann");
+        let st_pt = build_gann_from_files(
+            &gann_pon_tsv,
+            &BuildGannConfig {
+                pon_path: Some(pon_tsv),
+                include_builtin_grch38_masks: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(st_pt.num_pon_sites, 1);
+        let ann_pt = MmapAnn::open(&gann_pon_tsv).unwrap();
+        assert_eq!(ann_pt.find_pon(0, 6000, "C", "T").map(|r| r.pon_count), Some(12));
+
+        // 4. GR4-P1-1: Headerless 8-col PoN/gnomAD TSV with row-1 '.' must not lock as VCF or corrupt alleles,
+        //    and headerless PoN/gnomAD VCF with row-1 IUPAC REF='R' must lock as VCF cleanly.
+        let hl_pon = dir.path().join("hl_pon_dot.tsv");
+        std::fs::write(
+            &hl_pon,
+            "1\t1000\tA\tG\t.\tgene1\tx\ty\n\
+             1\t2000\tC\tT\t15\tgene2\tx\ty\n\
+             1\t3000\tG\tA\t8\tgene3\tx\ty\n",
+        )
+        .unwrap();
+        let gann_hl_pon = dir.path().join("hl_pon_dot.gann");
+        let st_hlp = build_gann_from_files(
+            &gann_hl_pon,
+            &BuildGannConfig {
+                pon_path: Some(hl_pon),
+                include_builtin_grch38_masks: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(st_hlp.num_pon_sites, 3);
+        let ann_hlp = MmapAnn::open(&gann_hl_pon).unwrap();
+        assert_eq!(ann_hlp.find_pon(0, 2000, "C", "T").map(|r| r.pon_count), Some(15));
+        assert_eq!(ann_hlp.find_pon(0, 3000, "G", "A").map(|r| r.pon_count), Some(8));
+
+        let hl_gnomad = dir.path().join("hl_gnomad_dot.tsv");
+        std::fs::write(
+            &hl_gnomad,
+            "1\t1000\tA\tG\t.\tfoo\tbar\tbaz\n\
+             1\t2000\tC\tT\t0.25\tfoo\tbar\tbaz\n\
+             1\t3000\tG\tA\t0.15\tfoo\tbar\tbaz\n",
+        )
+        .unwrap();
+        let gann_hlg = dir.path().join("hl_gnomad_dot.gann");
+        let st_hlg = build_gann_from_files(
+            &gann_hlg,
+            &BuildGannConfig {
+                gnomad_path: Some(hl_gnomad),
+                include_builtin_grch38_masks: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(st_hlg.num_gnomad_snps, 2);
+
+        let hl_iupac_vcf = dir.path().join("hl_iupac.vcf");
+        std::fs::write(
+            &hl_iupac_vcf,
+            "1\t500\t.\tR\tG\t.\tPASS\tAC=10;AF=0.20\n\
+             1\t1000\t.\tA\tG\t.\tPASS\tAC=12;AF=0.25\n\
+             1\t2000\t.\tC\tT\t.\tPASS\tAC=7;AF=0.30\n",
+        )
+        .unwrap();
+        let gann_iupac = dir.path().join("hl_iupac.gann");
+        let st_iupac = build_gann_from_files(
+            &gann_iupac,
+            &BuildGannConfig {
+                gnomad_path: Some(hl_iupac_vcf.clone()),
+                pon_path: Some(hl_iupac_vcf),
+                include_builtin_grch38_masks: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(st_iupac.num_pon_sites, 3);
+        assert_eq!(st_iupac.num_gnomad_snps, 2);
     }
 }

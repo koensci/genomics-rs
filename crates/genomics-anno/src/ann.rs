@@ -50,7 +50,8 @@ use crate::error::{AnnoError, Result};
 use bytemuck::{Pod, Zeroable};
 pub use genomics_core::container::{StrRef, SECTION_ALIGN};
 use genomics_core::container::{
-    align_up, write_section_container, ContainerReader, ReadOnlyMmap, SectionEntry, SectionPayload,
+    align_up, check_str_ref, write_section_container, ContainerReader, ReadOnlyMmap, SectionEntry,
+    SectionPayload,
 };
 use genomics_core::seq::{base_to_2bit, canonical_chrom_bare, decode_base_2bit};
 use rayon::prelude::*;
@@ -1370,6 +1371,7 @@ impl MmapAnn {
         let mask_len = ann.masked_regions().len();
         let flank_len = ann.splice_flanks().len();
 
+        let pool_len = ann.bytes_of(ann.sec_string_pool).len();
         let recs: &[GannChromRecord] = ann.cast_section(ann.sec_chroms);
         let mut names = Vec::with_capacity(recs.len());
         let mut canons = Vec::with_capacity(recs.len());
@@ -1381,6 +1383,8 @@ impl MmapAnn {
             check_chrom_range(r.fp_offset, r.fp_count, fp_len, i, "fp")?;
             check_chrom_range(r.mask_offset, r.mask_count, mask_len, i, "mask")?;
             check_chrom_range(r.flank_offset, r.flank_count, flank_len, i, "flank")?;
+            check_str_ref(r.name, pool_len)
+                .map_err(|e| AnnoError::InvalidAnn(format!(".gann chrom {i} name: {e}")))?;
             let nm = ann.get_str(r.name).to_owned();
             let cn = canonical_chrom_bare(&nm);
             names.push(nm);
@@ -1486,10 +1490,13 @@ impl MmapAnn {
         )?;
         check_section_layout::<u64>(ann.sec_microbial_kmers, ".lann MicrobialKmers")?;
 
+        let pool_len = ann.bytes_of(ann.sec_string_pool).len();
         let recs: &[LannChromRecord] = ann.cast_section(ann.sec_chroms);
         let mut names = Vec::with_capacity(recs.len());
         let mut canons = Vec::with_capacity(recs.len());
-        for r in recs {
+        for (i, r) in recs.iter().enumerate() {
+            check_str_ref(r.name, pool_len)
+                .map_err(|e| AnnoError::InvalidAnn(format!(".lann chrom {i} name: {e}")))?;
             let nm = ann.get_str(r.name).to_owned();
             let cn = canonical_chrom_bare(&nm);
             names.push(nm);
@@ -1600,10 +1607,13 @@ impl MmapAnn {
         )?;
         check_section_layout::<u64>(ann.sec_microbial_kmers, ".sann MicrobialKmers")?;
 
+        let pool_len = ann.bytes_of(ann.sec_string_pool).len();
         let recs: &[SannChromRecord] = ann.cast_section(ann.sec_chroms);
         let mut names = Vec::with_capacity(recs.len());
         let mut canons = Vec::with_capacity(recs.len());
-        for r in recs {
+        for (i, r) in recs.iter().enumerate() {
+            check_str_ref(r.name, pool_len)
+                .map_err(|e| AnnoError::InvalidAnn(format!(".sann chrom {i} name: {e}")))?;
             let nm = ann.get_str(r.name).to_owned();
             let cn = canonical_chrom_bare(&nm);
             names.push(nm);
@@ -1775,7 +1785,7 @@ impl MmapAnn {
     #[inline]
     pub fn get_str(&self, sref: StrRef) -> &str {
         let pool = self.bytes_of(self.sec_string_pool);
-        let s = sref.offset as usize;
+        let s = (sref.offset as usize).min(pool.len());
         let e = s.saturating_add(sref.len as usize).min(pool.len());
         std::str::from_utf8(&pool[s..e]).unwrap_or("")
     }
@@ -2089,7 +2099,9 @@ impl MmapAnn {
             },
             AnnFormat::SannV1 => cl_idx.saturating_mul(self.gt_stride_bytes),
         };
-        let byte_idx = row_off + (fp_idx >> 2);
+        let Some(byte_idx) = row_off.checked_add(fp_idx >> 2) else {
+            return CellLineGenotype::Missing;
+        };
         if byte_idx >= gts.len() {
             return CellLineGenotype::Missing;
         }
@@ -3685,5 +3697,86 @@ mod tests {
         let s = ann.summary();
         assert!(s.num_chroms > 0);
         assert!(s.file_size_bytes > 0);
+    }
+
+    #[test]
+    fn test_audit_oob_strref_rejected_in_all_formats_and_gt_overflow_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let oob = StrRef {
+            offset: 9999,
+            len: 4,
+        };
+        let pool = b"chr1".to_vec();
+
+        // 1. .gann with OOB Chroms StrRef -> clean Err
+        let gann_path = dir.path().join("oob.gann");
+        let gbuf = GannBuffers {
+            string_pool: pool.clone(),
+            chroms: vec![GannChromRecord {
+                name: oob,
+                canonical_name: StrRef { offset: 0, len: 4 },
+                ..GannChromRecord::zeroed()
+            }],
+            ..Default::default()
+        };
+        write_gann(&gann_path, &gbuf).unwrap();
+        assert!(MmapAnn::open(&gann_path).is_err());
+
+        // 2. .lann with OOB Chroms StrRef -> clean Err
+        let lann_path = dir.path().join("oob.lann");
+        let lbuf = LannBuffers {
+            string_pool: pool.clone(),
+            chroms: vec![LannChromRecord {
+                name: oob,
+                ..LannChromRecord::zeroed()
+            }],
+            ..Default::default()
+        };
+        write_lann(&lann_path, &lbuf).unwrap();
+        assert!(MmapAnn::open(&lann_path).is_err());
+
+        // 3. .sann with OOB Chroms StrRef -> clean Err
+        let sann_path = dir.path().join("oob.sann");
+        let sbuf = SannBuffers {
+            string_pool: pool.clone(),
+            chroms: vec![SannChromRecord { name: oob }],
+            ..Default::default()
+        };
+        write_sann(&sann_path, &sbuf).unwrap();
+        assert!(MmapAnn::open(&sann_path).is_err());
+
+        // 4. Valid .gann: OOB get_str never panics, and huge fp_idx in cell_line_genotype returns Missing.
+        let ok_path = dir.path().join("ok.gann");
+        let ok_buf = GannBuffers {
+            string_pool: pool,
+            chroms: vec![GannChromRecord {
+                name: StrRef { offset: 0, len: 4 },
+                canonical_name: StrRef { offset: 0, len: 4 },
+                ..GannChromRecord::zeroed()
+            }],
+            cell_lines: vec![CellLineRecord::new_gann(
+                StrRef { offset: 0, len: 4 },
+                StrRef { offset: 0, len: 4 },
+                StrRef { offset: 0, len: 4 },
+                StrRef { offset: 0, len: 4 },
+                StrRef { offset: 0, len: 4 },
+                0,
+                0,
+            )],
+            cell_line_genotypes: vec![0x55; 4],
+            gt_stride_bytes: 4,
+            ..Default::default()
+        };
+        write_gann(&ok_path, &ok_buf).unwrap();
+        let ann = MmapAnn::open(&ok_path).unwrap();
+        assert_eq!(ann.get_str(oob), "");
+        assert_eq!(
+            ann.get_str(StrRef {
+                offset: u32::MAX,
+                len: u32::MAX
+            }),
+            ""
+        );
+        assert_eq!(ann.cell_line_genotype(0, usize::MAX), CellLineGenotype::Missing);
     }
 }
