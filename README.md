@@ -13,13 +13,13 @@ The workspace has three library crates and one standalone CLI crate. Both `genom
 - **`genomics-core`** — sequence, alignment, I/O, binary container, and pure-Rust statistical primitives.
 - **`genomics-qc`** — cell-line authentication, cross-contamination, microbial/vector screening, sex QC, alignment-free `fastq_qc` scanning, and cross-assay `cohort-qc`.
 - **`genomics-anno`** — canonical `.gann` v1 annotation databases, shared DB compiler, and GTF2.2 ORF/HGVS/NMD annotation.
-- **`genomics-qc-cli`** — standalone zero-index forensic QC CLI (`genomics-qc`) for raw FASTQ/FASTA streams (single, `--batch <manifest.tsv>`, gzipped stdin `-1 -`, and zero-recompression passthrough via `--passthrough-interleaved`, `--passthrough-stdout`, `--passthrough-r1 <PATH>`, `--passthrough-r2 <PATH>`), `--json` reports, `--expect-line`/`--expect-sex`/`--fail-on-hold` CI gating, offline `--fp-sites` batch re-scoring, and cross-assay `--cohort <PATH>...` sample-swap kinship with `--expected-donors` & `--ref-bank` (prebuilt binaries on [GitHub Releases](https://github.com/rustgenomics/genomics-rs/releases) or `cargo install genomics-qc-cli`).
+- **`genomics-qc-cli`** — standalone zero-index forensic QC CLI (`genomics-qc`) for raw FASTQ/FASTA streams (single, `--batch <manifest.tsv>`, gzipped stdin `-1 -`, and zero-recompression passthrough via `--passthrough-interleaved`, `--passthrough-stdout`, `--passthrough-r1 <PATH>`, `--passthrough-r2 <PATH>`), `--json` reports, `--expect-line`/`--expect-sex`/`--fail-on-hold` (exit code `2`) CI gating, offline `--fp-sites` batch re-scoring, and cross-assay `--cohort <PATH>...` sample-swap kinship (with `--expected-donors`, `--ref-bank`, `--json`, and `--fail-on-hold`; prebuilt binaries on [GitHub Releases](https://github.com/rustgenomics/genomics-rs/releases) or `cargo install genomics-qc-cli`).
 
 ```toml
 [dependencies]
-genomics-core = "0.4"
-genomics-qc = "0.4"    # optional
-genomics-anno = "0.4"  # optional
+genomics-core = "0.4.5"
+genomics-qc = "0.4.5"    # optional
+genomics-anno = "0.4.5"  # optional
 ```
 
 Requires Rust 1.87+ (`edition = "2021"`). Building from source requires `cmake` and a C compiler for `flate2`'s `zlib-ng` backend.
@@ -33,24 +33,24 @@ Requires Rust 1.87+ (`edition = "2021"`). Building from source requires `cmake` 
 - **`bloom`** — single-cache-line 3-probe and 5-probe blocked Bloom filters.
 - **`umi`** — FASTQ header UMI extraction and 256-way sharded 64-bit deduplication sets and maps.
 - **`adapter`** — 3'-adapter detection, paired-end dovetail consensus learning and overlap trimming, and 2-color poly-G trimming.
-- **`gotoh`** — stack-banded `i16` affine-gap Gotoh alignment with `i32` fallback, CIGAR operations, and MAPQ scoring.
-- **`io::bgzf`** — sequential and parallel pure-Rust SAMv1/RFC 1952 `tabix`-compatible BGZF writer with drop-guard EOF blocks.
+- **`gotoh`** — anti-diagonal `i16` wavefront affine-gap Gotoh alignment with `i32` fallback, `> 65k bp` CIGAR run splitting, saturating `u16` counters, and MAPQ scoring.
+- **`io::bgzf`** — sequential and parallel pure-Rust SAMv1/RFC 1952 `tabix`-compatible BGZF writer with stored-block fallback for incompressible payloads and drop-guard EOF blocks.
 - **`io::fastq`** — streaming FASTQ/FASTA reader for plain, `.gz`, multi-lane, interleaved, and stdin inputs, with persistent background R2 wave I/O and quality-free `SeqChunk` mode.
-- **`stats`** — pure-Rust, `statrs`-free special functions and tests (`ln_gamma`, `digamma`, incomplete gamma/beta, normal/Poisson/chi-square/F/Beta quantiles and tails, Beta-Binomial PMF/QUAL, Fisher's exact test, and Benjamini-Hochberg FDR).
+- **`stats`** — pure-Rust, `statrs`-free special functions and tests (`ln_gamma`, `digamma`, Temme-stabilized incomplete gamma, log-space Newton incomplete beta quantiles, normal/Poisson/chi-square/F tails, Beta-Binomial PMF/QUAL, Fisher's exact test, and Benjamini-Hochberg FDR).
 - **`types`** — shared `CellLineGenotype` and `MicrobialCategory` enums.
 
 ### `genomics-qc`
 
-- **`fastq_qc` & `passthrough`** — alignment-free, zero-index single-pass FASTQ/FASTA forensic QC scanner using an embedded GRCh38 `k = 25` probe table (~102 KiB compressed: 7,998/8,000 stratified fingerprinting SNPs + 127 spliced flank pairs + 3,600 assay-aware sex/normalization probes) fused with 17-cassette vector and 35-taxon microbial/viral/cross-species screening, plus zero-recompression uncompressed FASTQ passthrough (`--passthrough-interleaved`, `--passthrough-stdout`, and independent two-thread FIFO-safe `--passthrough-r1`/`--passthrough-r2`).
-- **`fingerprint`** — DepMap/CCLE cell-line authentication, 2-line BIC mixture deconvolution, native pure-Rust reference-free contamination estimation (`Contam_Alpha`, analogous to the sequence-only likelihood model of VerifyBamID, with no BAM or external dependency), pairwise kinship, and `.fpdb` v1 I/O. Ships a lazy-loaded built-in GRCh38 panel (8,000 stratified SNPs × 1,069 lines: 1,042 DepMap/CCLE + 15 workhorse + 10 Ewing sarcoma + 2 canonical iPSC lines [`WTC11`, `GM23338`/`PGP1`], ~1.78 MiB compressed) for zero-setup QC.
-- **`microbial` & `vector_cassettes`** — 5-probe blocked Bloom screening for unmapped reads with a genome-breadth Mycoplasma guard, cross-species breadth gating, immortalization-vector separation (`SV40`, `Ad5`), and chromatin spike-in hooks. Ships a lazy-loaded built-in GRCh38 panel covering 35 taxa (all 11 lab *Mycoplasma*/*Acholeplasma* species, 18 viruses/retroviruses including XMRV/MLV, SMRV, Ad5, MIEP-masked CMV, KSHV, HTLV1, BKV, JCV, AAV2, BVDV, plasmid-masked HIV1, and AcMNPV, stratified *Mus musculus*, *Drosophila melanogaster*, and *Spodoptera frugiperda*/Sf9, plus rRNA-masked *E. coli*, *S. cerevisiae*, and *C. acnes*) alongside 17 PerturbAtlas vector cassettes (~2.28 MiB compressed) for zero-external-file QC across all 8 forensic axes.
+- **`fastq_qc` & `passthrough`** — alignment-free, zero-index single-pass FASTQ/FASTA forensic QC scanner using an embedded GRCh38 `k = 25` probe table (~102 KiB compressed: 7,998/8,000 stratified fingerprinting SNPs + 127 spliced flank pairs + 3,600 assay-aware sex/normalization probes) fused with 17-cassette vector and 35-taxon microbial/viral/cross-species screening, plus hardened zero-recompression FASTQ passthrough (`--passthrough-interleaved`, `--passthrough-stdout`, and independent two-thread FIFO-safe `--passthrough-r1`/`--passthrough-r2` with record-count, EOF-truncation, and rolling mate-name synchronization checks).
+- **`fingerprint`** — DepMap/CCLE cell-line authentication, 2-line BIC mixture deconvolution, native pure-Rust two-stage reference-free contamination estimation (`Contam_Alpha` with `A2_CrossChk` shallow-chromatin calibration, analogous to the sequence-only likelihood model of VerifyBamID, with no BAM or external dependency), hardened low-depth chromatin and high-depth pairwise kinship, and `.fpdb` v1 I/O. Ships a lazy-loaded built-in GRCh38 panel (8,000 stratified SNPs × 1,069 lines: 1,042 DepMap/CCLE + 15 workhorse + 10 Ewing sarcoma + 2 canonical iPSC lines [`WTC11`, `GM23338`/`PGP1`], ~1.78 MiB compressed) for zero-setup QC.
+- **`microbial` & `vector_cassettes`** — 5-probe blocked Bloom screening for unmapped reads (including short `< 50 bp` reads) with a genome-breadth Mycoplasma guard, cross-species breadth gating, immortalization-vector separation (`SV40`, `Ad5`), and chromatin spike-in hooks. Ships a lazy-loaded built-in GRCh38 panel covering 35 taxa (all 11 lab *Mycoplasma*/*Acholeplasma* species, 18 viruses/retroviruses including XMRV/MLV, SMRV, Ad5, MIEP-masked CMV, KSHV, HTLV1, BKV, JCV, AAV2, BVDV, plasmid-masked HIV1, and AcMNPV, stratified *Mus musculus*, *Drosophila melanogaster*, and *Spodoptera frugiperda*/Sf9, plus rRNA-masked *E. coli*, *S. cerevisiae*, and *C. acnes*) alongside 17 PerturbAtlas vector cassettes (~2.28 MiB compressed) for zero-external-file QC across all 8 forensic axes.
 - **`cohort`** — unified cross-assay `cohort-qc` driver merging RNA-seq, WES, and chromatin/Hi-C `.qc.tsv` and `.fp_sites.tsv.gz` outputs into `.cohort_qc.tsv`, streamed `.cohort_kinship.tsv`, `.cohort_swaps.tsv`, and Union-Find donor `.cohort_clusters.tsv` with `--expected-donors` and `--ref-bank` support.
 - **`sex`** — GRCh38 non-PAR `chrX` and MSY `chrY` intervals, DNA sex dosage with `chrX` het-SNP rescue, and RNA-seq `XIST` classification.
 
 ### `genomics-anno`
 
-- **`ann`** — zero-copy `MmapAnn` reader and writers for canonical `.gann` v1 (`GENANN01`, 13 sections) companion databases.
-- **`build`** — deterministic `.gann` v1 file compiler (`build_gann_from_files`) for gnomAD, REDIportal, ClinVar, hotspots, PoN, cell-line genotypes, masked regions, splice flanks, and human-subtracted microbial panels.
+- **`ann`** — zero-copy `MmapAnn` reader and writers for canonical `.gann` v1 (`GENANN01`, 13 base sections plus optional backward-compatible `GnomadIndels` tag `14` and `SECTION_MSI_PON` `GannSectionTag::MsiPon = 15`, 36 B/locus `Pod`), along with canonical `.msipon.tsv[.gz]` I/O (`read_msi_pon_tsv`, `write_msi_pon_tsv_gz`, `MmapAnn::lookup_msi_pon_by_name`).
+- **`build`** — deterministic `.gann` v1 file compiler (`build_gann_from_files`) for gnomAD SNPs/indels, REDIportal, ClinVar, hotspots, PoN, normal MSI PoN (`msi_pon_path`), cell-line genotypes, masked regions, splice flanks, and human-subtracted microbial panels.
 - **`orf`** — multi-threaded streaming GENCODE GTF2.2 parser, `MANE_Select` selection, nuclear and mitochondrial (`chrM`) HGVS `c.`/`p.` translation, splice-site annotation, and 50-nt EJC NMD classification via `ExonSeqProvider`.
 
 ## Safety and testing
