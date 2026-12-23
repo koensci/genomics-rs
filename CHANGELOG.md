@@ -2,6 +2,17 @@
 
 All notable changes to `genomics-rs` (`genomics-core`, `genomics-qc`, `genomics-anno`, and `genomics-qc-cli`) are documented in this file.
 
+## [0.4.6] - 2026-12-23
+
+### Added & Optimized (`genomics-core`)
+- **Native parallel SAMv1 BGZF reader (`crates/genomics-core/src/io/bgzf.rs`, `fastq.rs`, `mod.rs`):**
+  - Added `is_bgzf_header` and `ParallelBgzfReader` inflating 64-block (~4 MiB) batches in parallel on a single lazily-initialized shared `OnceLock<rayon::ThreadPool>` (sized `(available_parallelism / 2).clamp(2, 8)`, isolated from Rayon's global pool to remain deadlock-free without per-file thread oversubscription on multi-lane inputs).
+  - Enforces SAMv1 `ISIZE <= 65,536` validation *before* buffer allocation (`ErrorKind::InvalidData` OOM guard), verifies per-block CRC32 & ISIZE, and falls back transparently to `MultiGzDecoder` if a non-BGZF gzip member appears mid-stream.
+  - Auto-enabled inside `open_fastq_stream` for BGZF-compressed FASTQs (`sracha`, `bgzip`, NovaSeq BGZF) across all downstream suite tools.
+- **Deterministic parallel multi-lane paired-end FASTQ reader (`crates/genomics-core/src/io/fastq.rs`):**
+  - Added `PairedFastqInner::MultiLaneSeparate` for `2..=8` comma-separated matched R1/R2 lane pairs, decompressing lanes concurrently via bounded per-lane reader threads and draining waves in strict deterministic round-robin order for both `Qual` and `Seq` modes.
+  - **Tests:** Added BGZF round-trip, hybrid non-BGZF fallback, CRC32 corruption, crafted `ISIZE = u32::MAX` OOM-guard, and multi-lane paired-end parity tests (all workspace release tests passing, `0` clippy/MSRV/rustdoc warnings).
+
 ## [0.4.5] - 2026-12-21
 
 ### Added (`genomics-anno`)

@@ -17,9 +17,9 @@ The workspace has three library crates and one standalone CLI crate. Both `genom
 
 ```toml
 [dependencies]
-genomics-core = "0.4.5"
-genomics-qc = "0.4.5"    # optional
-genomics-anno = "0.4.5"  # optional
+genomics-core = "0.4.6"
+genomics-qc = "0.4.6"    # optional
+genomics-anno = "0.4.6"  # optional
 ```
 
 Requires Rust 1.87+ (`edition = "2021"`). Building from source requires `cmake` and a C compiler for `flate2`'s `zlib-ng` backend.
@@ -34,8 +34,8 @@ Requires Rust 1.87+ (`edition = "2021"`). Building from source requires `cmake` 
 - **`umi`** — FASTQ header UMI extraction and 256-way sharded 64-bit deduplication sets and maps.
 - **`adapter`** — 3'-adapter detection, paired-end dovetail consensus learning and overlap trimming, and 2-color poly-G trimming.
 - **`gotoh`** — anti-diagonal `i16` wavefront affine-gap Gotoh alignment with `i32` fallback, `> 65k bp` CIGAR run splitting, saturating `u16` counters, and MAPQ scoring.
-- **`io::bgzf`** — sequential and parallel pure-Rust SAMv1/RFC 1952 `tabix`-compatible BGZF writer with stored-block fallback for incompressible payloads and drop-guard EOF blocks.
-- **`io::fastq`** — streaming FASTQ/FASTA reader for plain, `.gz`, multi-lane, interleaved, and stdin inputs, with persistent background R2 wave I/O and quality-free `SeqChunk` mode.
+- **`io::bgzf`** — sequential and parallel pure-Rust SAMv1/RFC 1952 `tabix`-compatible BGZF writer (with stored-block fallback and drop-guard EOF blocks) and `ParallelBgzfReader` (auto-detected via `is_bgzf_header`, shared `OnceLock` inflation pool, pre-allocation `ISIZE <= 65,536` OOM guard, CRC32 verification, and transparent non-BGZF fallback).
+- **`io::fastq`** — streaming FASTQ/FASTA reader for plain, `.gz`/BGZF, multi-lane, interleaved, and stdin inputs, with auto-parallel BGZF decompression, deterministic concurrent multi-lane (`2..=8` pairs) paired-end decompression, persistent background R2 wave I/O, and quality-free `SeqChunk` mode.
 - **`stats`** — pure-Rust, `statrs`-free special functions and tests (`ln_gamma`, `digamma`, Temme-stabilized incomplete gamma, log-space Newton incomplete beta quantiles, normal/Poisson/chi-square/F tails, Beta-Binomial PMF/QUAL, Fisher's exact test, and Benjamini-Hochberg FDR).
 - **`types`** — shared `CellLineGenotype` and `MicrobialCategory` enums.
 

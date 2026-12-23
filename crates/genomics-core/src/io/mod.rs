@@ -6,7 +6,10 @@
 pub mod bgzf;
 pub mod fastq;
 
-pub use bgzf::{compress_bgzf_block, BgzfWriter, BGZF_EOF_BLOCK, BGZF_MAX_BLOCK_SIZE};
+pub use bgzf::{
+    compress_bgzf_block, is_bgzf_header, BgzfWriter, ParallelBgzfReader, BGZF_EOF_BLOCK,
+    BGZF_MAX_BLOCK_SIZE,
+};
 pub use fastq::{
     recommended_pool_capacity, split_lane_paths, FastqReader, InterleavedResyncReader,
     PairedFastqReader, PairedQualChunk, PairedSeqChunk, QualFastqChunk, SeqChunk,

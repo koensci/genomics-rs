@@ -3,12 +3,36 @@
 //! directly `tabix`-indexable.
 
 use crate::error::Result;
-use flate2::{Compress, Compression, FlushCompress};
+use flate2::read::MultiGzDecoder;
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress};
 use rayon::prelude::*;
-use std::io::Write;
+use std::io::{Cursor, Read, Write};
+use std::sync::OnceLock;
 
 /// Maximum uncompressed bytes per BGZF block (`<= 65,280` per SAMv1 spec to guarantee `BSIZE < 65,536`).
 pub const BGZF_MAX_BLOCK_SIZE: usize = 65_280;
+
+/// SAMv1 BGZF hard upper bound on uncompressed block size (`ISIZE <= 65,536`).
+const BGZF_MAX_ISIZE: usize = 65_536;
+
+/// Shared lazily-initialized dedicated thread pool for parallel BGZF block inflation.
+/// Isolated from Rayon's global pool (so calling `ParallelBgzfReader` inside a Rayon job cannot
+/// deadlock) while preventing per-file pool oversubscription on multi-lane paired-end inputs.
+fn shared_bgzf_pool() -> std::io::Result<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<std::result::Result<rayon::ThreadPool, String>> = OnceLock::new();
+    let res = POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get() / 2)
+            .unwrap_or(4)
+            .clamp(2, 8);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("bgzf-inflate-{i}"))
+            .build()
+            .map_err(|e| format!("BGZF thread pool init failed: {e}"))
+    });
+    res.as_ref().map_err(|e| std::io::Error::other(e.clone()))
+}
 
 /// Standard empty BGZF EOF marker block (28 bytes per SAMv1 spec).
 pub const BGZF_EOF_BLOCK: [u8; 28] = [
@@ -240,6 +264,298 @@ impl<W: Write> Write for BgzfWriter<W> {
     }
 }
 
+/// Number of raw 64 KiB BGZF blocks inflated per parallel batch (~4 MiB decompressed).
+const BGZF_READ_BATCH_BLOCKS: usize = 64;
+
+/// Check whether a peeked prefix starts with a valid SAMv1 BGZF member header
+/// (`ID1=0x1f, ID2=0x8b, CM=8, FLG & FEXTRA != 0`, and a `BC` extra subfield with `SLEN=2`).
+#[inline]
+pub fn is_bgzf_header(buf: &[u8]) -> bool {
+    parse_bgzf_bsize(buf).is_some()
+}
+
+/// Parse the total compressed block size (`BSIZE + 1`) from a BGZF header buffer.
+/// Returns `Some((bsize_total, header_len_with_extra))` if `buf` begins with a valid BGZF header.
+#[inline]
+fn parse_bgzf_bsize(buf: &[u8]) -> Option<(usize, usize)> {
+    if buf.len() < 18 {
+        return None;
+    }
+    if buf[0] != 0x1f || buf[1] != 0x8b || buf[2] != 8 || (buf[3] & 4) == 0 {
+        return None;
+    }
+    let xlen = u16::from_le_bytes([buf[10], buf[11]]) as usize;
+    let hdr_end = 12 + xlen;
+    if hdr_end > buf.len() {
+        return None;
+    }
+    let mut pos = 12usize;
+    while pos + 4 <= hdr_end {
+        let si1 = buf[pos];
+        let si2 = buf[pos + 1];
+        let slen = u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
+        pos += 4;
+        if pos + slen > hdr_end {
+            return None;
+        }
+        if si1 == b'B' && si2 == b'C' && slen == 2 {
+            let bsize = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize + 1;
+            if bsize >= hdr_end + 8 {
+                return Some((bsize, hdr_end));
+            }
+            return None;
+        }
+        pos += slen;
+    }
+    None
+}
+
+/// Inflate one complete raw BGZF block (`hdr + cdata + crc32 + isize`) and verify CRC32 & ISIZE.
+fn inflate_bgzf_block(blk: &[u8], hdr_extra_end: usize) -> std::io::Result<Vec<u8>> {
+    if blk.len() < hdr_extra_end + 8 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "truncated BGZF block",
+        ));
+    }
+    let flg = blk[3];
+    let mut cdata_start = hdr_extra_end;
+    let footer_start = blk.len() - 8;
+    // Skip optional RFC 1952 header fields (FNAME, FCOMMENT, FHCRC) if present
+    if (flg & 8) != 0 {
+        while cdata_start < footer_start && blk[cdata_start] != 0 {
+            cdata_start += 1;
+        }
+        cdata_start = (cdata_start + 1).min(footer_start);
+    }
+    if (flg & 16) != 0 {
+        while cdata_start < footer_start && blk[cdata_start] != 0 {
+            cdata_start += 1;
+        }
+        cdata_start = (cdata_start + 1).min(footer_start);
+    }
+    if (flg & 2) != 0 {
+        cdata_start = (cdata_start + 2).min(footer_start);
+    }
+    if cdata_start > footer_start {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "corrupt BGZF header flags",
+        ));
+    }
+    let expected_crc = u32::from_le_bytes([
+        blk[footer_start],
+        blk[footer_start + 1],
+        blk[footer_start + 2],
+        blk[footer_start + 3],
+    ]);
+    let expected_isize = u32::from_le_bytes([
+        blk[footer_start + 4],
+        blk[footer_start + 5],
+        blk[footer_start + 6],
+        blk[footer_start + 7],
+    ]) as usize;
+
+    if expected_isize > BGZF_MAX_ISIZE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("BGZF ISIZE {expected_isize} exceeds SAMv1 max ({BGZF_MAX_ISIZE})"),
+        ));
+    }
+    if expected_isize == 0 {
+        if expected_crc != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid BGZF empty-block CRC32",
+            ));
+        }
+        return Ok(Vec::new());
+    }
+    let mut out = vec![0u8; expected_isize];
+    let mut dec = Decompress::new(false);
+    let status = dec
+        .decompress(&blk[cdata_start..footer_start], &mut out, FlushDecompress::Finish)
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("BGZF inflate error: {e}"),
+            )
+        })?;
+    let n_out = dec.total_out() as usize;
+    if status != flate2::Status::StreamEnd || n_out != expected_isize {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("BGZF ISIZE mismatch: expected {expected_isize}, inflated {n_out}"),
+        ));
+    }
+    let actual_crc = crc32fast::hash(&out);
+    if actual_crc != expected_crc {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("BGZF CRC32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"),
+        ));
+    }
+    Ok(out)
+}
+
+fn read_exact_or_eof<R: Read>(r: &mut R, dst: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < dst.len() {
+        match r.read(&mut dst[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// Parallel SAMv1 BGZF streaming reader using a shared lazily-initialized dedicated worker pool
+/// (deadlock-free even when called inside Rayon, zero per-file thread oversubscription on
+/// multi-lane paired-end inputs) with automatic fallback to `MultiGzDecoder` if a non-BGZF gzip
+/// member appears mid-stream.
+pub struct ParallelBgzfReader<R: Read + Send> {
+    inner: Option<R>,
+    fallback: Option<Box<dyn Read + Send>>,
+    pool: Option<&'static rayon::ThreadPool>,
+    out_buf: Vec<u8>,
+    out_pos: usize,
+    eof: bool,
+}
+
+impl<R: Read + Send + 'static> ParallelBgzfReader<R> {
+    /// Create a parallel BGZF reader. When `n_workers > 1`, inflates 64-block batches on the
+    /// shared dedicated BGZF worker pool; when `n_workers <= 1`, inflates sequentially in-thread.
+    pub fn new(inner: R, n_workers: usize) -> std::io::Result<Self> {
+        let pool = if n_workers > 1 {
+            Some(shared_bgzf_pool()?)
+        } else {
+            None
+        };
+        Ok(Self {
+            inner: Some(inner),
+            fallback: None,
+            pool,
+            out_buf: Vec::with_capacity(BGZF_READ_BATCH_BLOCKS * BGZF_MAX_BLOCK_SIZE),
+            out_pos: 0,
+            eof: false,
+        })
+    }
+
+    fn refill_batch(&mut self) -> std::io::Result<()> {
+        self.out_buf.clear();
+        self.out_pos = 0;
+
+        if let Some(ref mut fb) = self.fallback {
+            let mut tmp = [0u8; 256 * 1024];
+            let n = fb.read(&mut tmp)?;
+            if n == 0 {
+                self.eof = true;
+            } else {
+                self.out_buf.extend_from_slice(&tmp[..n]);
+            }
+            return Ok(());
+        }
+
+        let Some(ref mut inner) = self.inner else {
+            self.eof = true;
+            return Ok(());
+        };
+
+        let mut raw_blocks: Vec<(Vec<u8>, usize)> = Vec::with_capacity(BGZF_READ_BATCH_BLOCKS);
+        let mut switch_prefix: Option<Vec<u8>> = None;
+
+        for _ in 0..BGZF_READ_BATCH_BLOCKS {
+            let mut h12 = [0u8; 12];
+            let n12 = read_exact_or_eof(inner, &mut h12)?;
+            if n12 == 0 {
+                if raw_blocks.is_empty() {
+                    self.eof = true;
+                }
+                break;
+            }
+            if n12 < 12 || h12[0] != 0x1f || h12[1] != 0x8b || h12[2] != 8 || (h12[3] & 4) == 0 {
+                switch_prefix = Some(h12[..n12].to_vec());
+                break;
+            }
+            let xlen = u16::from_le_bytes([h12[10], h12[11]]) as usize;
+            let hdr_len = 12 + xlen;
+            let mut hdr = vec![0u8; hdr_len];
+            hdr[..12].copy_from_slice(&h12);
+            let nx = read_exact_or_eof(inner, &mut hdr[12..])?;
+            if nx < xlen {
+                hdr.truncate(12 + nx);
+                switch_prefix = Some(hdr);
+                break;
+            }
+            let Some((bsize_total, hdr_end)) = parse_bgzf_bsize(&hdr) else {
+                switch_prefix = Some(hdr);
+                break;
+            };
+            let mut blk = vec![0u8; bsize_total];
+            blk[..hdr_len].copy_from_slice(&hdr);
+            let rem = bsize_total - hdr_len;
+            let nrem = read_exact_or_eof(inner, &mut blk[hdr_len..])?;
+            if nrem < rem {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated BGZF block payload",
+                ));
+            }
+            raw_blocks.push((blk, hdr_end));
+        }
+
+        if !raw_blocks.is_empty() {
+            let inflated: std::io::Result<Vec<Vec<u8>>> = if let Some(pool) = self.pool {
+                pool.install(|| {
+                    raw_blocks
+                        .par_iter()
+                        .map(|(blk, hdr_end)| inflate_bgzf_block(blk, *hdr_end))
+                        .collect()
+                })
+            } else {
+                raw_blocks
+                    .iter()
+                    .map(|(blk, hdr_end)| inflate_bgzf_block(blk, *hdr_end))
+                    .collect()
+            };
+            for part in inflated? {
+                self.out_buf.extend_from_slice(&part);
+            }
+        }
+
+        if let Some(prefix) = switch_prefix {
+            let rest = self.inner.take().expect("inner reader present");
+            let chained = Cursor::new(prefix).chain(rest);
+            self.fallback = Some(Box::new(MultiGzDecoder::new(chained)));
+            if self.out_buf.is_empty() {
+                return self.refill_batch();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read + Send + 'static> Read for ParallelBgzfReader<R> {
+    fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        while self.out_pos >= self.out_buf.len() {
+            if self.eof {
+                return Ok(0);
+            }
+            self.refill_batch()?;
+        }
+        let avail = self.out_buf.len() - self.out_pos;
+        let take = avail.min(dst.len());
+        dst[..take].copy_from_slice(&self.out_buf[self.out_pos..self.out_pos + take]);
+        self.out_pos += take;
+        Ok(take)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +642,65 @@ mod tests {
         // Oversized input past BGZF_MAX_BLOCK_SIZE must return a clean InvalidInput error.
         let oversized = vec![b'A'; BGZF_MAX_BLOCK_SIZE + 1];
         assert!(compress_bgzf_block(&oversized, Compression::fast()).is_err());
+    }
+
+    #[test]
+    fn test_parallel_bgzf_reader_roundtrip_hybrid_fallback_and_crc_check() {
+        use flate2::write::GzEncoder;
+
+        let mut payload = Vec::new();
+        for i in 0..80_000u32 {
+            writeln!(payload, "@read_{i}\nACGTACGTACGTACGTACGTACGT\n+\nIIIIIIIIIIIIIIIIIIIIIIII").unwrap();
+        }
+        let mut bgzf_bytes = Vec::new();
+        {
+            let mut w = BgzfWriter::new(&mut bgzf_bytes, Compression::fast());
+            w.write_all_parallel(&payload).unwrap();
+            w.finish().unwrap();
+        }
+        assert!(is_bgzf_header(&bgzf_bytes));
+
+        // 1. Parallel BGZF decode matches original byte-for-byte
+        let mut rdr = ParallelBgzfReader::new(Cursor::new(bgzf_bytes.clone()), 4).unwrap();
+        let mut decoded = Vec::new();
+        rdr.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, payload);
+
+        // 2. Hybrid concatenated stream (BGZF + plain non-BGZF gzip) falls back cleanly!
+        let tail = b"@tail_plain\nTTTTGGGGCCCCAAAA\n+\nIIIIIIIIIIIIIIII\n";
+        let mut plain_gz = Vec::new();
+        {
+            let mut gz = GzEncoder::new(&mut plain_gz, Compression::fast());
+            gz.write_all(tail).unwrap();
+            gz.finish().unwrap();
+        }
+        assert!(!is_bgzf_header(&plain_gz));
+        let mut hybrid = bgzf_bytes.clone();
+        hybrid.extend_from_slice(&plain_gz);
+        let mut hrdr = ParallelBgzfReader::new(Cursor::new(hybrid), 4).unwrap();
+        let mut hdec = Vec::new();
+        hrdr.read_to_end(&mut hdec).unwrap();
+        let mut expected = payload.clone();
+        expected.extend_from_slice(tail);
+        assert_eq!(hdec, expected);
+
+        // 3. Corrupted CRC32 inside a BGZF block must return an error!
+        let mut corrupt = bgzf_bytes;
+        let len = corrupt.len();
+        corrupt[len - 36] ^= 0xFF;
+        let mut crdr = ParallelBgzfReader::new(Cursor::new(corrupt), 2).unwrap();
+        let mut dummy = Vec::new();
+        assert!(crdr.read_to_end(&mut dummy).is_err());
+
+        // 4. Oversized ISIZE = u32::MAX must return InvalidData cleanly without panicking or OOM!
+        let mut oom_blk = compress_bgzf_block(b"ACGT\n", Compression::fast()).unwrap();
+        let blen = oom_blk.len();
+        oom_blk[blen - 4..blen].copy_from_slice(&u32::MAX.to_le_bytes());
+        let err = inflate_bgzf_block(&oom_blk, 18).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let mut ordr = ParallelBgzfReader::new(Cursor::new(oom_blk), 2).unwrap();
+        let mut odummy = Vec::new();
+        let rerr = ordr.read_to_end(&mut odummy).unwrap_err();
+        assert_eq!(rerr.kind(), std::io::ErrorKind::InvalidData);
     }
 }

@@ -5,6 +5,7 @@
 //! - [`SeqChunk`] / [`PairedSeqChunk`]: zero-quality-allocation sequence-only chunks (Langur).
 
 use crate::error::{CoreError, Result};
+use crate::io::bgzf::{is_bgzf_header, ParallelBgzfReader};
 use crate::umi::{extract_umi_hash, UmiMode};
 use flate2::read::MultiGzDecoder;
 use std::collections::VecDeque;
@@ -256,15 +257,21 @@ pub fn split_lane_paths(path: &Path) -> Vec<PathBuf> {
 const FASTQ_READ_BUF_BYTES: usize = 2 * 1024 * 1024;
 
 fn open_fastq_stream(path: &Path, force_gz: bool) -> Result<Box<dyn BufRead + Send>> {
+    let bgzf_workers = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(1, 4))
+        .unwrap_or(1);
     if path == Path::new("-") {
         let mut stdin = BufReader::with_capacity(FASTQ_READ_BUF_BYTES, io::stdin());
-        let is_gz = if force_gz {
-            true
-        } else {
+        let (is_gz, is_bgzf) = {
             let buf = stdin.fill_buf()?;
-            buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b
+            let gz = force_gz || (buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b);
+            let bgzf = gz && bgzf_workers > 1 && is_bgzf_header(buf);
+            (gz, bgzf)
         };
-        if is_gz {
+        if is_bgzf {
+            let pr = ParallelBgzfReader::new(stdin, bgzf_workers)?;
+            Ok(Box::new(BufReader::with_capacity(FASTQ_READ_BUF_BYTES, pr)))
+        } else if is_gz {
             Ok(Box::new(BufReader::with_capacity(
                 FASTQ_READ_BUF_BYTES,
                 MultiGzDecoder::new(stdin),
@@ -276,15 +283,18 @@ fn open_fastq_stream(path: &Path, force_gz: bool) -> Result<Box<dyn BufRead + Se
         // Single-open buffered peek so FIFOs / named pipes / `<(...)` work cleanly!
         let f = File::open(path).map_err(|e| CoreError::io_path(path, e))?;
         let mut reader = BufReader::with_capacity(FASTQ_READ_BUF_BYTES, f);
-        let is_gz = if force_gz {
-            true
-        } else {
+        let (is_gz, is_bgzf) = {
             let buf = reader
                 .fill_buf()
                 .map_err(|e| CoreError::io_path(path, e))?;
-            buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b
+            let gz = force_gz || (buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b);
+            let bgzf = gz && bgzf_workers > 1 && is_bgzf_header(buf);
+            (gz, bgzf)
         };
-        if is_gz {
+        if is_bgzf {
+            let pr = ParallelBgzfReader::new(reader, bgzf_workers)?;
+            Ok(Box::new(BufReader::with_capacity(FASTQ_READ_BUF_BYTES, pr)))
+        } else if is_gz {
             Ok(Box::new(BufReader::with_capacity(
                 FASTQ_READ_BUF_BYTES,
                 MultiGzDecoder::new(reader),
@@ -1105,13 +1115,21 @@ enum PairedFastqInner {
         r2_wave_scratch: Vec<QualFastqChunk>,
         r2_seq_wave_scratch: Vec<SeqChunk>,
     },
+    /// Parallel multi-lane paired-end reader (`2..=8` matched R1/R2 lanes): each lane owns its own
+    /// `Separate` paired reader and waves decompress all active lanes concurrently, draining chunks
+    /// in strict deterministic round-robin lane order independent of wave size or thread count.
+    MultiLaneSeparate {
+        lanes: Vec<PairedFastqReader>,
+        rr: usize,
+    },
     Interleaved {
         stream: FastqReader,
     },
 }
 
 /// Paired-end flat-buffer FASTQ/FASTA reader supporting separate R1/R2 files (with a single persistent
-/// background R2 decompression thread, zero per-chunk spawns) or `--interleaved` streams.
+/// background R2 decompression thread, zero per-chunk spawns), parallel multi-lane R1/R2 files, or
+/// `--interleaved` streams.
 pub struct PairedFastqReader {
     inner: PairedFastqInner,
 }
@@ -1128,6 +1146,28 @@ impl PairedFastqReader {
         umi_mode: UmiMode,
         force_gz: bool,
     ) -> Result<Self> {
+        let r1_lanes = split_lane_paths(r1_path);
+        let r2_lanes = split_lane_paths(r2_path);
+        if r1_lanes.len() > 1 && r1_lanes.len() == r2_lanes.len() && r1_lanes.len() <= 8 {
+            let mut lanes = Vec::with_capacity(r1_lanes.len());
+            for (l1, l2) in r1_lanes.iter().zip(&r2_lanes) {
+                lanes.push(Self {
+                    inner: PairedFastqInner::Separate {
+                        r1: FastqReader::open_with_force_gz(l1, umi_mode, force_gz)?,
+                        r2: R2ReaderState::Inline(Box::new(FastqReader::open_with_force_gz(
+                            l2,
+                            UmiMode::None,
+                            force_gz,
+                        )?)),
+                        r2_wave_scratch: Vec::new(),
+                        r2_seq_wave_scratch: Vec::new(),
+                    },
+                });
+            }
+            return Ok(Self {
+                inner: PairedFastqInner::MultiLaneSeparate { lanes, rr: 0 },
+            });
+        }
         Ok(Self {
             inner: PairedFastqInner::Separate {
                 r1: FastqReader::open_with_force_gz(r1_path, umi_mode, force_gz)?,
@@ -1259,6 +1299,20 @@ impl PairedFastqReader {
                     &pair_chunk.r2.name_hashes,
                 )?;
             }
+            PairedFastqInner::MultiLaneSeparate { lanes, rr } => {
+                while !lanes.is_empty() {
+                    if *rr >= lanes.len() {
+                        *rr = 0;
+                    }
+                    let got = lanes[*rr].fill_chunk_mode(pair_chunk, chunk_id, max_pairs, parallel)?;
+                    if got {
+                        *rr = (*rr + 1) % lanes.len();
+                        break;
+                    } else {
+                        lanes.remove(*rr);
+                    }
+                }
+            }
             PairedFastqInner::Interleaved { stream } => {
                 let rec_umi = stream.umi_mode != UmiMode::None;
                 for pi in 0..max_pairs {
@@ -1359,6 +1413,62 @@ impl PairedFastqReader {
                 }
                 Ok(n1)
             }
+            PairedFastqInner::MultiLaneSeparate { lanes, rr } => {
+                let mut filled = 0usize;
+                while filled < buf.len() && !lanes.is_empty() {
+                    if *rr >= lanes.len() {
+                        *rr = 0;
+                    }
+                    if *rr > 0 {
+                        lanes.rotate_left(*rr);
+                        *rr = 0;
+                    }
+                    let batch = (buf.len() - filled).min(lanes.len());
+                    let results: Vec<Result<bool>> = std::thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(batch);
+                        for (lane, slot) in
+                            lanes[..batch].iter_mut().zip(&mut buf[filled..filled + batch])
+                        {
+                            handles.push(
+                                s.spawn(move || lane.fill_chunk_mode(slot, 0, max_pairs, true)),
+                            );
+                        }
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("multi-lane paired reader panicked"))
+                            .collect()
+                    });
+                    let mut write_slot = filled;
+                    let mut keep_lane = vec![true; lanes.len()];
+                    for (bi, res) in results.into_iter().enumerate() {
+                        let got = res?;
+                        if got {
+                            if write_slot != filled + bi {
+                                buf.swap(write_slot, filled + bi);
+                            }
+                            buf[write_slot].chunk_id = *chunk_id;
+                            *chunk_id += 1;
+                            write_slot += 1;
+                        } else {
+                            keep_lane[bi] = false;
+                        }
+                    }
+                    filled = write_slot;
+                    let kept_in_batch = keep_lane[..batch].iter().filter(|&&k| k).count();
+                    let mut ki = 0usize;
+                    lanes.retain(|_| {
+                        let keep = keep_lane[ki];
+                        ki += 1;
+                        keep
+                    });
+                    *rr = if lanes.is_empty() {
+                        0
+                    } else {
+                        kept_in_batch % lanes.len()
+                    };
+                }
+                Ok(filled)
+            }
             PairedFastqInner::Interleaved { .. } => {
                 let mut filled = 0usize;
                 for slot in buf.iter_mut() {
@@ -1431,6 +1541,21 @@ impl PairedFastqReader {
                         pair_chunk.r1.len(),
                         pair_chunk.r2.len()
                     )));
+                }
+            }
+            PairedFastqInner::MultiLaneSeparate { lanes, rr } => {
+                while !lanes.is_empty() {
+                    if *rr >= lanes.len() {
+                        *rr = 0;
+                    }
+                    let got = lanes[*rr]
+                        .fill_seq_chunk_opt(pair_chunk, chunk_id, max_pairs, verify_names)?;
+                    if got {
+                        *rr = (*rr + 1) % lanes.len();
+                        break;
+                    } else {
+                        lanes.remove(*rr);
+                    }
                 }
             }
             PairedFastqInner::Interleaved { stream } => {
@@ -1561,6 +1686,62 @@ impl PairedFastqReader {
                     *chunk_id += 1;
                 }
                 Ok(n1)
+            }
+            PairedFastqInner::MultiLaneSeparate { lanes, rr } => {
+                let mut filled = 0usize;
+                while filled < buf.len() && !lanes.is_empty() {
+                    if *rr >= lanes.len() {
+                        *rr = 0;
+                    }
+                    if *rr > 0 {
+                        lanes.rotate_left(*rr);
+                        *rr = 0;
+                    }
+                    let batch = (buf.len() - filled).min(lanes.len());
+                    let results: Vec<Result<bool>> = std::thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(batch);
+                        for (lane, slot) in
+                            lanes[..batch].iter_mut().zip(&mut buf[filled..filled + batch])
+                        {
+                            handles.push(s.spawn(move || {
+                                lane.fill_seq_chunk_opt(slot, 0, max_pairs, verify_names)
+                            }));
+                        }
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("multi-lane paired seq reader panicked"))
+                            .collect()
+                    });
+                    let mut write_slot = filled;
+                    let mut keep_lane = vec![true; lanes.len()];
+                    for (bi, res) in results.into_iter().enumerate() {
+                        let got = res?;
+                        if got {
+                            if write_slot != filled + bi {
+                                buf.swap(write_slot, filled + bi);
+                            }
+                            buf[write_slot].chunk_id = *chunk_id;
+                            *chunk_id += 1;
+                            write_slot += 1;
+                        } else {
+                            keep_lane[bi] = false;
+                        }
+                    }
+                    filled = write_slot;
+                    let kept_in_batch = keep_lane[..batch].iter().filter(|&&k| k).count();
+                    let mut ki = 0usize;
+                    lanes.retain(|_| {
+                        let keep = keep_lane[ki];
+                        ki += 1;
+                        keep
+                    });
+                    *rr = if lanes.is_empty() {
+                        0
+                    } else {
+                        kept_in_batch % lanes.len()
+                    };
+                }
+                Ok(filled)
             }
             PairedFastqInner::Interleaved { .. } => {
                 let mut filled = 0usize;
@@ -1977,5 +2158,100 @@ mod tests {
         assert!(rdr_c.fill_chunk(&mut ch, 4).unwrap());
         assert_eq!(ch.len(), 1);
         assert_eq!(ch.seq(0), b"ACGTACGT");
+    }
+
+    #[test]
+    fn test_multilane_paired_parallel_wave_deterministic_and_bgzf() {
+        use crate::io::bgzf::BgzfWriter;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut r1_paths = Vec::new();
+        let mut r2_paths = Vec::new();
+        // 3 lanes with unequal pair counts (7, 3, 11) compressed as SAMv1 BGZF
+        let counts = [7usize, 3, 11];
+        for (li, &n) in counts.iter().enumerate() {
+            let p1 = dir.path().join(format!("L{li}_R1.fq.gz"));
+            let p2 = dir.path().join(format!("L{li}_R2.fq.gz"));
+            let mut w1 = BgzfWriter::new(File::create(&p1).unwrap(), Compression::fast());
+            let mut w2 = BgzfWriter::new(File::create(&p2).unwrap(), Compression::fast());
+            for i in 0..n {
+                writeln!(w1, "@L{li}_P{i}/1\nACGTACGT\n+\nIIIIIIII").unwrap();
+                writeln!(w2, "@L{li}_P{i}/2\nTGCATGCA\n+\nIIIIIIII").unwrap();
+            }
+            w1.finish().unwrap();
+            w2.finish().unwrap();
+            r1_paths.push(p1.to_string_lossy().into_owned());
+            r2_paths.push(p2.to_string_lossy().into_owned());
+        }
+        let r1_spec = PathBuf::from(r1_paths.join(","));
+        let r2_spec = PathBuf::from(r2_paths.join(","));
+
+        // Compare single-chunk single-thread vs wave_size=2 vs wave_size=5 -> MUST be 100% identical!
+        let drain_wave = |wave_len: usize| -> Vec<(u64, Vec<u64>)> {
+            let mut rdr =
+                PairedFastqReader::open_separate(&r1_spec, &r2_spec, UmiMode::None).unwrap();
+            let mut buf: Vec<PairedQualChunk> = (0..wave_len)
+                .map(|_| PairedQualChunk::with_capacity(4, false))
+                .collect();
+            let mut cid = 0u64;
+            let mut out = Vec::new();
+            loop {
+                let n = rdr.fill_wave(&mut buf, &mut cid, 4).unwrap();
+                if n == 0 {
+                    break;
+                }
+                for ch in &buf[..n] {
+                    out.push((ch.chunk_id, ch.r1.name_hashes.clone()));
+                }
+            }
+            out
+        };
+
+        let mut rdr_st =
+            PairedFastqReader::open_separate(&r1_spec, &r2_spec, UmiMode::None).unwrap();
+        let mut single_ch = PairedQualChunk::with_capacity(4, false);
+        let mut st_cid = 0u64;
+        let mut st_out = Vec::new();
+        while rdr_st
+            .fill_chunk_single_thread(&mut single_ch, st_cid, 4)
+            .unwrap()
+        {
+            st_out.push((single_ch.chunk_id, single_ch.r1.name_hashes.clone()));
+            st_cid += 1;
+        }
+        assert_eq!(st_out.iter().map(|(_, v)| v.len()).sum::<usize>(), 21);
+        assert_eq!(
+            drain_wave(2),
+            st_out,
+            "wave_size=2 must match single-thread round-robin exact"
+        );
+        assert_eq!(
+            drain_wave(5),
+            st_out,
+            "wave_size=5 must match single-thread round-robin exact"
+        );
+
+        // Also verify fill_seq_wave matches exact total count & hashes
+        let mut rdr_seq =
+            PairedFastqReader::open_separate(&r1_spec, &r2_spec, UmiMode::None).unwrap();
+        let mut sbuf: Vec<PairedSeqChunk> =
+            (0..4).map(|_| PairedSeqChunk::with_capacity(4)).collect();
+        let mut scid = 0u64;
+        let mut seq_out = Vec::new();
+        loop {
+            let n = rdr_seq.fill_seq_wave(&mut sbuf, &mut scid, 4).unwrap();
+            if n == 0 {
+                break;
+            }
+            for ch in &sbuf[..n] {
+                seq_out.push((ch.chunk_id, ch.r1.name_hashes.clone()));
+            }
+        }
+        assert_eq!(
+            seq_out, st_out,
+            "fill_seq_wave multi-lane must match exact round-robin order"
+        );
     }
 }
